@@ -1,0 +1,1396 @@
+//! The TUI: a ratatui app drawn in the terminal with crossterm, in Catppuccin colors.
+//!
+//! [`App::render`] draws one frame and records which part of the screen a click acts on.
+//! [`App::handle`] takes one key, click or paste. Both work without a terminal, which is
+//! how the tests and `examples/render.rs` drive the app.
+
+mod bars;
+mod detail;
+mod editor;
+mod list;
+mod picker;
+mod stacks;
+mod text;
+mod theme;
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+use jiff::Timestamp;
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use ratatui::crossterm::{execute, terminal};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::Color;
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, ListState, TableState};
+use ratatui::{DefaultTerminal, Frame};
+
+use crate::config::Config;
+use crate::model::Snapshot;
+use crate::plugins::{self, Answer, Host, Plugin, Reply, Shown};
+use crate::records::{self, Record, Records, basis};
+use crate::rules::{self, RepoRules, Row, Stack, Status};
+use crate::worker::{self, Worker};
+use bars::{centered, put_line};
+use editor::Editor;
+use picker::Picker;
+use text::truncate;
+use theme::Palette;
+
+/// Runs the TUI in the controlling terminal until the user quits.
+pub fn run(repo: String, config: &Config) -> Result<()> {
+    let records_path = records::path(&repo)?;
+    let mut app = App::new(repo, config, records_path)?;
+    if let Some(dir) = crate::config::dir() {
+        let (plugins, problems) = plugins::load(&dir.join("plugins"), &config.plugin);
+        app.use_plugins(plugins, problems);
+    }
+    let mut terminal = ratatui::try_init().context("could not set up the terminal")?;
+    let enhanced = setup_input();
+    app.start();
+    let result = app.run_loop(&mut terminal);
+    teardown_input(enhanced);
+    ratatui::restore();
+    result
+}
+
+/// Turns on the mouse, bracketed paste and, where the terminal has it, the kitty keyboard
+/// protocol, which tells Ctrl+Enter from Enter. A panic turns them off again.
+fn setup_input() -> bool {
+    let enhanced = matches!(terminal::supports_keyboard_enhancement(), Ok(true));
+    let mut out = std::io::stdout();
+    let _ = execute!(out, EnableMouseCapture, EnableBracketedPaste);
+    if enhanced {
+        let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+        let _ = execute!(out, PushKeyboardEnhancementFlags(flags));
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        teardown_input(enhanced);
+        previous(info);
+    }));
+    enhanced
+}
+
+fn teardown_input(enhanced: bool) {
+    let mut out = std::io::stdout();
+    if enhanced {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(out, DisableBracketedPaste, DisableMouseCapture);
+}
+
+/// Two clicks on the same thing within this time are a double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// How long a message in the key bar stays.
+const TOAST: Duration = Duration::from_millis(2800);
+/// Below this many columns, the five status tiles fold into one line.
+const TILES_FROM: u16 = 106;
+/// From this many columns, Needs reading gets a tile of its own.
+const READING_TILE_FROM: u16 = 127;
+/// From this many columns, the details sit beside the list instead of over it.
+const SIDE_DETAIL_FROM: u16 = 110;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+    List,
+    Stacks,
+}
+
+/// Which pull requests the tiles select.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Show {
+    All,
+    Status(Status),
+    NeedsReading,
+}
+
+/// Something a key or a click does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Move(isize),
+    First,
+    Last,
+    ToggleDetail,
+    ScrollDetail(i16),
+    View(View),
+    ToggleView,
+    Show(Show),
+    ShowAll,
+    Mine,
+    Target,
+    Search,
+    Open,
+    Copy,
+    Refresh,
+    Note,
+    Help,
+    Quit,
+    /// Esc: closes what is open, then clears the search, then the filters.
+    Back,
+    /// A plugin's key, by its place in [`App::plugin_keys`].
+    Plugin(usize),
+}
+
+/// A plugin, and what it last drew.
+struct Installed {
+    plugin: Plugin,
+    /// What it draws for each pull request, from its last answers.
+    shown: BTreeMap<u64, Shown>,
+    /// When it was last asked to fill its column.
+    shown_at: Option<Instant>,
+    /// Why its last `show` failed, so that a failure that repeats is reported once.
+    failing: Option<String>,
+}
+
+/// What a click on one part of the screen does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    Act(Action),
+    Row(u64),
+    Editor(editor::Hit),
+    /// An item of a plugin's pick, by its place.
+    Pick(usize),
+    /// A popup's backdrop, which keeps the click from what is under it.
+    Nothing,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Tone {
+    Good,
+    Info,
+    Bad,
+}
+
+struct Toast {
+    text: String,
+    tone: Tone,
+    until: Instant,
+}
+
+pub struct App {
+    repo: String,
+    rules: RepoRules,
+    theme: crate::config::Theme,
+    palette: Palette,
+    refresh_every: Option<Duration>,
+    records_path: PathBuf,
+    /// Started by `run`, so an `App` drawn without a terminal has none.
+    worker: Option<Worker>,
+    plugins: Vec<Installed>,
+    /// The plugin keys that work, with the plugin each belongs to.
+    plugin_keys: Vec<(usize, plugins::Key)>,
+    /// Runs plugin calls in the background. Started by `run`; without it, a plugin call
+    /// is made at once, which is how a headless render shows plugins.
+    host: Option<Host>,
+    /// What kept a plugin or a key out. They show in the error row.
+    problems: Vec<String>,
+
+    viewer: String,
+    fetched_at: Option<Timestamp>,
+    rate_remaining: Option<u32>,
+    rows: Vec<Row>,
+    stacks: Vec<Stack>,
+    fetching: bool,
+    error: Option<String>,
+    records: Records,
+
+    view: View,
+    show: Show,
+    /// Only pull requests into this branch.
+    target: Option<String>,
+    /// Only pull requests the viewer wrote, reviews or is assigned to.
+    mine: bool,
+    search: String,
+    /// The search is being typed in the key bar.
+    searching: bool,
+    /// A pull request number, so that a refresh cannot move the selection to a neighbour.
+    selected: Option<u64>,
+    detail_open: bool,
+    detail_scroll: u16,
+    editor: Option<Editor>,
+    /// A pick a plugin asked for.
+    picker: Option<Picker>,
+    /// The last tag given to a load, which its answer comes back with.
+    last_tag: u64,
+    help_open: bool,
+    toast: Option<Toast>,
+    quit: bool,
+    /// Text to put on the clipboard with OSC 52 after the next frame.
+    clipboard: Option<String>,
+    /// The time ages are measured from, when it is not the clock's.
+    now: Option<Timestamp>,
+    started: Instant,
+
+    table: TableState,
+    list: ListState,
+    /// What a click does, by area of the last frame. A later entry covers an earlier one.
+    hits: Vec<(Rect, Hit)>,
+    detail_area: Option<Rect>,
+    last_click: Option<(Instant, Hit)>,
+}
+
+impl App {
+    /// An app for `repo` that keeps its records in the file `records_path`.
+    pub fn new(repo: String, config: &Config, records_path: PathBuf) -> Result<Self> {
+        Ok(Self {
+            rules: config.rules(&repo),
+            theme: config.theme,
+            palette: Palette::new(config.theme, theme::truecolor()),
+            refresh_every: (config.refresh_minutes > 0)
+                .then(|| Duration::from_secs(config.refresh_minutes * 60)),
+            records: Records::load(&records_path)?,
+            records_path,
+            repo,
+            worker: None,
+            plugins: Vec::new(),
+            plugin_keys: Vec::new(),
+            host: None,
+            problems: Vec::new(),
+            viewer: String::new(),
+            fetched_at: None,
+            rate_remaining: None,
+            rows: Vec::new(),
+            stacks: Vec::new(),
+            fetching: false,
+            error: None,
+            view: View::List,
+            show: Show::All,
+            target: None,
+            mine: false,
+            search: String::new(),
+            searching: false,
+            selected: None,
+            detail_open: false,
+            detail_scroll: 0,
+            editor: None,
+            picker: None,
+            last_tag: 0,
+            help_open: false,
+            toast: None,
+            quit: false,
+            clipboard: None,
+            now: None,
+            started: Instant::now(),
+            table: TableState::default(),
+            list: ListState::default(),
+            hits: Vec::new(),
+            detail_area: None,
+            last_click: None,
+        })
+    }
+
+    /// For drawing without a terminal: measures ages from `now` and draws in 24-bit color,
+    /// so that a frame is the same on every machine.
+    pub fn set_headless(&mut self, now: Timestamp) {
+        self.now = Some(now);
+        self.palette = Palette::new(self.theme, true);
+    }
+
+    /// Shows `snapshot`. The worker calls this through an event, and a headless render
+    /// calls it directly.
+    pub fn load(&mut self, snapshot: Snapshot) {
+        self.rows = rules::rows(&snapshot, &self.rules);
+        self.stacks = rules::stacks(&self.rows);
+        self.viewer = snapshot.viewer;
+        self.fetched_at = Some(snapshot.fetched_at);
+        self.rate_remaining = snapshot.rate_remaining;
+        if self.selected_row().is_none() {
+            self.selected = None;
+            self.detail_open = false;
+            self.editor = None;
+        }
+        self.keep_selection_listed();
+        for index in 0..self.plugins.len() {
+            self.show_plugin(index);
+        }
+    }
+
+    /// Adds `plugins`. A key that gh-tui or an earlier plugin has already is left out.
+    /// `problems` are what kept other plugins out. All of them show in the error row.
+    pub fn use_plugins(&mut self, plugins: Vec<Plugin>, problems: Vec<String>) {
+        self.problems.extend(problems);
+        for plugin in plugins {
+            let index = self.plugins.len();
+            for key in &plugin.keys {
+                let owner = if Self::builtin_action(KeyCode::Char(key.key), false).is_some() {
+                    Some("gh-tui's".to_owned())
+                } else {
+                    self.plugin_keys
+                        .iter()
+                        .find(|(_, other)| other.key == key.key)
+                        .map(|&(other, _)| format!("plugin {}'s", self.plugins[other].plugin.name))
+                };
+                match owner {
+                    Some(owner) => self.problems.push(format!(
+                        "plugin {}: the key {} is {owner}",
+                        plugin.name, key.key
+                    )),
+                    None => self.plugin_keys.push((index, key.clone())),
+                }
+            }
+            self.plugins.push(Installed {
+                plugin,
+                shown: BTreeMap::new(),
+                shown_at: None,
+                failing: None,
+            });
+            if self.fetched_at.is_some() {
+                self.show_plugin(index);
+            }
+        }
+    }
+
+    /// True once the user has asked to quit.
+    pub fn quit_requested(&self) -> bool {
+        self.quit
+    }
+
+    fn start(&mut self) {
+        self.worker = Some(Worker::spawn(
+            self.repo.clone(),
+            self.records_path.clone(),
+            self.refresh_every,
+            || {},
+        ));
+        self.fetching = true;
+        self.start_plugins();
+    }
+
+    /// Runs plugin calls in the background from now on, as the TUI does; their answers
+    /// come in through [`App::take_events`]. Without this, a call is made at once and the
+    /// interface waits for it, which is how a headless render shows plugins.
+    pub fn start_plugins(&mut self) {
+        if !self.plugins.is_empty() && self.host.is_none() {
+            let plugins: Vec<Plugin> = self.plugins.iter().map(|p| p.plugin.clone()).collect();
+            self.host = Some(Host::spawn(&plugins));
+        }
+    }
+
+    fn run_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        loop {
+            self.take_events();
+            terminal.draw(|frame| self.render(frame))?;
+            if let Some(text) = self.clipboard.take() {
+                copy_to_clipboard(&text);
+            }
+            if self.quit {
+                return Ok(());
+            }
+            // Often enough for the spinner and for "read 3 min ago", and to take a
+            // plugin's answer soon after it comes.
+            let plugins_busy = self.host.as_ref().is_some_and(Host::busy);
+            let wait = if self.fetching || self.toast.is_some() || plugins_busy {
+                Duration::from_millis(90)
+            } else {
+                Duration::from_millis(500)
+            };
+            if event::poll(wait)? {
+                // Every event that is waiting, then one frame for all of them.
+                loop {
+                    let event = event::read()?;
+                    self.handle(&event);
+                    if self.quit || !event::poll(Duration::ZERO)? {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Takes what the background has sent since the last call: plugins' answers, reads of
+    /// GitHub and changes to the records file. The TUI does this before each frame.
+    pub fn take_events(&mut self) {
+        let answers: Vec<Answer> = self
+            .host
+            .as_ref()
+            .map(|host| host.answers().collect())
+            .unwrap_or_default();
+        for answer in answers {
+            self.answer(answer);
+        }
+        if self.fetched_at.is_some() {
+            for index in 0..self.plugins.len() {
+                let installed = &self.plugins[index];
+                let due = installed
+                    .plugin
+                    .show_every
+                    .is_some_and(|every| installed.shown_at.is_none_or(|at| at.elapsed() >= every));
+                if due {
+                    self.show_plugin(index);
+                }
+            }
+        }
+        let Some(worker) = &self.worker else { return };
+        let events: Vec<worker::Event> = worker.events().collect();
+        for event in events {
+            match event {
+                worker::Event::Fetching => self.fetching = true,
+                worker::Event::Loaded(loaded) => {
+                    self.fetching = false;
+                    match loaded {
+                        Ok(snapshot) => {
+                            self.error = None;
+                            self.load(snapshot);
+                        }
+                        Err(e) => self.error = Some(format!("Could not read GitHub: {e}")),
+                    }
+                }
+                worker::Event::Records(Ok(records)) => {
+                    // A plugin whose data was written from outside draws again.
+                    let changed: Vec<usize> = (0..self.plugins.len())
+                        .filter(|&index| {
+                            let name = &self.plugins[index].plugin.name;
+                            records.plugins.get(name) != self.records.plugins.get(name)
+                        })
+                        .collect();
+                    self.records = records;
+                    self.keep_selection_listed();
+                    for index in changed {
+                        self.show_plugin(index);
+                    }
+                }
+                worker::Event::Records(Err(e)) => self.error = Some(e),
+            }
+        }
+    }
+
+    fn now(&self) -> Timestamp {
+        self.now.unwrap_or_else(Timestamp::now)
+    }
+
+    fn toast(&mut self, text: String, tone: Tone) {
+        self.toast = Some(Toast {
+            text,
+            tone,
+            until: Instant::now() + TOAST,
+        });
+    }
+
+    fn selected_row(&self) -> Option<&Row> {
+        self.row(self.selected?)
+    }
+
+    fn row(&self, number: u64) -> Option<&Row> {
+        self.rows.iter().find(|row| row.pr.number == number)
+    }
+
+    fn involves_viewer(&self, row: &Row) -> bool {
+        let me = &self.viewer;
+        row.pr.author == *me
+            || row.pr.requested.contains(me)
+            || row.pr.assignees.contains(me)
+            || row.standing.iter().any(|(login, _)| login == me)
+    }
+
+    /// Passes every filter but the tiles, whose counts are taken among these.
+    fn in_scope(&self, row: &Row) -> bool {
+        let pr = &row.pr;
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|target| pr.base != *target)
+        {
+            return false;
+        }
+        if self.mine && !self.involves_viewer(row) {
+            return false;
+        }
+        let search = self.search.trim().to_lowercase();
+        search.is_empty()
+            || pr.title.to_lowercase().contains(&search)
+            || pr.author.to_lowercase().contains(&search)
+            || format!("#{}", pr.number).contains(&search)
+    }
+
+    fn shown(&self, row: &Row) -> bool {
+        self.in_scope(row)
+            && match self.show {
+                Show::All => true,
+                Show::Status(status) => row.status == status,
+                Show::NeedsReading => self.records.needs_reading(row),
+            }
+    }
+
+    fn filtered(&self) -> bool {
+        self.show != Show::All || self.target.is_some() || self.mine || !self.search.is_empty()
+    }
+
+    /// The pull requests the current view lists, in its order.
+    fn order(&self) -> Vec<u64> {
+        match self.view {
+            View::List => self
+                .rows
+                .iter()
+                .filter(|row| self.shown(row))
+                .map(|row| row.pr.number)
+                .collect(),
+            View::Stacks => stacks::lines(self)
+                .iter()
+                .filter_map(stacks::StackLine::selectable)
+                .collect(),
+        }
+    }
+
+    fn select(&mut self, number: u64) {
+        if self.selected != Some(number) {
+            self.selected = Some(number);
+            self.detail_scroll = 0;
+            self.editor = None;
+        }
+    }
+
+    /// Moves the selection `by` places among the listed pull requests.
+    fn move_selection(&mut self, by: isize) {
+        let order = self.order();
+        if order.is_empty() {
+            return;
+        }
+        let last = order.len() as isize - 1;
+        let current = self
+            .selected
+            .and_then(|n| order.iter().position(|&other| other == n));
+        let next = match current {
+            Some(position) => (position as isize).saturating_add(by).clamp(0, last),
+            None if by >= 0 => 0,
+            None => last,
+        };
+        self.select(order[next as usize]);
+    }
+
+    /// When a filter has taken the selected pull request out of the list, selects the next
+    /// one that is still there. Recording a verdict under "Needs reading" so moves on to
+    /// the next pull request to read. With nothing selected, selects the first.
+    fn keep_selection_listed(&mut self) {
+        if self.editor.is_some() {
+            return;
+        }
+        let order = self.order();
+        let next = match self.selected {
+            Some(number) if order.contains(&number) => Some(number),
+            Some(number) => order
+                .iter()
+                .find(|&&other| other > number)
+                .or(order.last())
+                .copied(),
+            None => order.first().copied(),
+        };
+        match next {
+            Some(number) => self.select(number),
+            None => {
+                self.selected = None;
+                self.detail_open = false;
+            }
+        }
+    }
+
+    /// The base branches of the listed pull requests, the most used first.
+    fn targets(&self) -> Vec<String> {
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for row in &self.rows {
+            match counts.iter_mut().find(|(base, _)| *base == row.pr.base) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((row.pr.base.clone(), 1)),
+            }
+        }
+        counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        counts.into_iter().map(|(base, _)| base).collect()
+    }
+
+    fn cycle_target(&mut self) {
+        let targets = self.targets();
+        let position = self
+            .target
+            .as_ref()
+            .and_then(|target| targets.iter().position(|base| base == target));
+        self.target = match position {
+            None => targets.first().cloned(),
+            Some(position) => targets.get(position + 1).cloned(),
+        };
+    }
+
+    fn refresh(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.refresh();
+        }
+    }
+
+    fn open_in_browser(&mut self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let (number, url) = (row.pr.number, row.pr.url.clone());
+        let spawned = Command::new("xdg-open")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                std::thread::spawn(move || child.wait());
+                self.toast(format!("Opened #{number} in the browser"), Tone::Info);
+            }
+            Err(e) => self.toast(format!("Could not run xdg-open: {e}"), Tone::Bad),
+        }
+    }
+
+    fn copy_link(&mut self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let (number, url) = (row.pr.number, row.pr.url.clone());
+        self.clipboard = Some(url);
+        self.toast(format!("Copied the link to #{number}"), Tone::Good);
+    }
+
+    /// Sends plugin `index` the action about pull requests `numbers`, with the value of
+    /// the item `picked` when the action is the one a pick named.
+    fn call_plugin(
+        &mut self,
+        index: usize,
+        action: &str,
+        numbers: &[u64],
+        picked: Option<&serde_json::Value>,
+    ) {
+        let name = &self.plugins[index].plugin.name;
+        let prs: Vec<(&Row, Option<&serde_json::Value>)> = numbers
+            .iter()
+            .filter_map(|&number| self.row(number))
+            .map(|row| (row, self.records.plugin_data(name, row.pr.number)))
+            .collect();
+        let input = plugins::request(&self.repo, action, &prs, picked, None);
+        if action != plugins::SHOW {
+            let asking = asking(&self.plugins[index].plugin.name);
+            self.toast(asking, Tone::Info);
+        }
+        match &self.host {
+            Some(host) => host.call(index, action, numbers.to_vec(), input),
+            None => {
+                let reply = plugins::run(&self.plugins[index].plugin, action, &input)
+                    .map_err(|e| format!("{e:#}"));
+                self.answer(Answer {
+                    plugin: index,
+                    action: action.to_owned(),
+                    numbers: numbers.to_vec(),
+                    tag: 0,
+                    reply,
+                });
+            }
+        }
+    }
+
+    /// Starts loading the items of a pick's source, at once and beside any other call, so
+    /// that the picker can show the items it has meanwhile.
+    fn start_load(&mut self, index: usize, numbers: &[u64], load: &plugins::Load, tag: u64) {
+        let name = &self.plugins[index].plugin.name;
+        let prs: Vec<(&Row, Option<&serde_json::Value>)> = numbers
+            .iter()
+            .filter_map(|&number| self.row(number))
+            .map(|row| (row, self.records.plugin_data(name, row.pr.number)))
+            .collect();
+        let input = plugins::request(&self.repo, &load.action, &prs, None, Some(&load.value));
+        match &self.host {
+            Some(host) => host.call_now(index, &load.action, numbers.to_vec(), input, tag),
+            None => {
+                let reply = plugins::run(&self.plugins[index].plugin, &load.action, &input)
+                    .map_err(|e| format!("{e:#}"));
+                self.loaded(tag, reply);
+            }
+        }
+    }
+
+    /// Gives the open picker what a load found. A load's reply has only items; a load
+    /// that failed, or replied with anything else, shows as failed.
+    fn loaded(&mut self, tag: u64, reply: Result<Reply, String>) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let items = reply.ok().filter(|reply| {
+            reply.message.is_none()
+                && reply.data.is_empty()
+                && reply.show.is_empty()
+                && reply.pick.is_none()
+        });
+        picker.loaded(tag, items.map(|reply| reply.items));
+    }
+
+    /// Asks plugin `index` what to draw for every pull request.
+    fn show_plugin(&mut self, index: usize) {
+        self.plugins[index].shown_at = Some(Instant::now());
+        let numbers: Vec<u64> = self.rows.iter().map(|row| row.pr.number).collect();
+        self.call_plugin(index, plugins::SHOW, &numbers, None);
+    }
+
+    fn press_plugin_key(&mut self, key: usize) {
+        let Some(number) = self.selected_row().map(|row| row.pr.number) else {
+            return;
+        };
+        let (index, key) = &self.plugin_keys[key];
+        let (index, action) = (*index, key.action.clone());
+        self.call_plugin(index, &action, &[number], None);
+    }
+
+    /// Runs the action the open pick named, with the value of the item picked.
+    fn picked(&mut self, value: serde_json::Value) {
+        let Some(picker) = self.picker.take() else {
+            return;
+        };
+        let numbers: Vec<u64> = picker
+            .numbers
+            .into_iter()
+            .filter(|&number| self.row(number).is_some())
+            .collect();
+        if numbers.is_empty() {
+            self.toast("The pull request is no longer open".to_owned(), Tone::Bad);
+            return;
+        }
+        self.call_plugin(picker.plugin, &picker.action, &numbers, Some(&value));
+    }
+
+    /// Takes a plugin's answer: keeps its data, draws its marks and shows its message.
+    fn answer(&mut self, answer: Answer) {
+        let Answer {
+            plugin: index,
+            action,
+            numbers,
+            tag,
+            reply,
+        } = answer;
+        if tag != 0 {
+            self.loaded(tag, reply);
+            return;
+        }
+        let show = action == plugins::SHOW;
+        let name = self.plugins[index].plugin.name.clone();
+        let reply = reply.and_then(|reply| {
+            let glyph = reply.show.iter().find_map(|(number, shown)| {
+                let mark = shown.mark?;
+                theme::is_status_glyph(mark).then_some((number, mark))
+            });
+            if let Some((number, mark)) = glyph {
+                return Err(format!(
+                    "the mark {mark} for #{number} is a status glyph, which a plugin cannot use"
+                ));
+            }
+            if !reply.items.is_empty() {
+                return Err("only the reply to a pick's load can have items".to_owned());
+            }
+            Ok(reply)
+        });
+        let Reply {
+            message,
+            tone,
+            data,
+            show: shown,
+            pick,
+            items: _,
+        } = match reply {
+            Ok(reply) => reply,
+            Err(e) => {
+                let message = format!("Plugin {name}: {e}");
+                let installed = &mut self.plugins[index];
+                if !show || installed.failing.as_ref() != Some(&message) {
+                    self.toast(message.clone(), Tone::Bad);
+                }
+                if show {
+                    self.plugins[index].failing = Some(message);
+                }
+                return;
+            }
+        };
+        let installed = &mut self.plugins[index];
+        if show {
+            installed.failing = None;
+            installed.shown = shown;
+        } else {
+            installed.shown.extend(shown);
+        }
+        let changed: Vec<(u64, serde_json::Value)> = data
+            .into_iter()
+            .filter(|(number, data)| {
+                let kept = self.records.plugin_data(&name, *number);
+                kept != (!data.is_null()).then_some(data)
+            })
+            .collect();
+        if !changed.is_empty() {
+            let updated = Records::update(&self.records_path, |records| {
+                for (number, data) in changed {
+                    records.set_plugin_data(&name, number, data);
+                }
+            });
+            match updated {
+                Ok(records) => {
+                    self.records = records;
+                    // A show reply that changes data does not ask for another show.
+                    if !show {
+                        self.show_plugin(index);
+                    }
+                }
+                Err(e) => self.toast(format!("Plugin {name}: {e:#}"), Tone::Bad),
+            }
+        }
+        if show {
+            return;
+        }
+        // The message that it was being asked goes, with or without one of its own.
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.text == asking(&name))
+        {
+            self.toast = None;
+        }
+        if let Some(message) = message {
+            let tone = match tone {
+                plugins::Tone::Good => Tone::Good,
+                plugins::Tone::Info => Tone::Info,
+                plugins::Tone::Bad => Tone::Bad,
+            };
+            self.toast(message, tone);
+        }
+        if let Some(pick) = pick {
+            if self.editor.is_some() {
+                self.toast(
+                    format!("Plugin {name} asked you to pick, but a note is open"),
+                    Tone::Bad,
+                );
+            } else {
+                self.help_open = false;
+                self.searching = false;
+                let loads = pick.load.clone();
+                let tags: Vec<u64> = loads
+                    .iter()
+                    .map(|_| {
+                        self.last_tag += 1;
+                        self.last_tag
+                    })
+                    .collect();
+                self.picker = Some(Picker::new(index, numbers.clone(), pick, &tags));
+                for (load, tag) in loads.iter().zip(tags) {
+                    self.start_load(index, &numbers, load, tag);
+                }
+            }
+        }
+    }
+
+    /// The color of a plugin's mark.
+    fn mark_color(&self, shown: &Shown) -> Color {
+        shown
+            .color
+            .map_or(self.palette.text, |hue| self.palette.hue(hue))
+    }
+
+    /// What plugin `index` draws for pull request `number`, when it draws anything.
+    fn plugin_shown(&self, index: usize, number: u64) -> Option<&Shown> {
+        self.plugins[index]
+            .shown
+            .get(&number)
+            .filter(|shown| shown.mark.is_some() || !shown.line.trim().is_empty())
+    }
+
+    fn open_editor(&mut self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let record = self.records.records.get(&row.pr.number);
+        self.editor = Some(Editor::new(
+            row.pr.number,
+            basis(&row.pr),
+            record.and_then(|record| record.verdict),
+            record.map(|record| record.note.clone()).unwrap_or_default(),
+        ));
+        self.detail_open = true;
+    }
+
+    /// Writes the editor's record. A record with no note and no verdict is removed.
+    fn save_editor(&mut self) {
+        let Some(editor) = self.editor.take() else {
+            return;
+        };
+        let note = editor.note.text().trim().to_owned();
+        let removed = note.is_empty() && editor.verdict.is_none();
+        let by = if self.viewer.is_empty() {
+            std::env::var("USER").unwrap_or_else(|_| "unknown".to_owned())
+        } else {
+            self.viewer.clone()
+        };
+        let updated = Records::update(&self.records_path, |records| {
+            if removed {
+                records.records.remove(&editor.number);
+            } else {
+                records.records.insert(
+                    editor.number,
+                    Record {
+                        note,
+                        verdict: editor.verdict,
+                        by,
+                        at: self.now.unwrap_or_else(Timestamp::now),
+                        basis: editor.basis,
+                    },
+                );
+            }
+        });
+        match updated {
+            Ok(records) => {
+                self.records = records;
+                let done = if removed { "Removed" } else { "Saved" };
+                self.toast(format!("{done} the note on #{}", editor.number), Tone::Good);
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+        self.keep_selection_listed();
+    }
+
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Move(by) => self.move_selection(by),
+            Action::First => self.move_selection(isize::MIN / 2),
+            Action::Last => self.move_selection(isize::MAX / 2),
+            Action::ToggleDetail => {
+                self.detail_open = !self.detail_open && self.selected.is_some();
+            }
+            Action::ScrollDetail(by) => {
+                self.detail_scroll = self.detail_scroll.saturating_add_signed(by);
+            }
+            Action::View(view) => self.view = view,
+            Action::ToggleView => {
+                self.view = match self.view {
+                    View::List => View::Stacks,
+                    View::Stacks => View::List,
+                };
+            }
+            Action::Show(show) => {
+                self.show = if self.show == show { Show::All } else { show };
+            }
+            Action::ShowAll => self.show = Show::All,
+            Action::Mine => self.mine = !self.mine,
+            Action::Target => self.cycle_target(),
+            Action::Search => self.searching = true,
+            Action::Open => self.open_in_browser(),
+            Action::Copy => self.copy_link(),
+            Action::Refresh => self.refresh(),
+            Action::Note => self.open_editor(),
+            Action::Help => self.help_open = !self.help_open,
+            Action::Quit => self.quit = true,
+            Action::Back => {
+                if self.help_open {
+                    self.help_open = false;
+                } else if self.detail_open {
+                    self.detail_open = false;
+                } else if !self.search.is_empty() {
+                    self.search.clear();
+                } else {
+                    self.show = Show::All;
+                    self.target = None;
+                    self.mine = false;
+                }
+            }
+            Action::Plugin(key) => self.press_plugin_key(key),
+        }
+        self.keep_selection_listed();
+    }
+
+    /// Takes one key press, click or paste.
+    pub fn handle(&mut self, event: &Event) {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(*key),
+            Event::Mouse(mouse) => self.mouse(*mouse),
+            Event::Paste(text) if self.picker.is_some() => {
+                if let Some(picker) = &mut self.picker {
+                    picker.paste(text);
+                }
+            }
+            Event::Paste(text) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.paste(text);
+                } else if self.searching {
+                    self.search.push_str(&text.replace(['\n', '\r'], " "));
+                    self.keep_selection_listed();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && key.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        if let Some(editor) = &mut self.editor {
+            match editor.key(key) {
+                editor::Outcome::Continue => {}
+                editor::Outcome::Save => self.save_editor(),
+                editor::Outcome::Drop => self.editor = None,
+            }
+            return;
+        }
+        if let Some(picker) = &mut self.picker {
+            match picker.key(key) {
+                picker::Outcome::Continue => {}
+                picker::Outcome::Pick(value) => self.picked(value),
+                picker::Outcome::Cancel => self.picker = None,
+            }
+            return;
+        }
+        if self.searching {
+            match key.code {
+                KeyCode::Esc => {
+                    self.search.clear();
+                    self.searching = false;
+                }
+                KeyCode::Enter => self.searching = false,
+                KeyCode::Backspace => {
+                    if self.search.pop().is_none() {
+                        self.searching = false;
+                    }
+                }
+                KeyCode::Down => self.move_selection(1),
+                KeyCode::Up => self.move_selection(-1),
+                KeyCode::Char('u') if ctrl => self.search.clear(),
+                KeyCode::Char(c) if !ctrl && !alt => self.search.push(c),
+                _ => {}
+            }
+            self.keep_selection_listed();
+            return;
+        }
+        if self.help_open {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
+                self.help_open = false;
+            }
+            return;
+        }
+        if ctrl || alt {
+            return;
+        }
+        if let Some(action) = self.action_for(key.code) {
+            self.act(action);
+        }
+    }
+
+    /// What a key does: gh-tui's own keys first, then the plugins'.
+    fn action_for(&self, code: KeyCode) -> Option<Action> {
+        let detail = self.detail_open && self.selected.is_some();
+        Self::builtin_action(code, detail).or_else(|| match code {
+            KeyCode::Char(c) => self
+                .plugin_keys
+                .iter()
+                .position(|(_, key)| key.key == c)
+                .map(Action::Plugin),
+            _ => None,
+        })
+    }
+
+    /// What one of gh-tui's own keys does. `detail` is true while the details are open.
+    fn builtin_action(code: KeyCode, detail: bool) -> Option<Action> {
+        Some(match code {
+            KeyCode::Char('j') | KeyCode::Down => Action::Move(1),
+            KeyCode::Char('k') | KeyCode::Up => Action::Move(-1),
+            KeyCode::PageDown if detail => Action::ScrollDetail(5),
+            KeyCode::PageUp if detail => Action::ScrollDetail(-5),
+            KeyCode::PageDown => Action::Move(10),
+            KeyCode::PageUp => Action::Move(-10),
+            KeyCode::Char('g') | KeyCode::Home => Action::First,
+            KeyCode::Char('G') | KeyCode::End => Action::Last,
+            KeyCode::Enter => Action::ToggleDetail,
+            KeyCode::Esc => Action::Back,
+            KeyCode::Tab | KeyCode::BackTab => Action::ToggleView,
+            KeyCode::Char(c @ '1'..='5') => {
+                Action::Show(Show::Status(Status::ALL[c as usize - '1' as usize]))
+            }
+            KeyCode::Char('6') => Action::Show(Show::NeedsReading),
+            KeyCode::Char('0') => Action::ShowAll,
+            KeyCode::Char('m') => Action::Mine,
+            KeyCode::Char('t') => Action::Target,
+            KeyCode::Char('/') => Action::Search,
+            KeyCode::Char('o') => Action::Open,
+            KeyCode::Char('y') => Action::Copy,
+            KeyCode::Char('r') => Action::Refresh,
+            KeyCode::Char('n') => Action::Note,
+            KeyCode::Char('?') => Action::Help,
+            KeyCode::Char('q') => Action::Quit,
+            _ => return None,
+        })
+    }
+
+    fn mouse(&mut self, mouse: MouseEvent) {
+        let at = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = self.hits.iter().rev().find(|(area, _)| area.contains(at));
+                let Some(&(_, hit)) = hit else { return };
+                let now = Instant::now();
+                let double = self
+                    .last_click
+                    .is_some_and(|(then, last)| last == hit && now - then < DOUBLE_CLICK);
+                self.last_click = Some((now, hit));
+                match hit {
+                    Hit::Act(action) => self.act(action),
+                    Hit::Row(number) => {
+                        self.select(number);
+                        self.detail_open = true;
+                        if double {
+                            self.open_in_browser();
+                        }
+                    }
+                    Hit::Editor(hit) => {
+                        let outcome = match &mut self.editor {
+                            Some(editor) => editor.click(hit),
+                            None => editor::Outcome::Continue,
+                        };
+                        match outcome {
+                            editor::Outcome::Continue => {}
+                            editor::Outcome::Save => self.save_editor(),
+                            editor::Outcome::Drop => self.editor = None,
+                        }
+                    }
+                    Hit::Pick(place) => {
+                        let outcome = match &mut self.picker {
+                            Some(picker) => picker.click(place),
+                            None => picker::Outcome::Continue,
+                        };
+                        if let picker::Outcome::Pick(value) = outcome {
+                            self.picked(value);
+                        }
+                    }
+                    Hit::Nothing => {}
+                }
+            }
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let down = mouse.kind == MouseEventKind::ScrollDown;
+                if let Some(picker) = &mut self.picker {
+                    picker.move_by(if down { 1 } else { -1 });
+                    return;
+                }
+                if self.help_open || self.editor.is_some() {
+                    return;
+                }
+                if self.detail_area.is_some_and(|area| area.contains(at)) {
+                    self.act(Action::ScrollDetail(if down { 3 } else { -3 }));
+                } else {
+                    self.act(Action::Move(if down { 1 } else { -1 }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn hit(&mut self, area: Rect, hit: Hit) {
+        if area.width > 0 && area.height > 0 {
+            self.hits.push((area, hit));
+        }
+    }
+
+    /// Draws one frame.
+    pub fn render(&mut self, frame: &mut Frame) {
+        self.hits.clear();
+        self.detail_area = None;
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.until <= Instant::now())
+        {
+            self.toast = None;
+        }
+        self.keep_selection_listed();
+        let p = self.palette;
+        let area = frame.area();
+        frame.render_widget(Block::new().style(Style::new().bg(p.base).fg(p.text)), area);
+
+        let counts = self.counts();
+        let tiles = area.width >= TILES_FROM;
+        let reading_tile = area.width >= READING_TILE_FROM;
+        // GitHub's error, or else what is wrong with the plugins.
+        let problem = self
+            .error
+            .clone()
+            .or_else(|| (!self.problems.is_empty()).then(|| self.problems.join("; ")));
+        let [title, tabs, error, strip, tile_row, main, keys] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(u16::from(problem.is_some())),
+            Constraint::Length(1),
+            Constraint::Length(if tiles { 4 } else { 1 }),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        self.title_bar(frame, title);
+        self.tabs_row(frame, tabs, tiles && !reading_tile, &counts);
+        if let Some(message) = &problem {
+            let line = Line::styled(
+                truncate(message, (error.width as usize).saturating_sub(2)),
+                p.red,
+            );
+            frame.render_widget(line, error.inner(ratatui::layout::Margin::new(1, 0)));
+        }
+        self.strip(frame, strip, &counts);
+        if tiles {
+            self.tiles(frame, tile_row, &counts, reading_tile);
+        } else {
+            self.tile_line(frame, tile_row, &counts);
+        }
+
+        let detail = self.detail_open && self.selected_row().is_some();
+        let side = detail && area.width >= SIDE_DETAIL_FROM;
+        let over = detail && !side;
+        let popup = self.help_open || self.editor.is_some() || self.picker.is_some();
+        let focus = !popup && !over && !self.searching;
+        let side_width = if side {
+            (area.width * 36 / 100).clamp(40, 56)
+        } else {
+            0
+        };
+        let [list_area, detail_area] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(side_width)]).areas(main);
+        if self.fetched_at.is_none() {
+            let message = if self.error.is_some() {
+                "Nothing to show. Press r to try again."
+            } else {
+                "Reading pull requests from GitHub…"
+            };
+            let at = Rect {
+                y: list_area.y + list_area.height / 2,
+                height: 1.min(list_area.height),
+                ..list_area
+            };
+            frame.render_widget(Line::styled(message, p.overlay1).centered(), at);
+        } else {
+            match self.view {
+                View::List => self.list(frame, list_area, focus),
+                View::Stacks => self.stacks(frame, list_area, focus),
+            }
+        }
+        if side {
+            self.detail(frame, detail_area, false);
+        } else if over {
+            let below_title = Rect {
+                y: area.y + 1,
+                height: area.height.saturating_sub(2),
+                ..area
+            };
+            self.detail(frame, below_title, true);
+        }
+        self.key_bar(frame, keys);
+        if self.help_open {
+            self.help(frame, area);
+        } else if let Some(editor) = &self.editor
+            && let Some(row) = self.row(editor.number)
+        {
+            let mut hits = Vec::new();
+            editor.render(frame, area, &p, row, &mut hits);
+            self.hits.push((area, Hit::Nothing));
+            self.hits
+                .extend(hits.into_iter().map(|(rect, hit)| (rect, Hit::Editor(hit))));
+        }
+        if let Some(picker) = &mut self.picker {
+            let mut hits = Vec::new();
+            let spinner = spinner(self.started);
+            picker.render(frame, area, &p, spinner, &mut hits);
+            self.hits.push((area, Hit::Nothing));
+            self.hits.extend(
+                hits.into_iter()
+                    .map(|(rect, place)| (rect, Hit::Pick(place))),
+            );
+        }
+    }
+}
+
+/// The spinner's frame at this moment, for something that runs since `started`.
+fn spinner(started: Instant) -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    FRAMES[(started.elapsed().as_millis() / 90) as usize % FRAMES.len()]
+}
+
+/// What the key bar says while a plugin works on a key's action.
+fn asking(plugin: &str) -> String {
+    format!("Asking {plugin}…")
+}
+
+/// Puts `text` on the clipboard with OSC 52, which works over ssh. tmux passes it on when
+/// its `set-clipboard` option is on.
+fn copy_to_clipboard(text: &str) {
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
+    let _ = out.flush();
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// How long ago `then` was, in the largest unit that fits: `40 s`, `12 min`, `5 h`, `3 d`.
+fn ago(then: Timestamp, now: Timestamp) -> String {
+    let seconds = now.duration_since(then).as_secs().max(0);
+    match seconds {
+        ..60 => format!("{seconds} s"),
+        60..3600 => format!("{} min", seconds / 60),
+        3600..86_400 => format!("{} h", seconds / 3600),
+        _ => format!("{} d", seconds / 86_400),
+    }
+}
+
+/// The day of `at` in the local time zone, such as `7 Dec`.
+fn day(at: Timestamp) -> String {
+    at.to_zoned(jiff::tz::TimeZone::system())
+        .strftime("%-d %b")
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ago_uses_the_largest_unit_that_fits() {
+        let now: Timestamp = "2026-12-08T12:00:00Z".parse().unwrap();
+        let before = |seconds: i64| now - jiff::SignedDuration::from_secs(seconds);
+        assert_eq!(ago(before(40), now), "40 s");
+        assert_eq!(ago(before(12 * 60 + 5), now), "12 min");
+        assert_eq!(ago(before(5 * 3600), now), "5 h");
+        assert_eq!(ago(before(3 * 86_400 + 60), now), "3 d");
+        assert_eq!(
+            ago(now, before(10)),
+            "0 s",
+            "a clock that runs behind GitHub's"
+        );
+    }
+
+    #[test]
+    fn base64_pads_to_whole_groups() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"https://x"), "aHR0cHM6Ly94");
+    }
+}

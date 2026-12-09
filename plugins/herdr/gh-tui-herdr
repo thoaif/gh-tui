@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# gh-tui plugin for herdr: links a pull request to a herdr tab, on this machine or on a
+# machine saved in herdr.
+#
+# gh-tui runs it with an action, and the pull requests as JSON on stdin:
+#   go          the h key: go to the pull request's tab, or ask which workspace to make
+#               it in, with this machine's workspaces at once and each saved machine's
+#               as it answers
+#   workspaces  read one saved machine's workspaces, for that question
+#   create      make the tab in the workspace picked
+#   show        mark each pull request with what the agent in its tab is doing
+#
+# You run it from inside the herdr tab you want to link:
+#   gh-tui-herdr link NUMBER [-R OWNER/NAME]
+#   gh-tui-herdr unlink NUMBER [-R OWNER/NAME]
+#
+# It needs bash, jq, timeout and herdr, and gh-tui on PATH for link and unlink.
+set -euo pipefail
+
+# Seconds herdr has to answer, on this machine or a saved one. gh-tui stops this script,
+# and what it started, after 5.
+WAIT=2
+
+# Runs herdr on this machine, or with --machine when $1 names one. herdr prints JSON, its
+# errors too. Nothing is printed when herdr cannot be reached in time.
+on() {
+  local machine=$1
+  shift
+  if [[ -n $machine ]]; then
+    timeout -k 1 "$WAIT" herdr --machine "$machine" "$@" 2>/dev/null || true
+  else
+    timeout -k 1 "$WAIT" herdr "$@" 2>/dev/null || true
+  fi
+}
+
+fail() {
+  jq -n --arg message "$1" '{message: $message, tone: "bad"}'
+  exit 0
+}
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+# A workspace from `herdr workspace list` as an item to pick, on machine $machine, which
+# is "" for this one, named $where.
+ITEM='def item($machine; $where):
+  {label: .label, detail: $where,
+   value: {workspace: .workspace_id, workspace_label: .label,
+           machine: (if $machine == "" then null else $machine end),
+           machine_label: (if $machine == "" then null else $where end)}};'
+
+go_to_tab() {
+  local input number tab machine where info label
+  input=$(cat)
+  number=$(jq -r '.prs[0].pr.number' <<<"$input")
+  tab=$(jq -r '.prs[0].data.tab // empty' <<<"$input")
+  machine=$(jq -r '.prs[0].data.machine // empty' <<<"$input")
+  where=$(jq -r '.prs[0].data.machine_label // empty' <<<"$input")
+  command -v herdr >/dev/null || fail "herdr is not installed"
+
+  if [[ -n $tab ]]; then
+    info=$(on "$machine" tab get "$tab")
+    if jq -e '.result.tab' >/dev/null 2>&1 <<<"$info"; then
+      on "$machine" tab focus "$tab" >/dev/null
+      label=$(jq -r '.result.tab.label' <<<"$info")
+      jq -n --arg message "Went to herdr tab $label${where:+ on $where}" \
+        '{message: $message, tone: "good"}'
+      return
+    fi
+    # An error means the tab is gone, so a new one is made. No answer means no herdr.
+    jq -e '.error' >/dev/null 2>&1 <<<"$info" || fail "herdr${where:+ on $where} did not answer"
+  fi
+  pick_workspace "$number"
+}
+
+# Asks which workspace to make the tab in. This machine's workspaces are there at once;
+# gh-tui loads each enabled saved machine's with `workspaces`, all at the same time.
+pick_workspace() {
+  local number=$1 here machines
+  here=$(on "" workspace list)
+  machines=$(timeout -k 1 "$WAIT" herdr machine list --json 2>/dev/null || echo '[]')
+  jq -n --arg number "$number" --arg here "$here" --argjson machines "$machines" "$ITEM"'
+    (try ($here | fromjson | .result.workspaces) catch null) as $workspaces
+    | [$machines[]? | select(.enabled)
+       | {label: .label, action: "workspaces", value: {machine: .id, label: .label}}]
+      as $loads
+    | if $workspaces == null and $loads == [] then {message: "herdr is not running", tone: "bad"}
+      else {pick: {title: "Workspace for #\($number)", action: "create",
+                   items: [($workspaces // [])[] | item(""; "local")], load: $loads}}
+        + (if $workspaces == null
+           then {message: "herdr is not running on this machine", tone: "info"}
+           else {} end)
+      end'
+}
+
+# One saved machine's workspaces, as items. A machine that does not answer in time fails
+# the load, and gh-tui says so in the picker.
+machine_workspaces() {
+  local input machine where answer
+  input=$(cat)
+  machine=$(jq -r '.load.machine' <<<"$input")
+  where=$(jq -r '.load.label' <<<"$input")
+  answer=$(on "$machine" workspace list)
+  if ! jq -e '.result.workspaces' >/dev/null 2>&1 <<<"$answer"; then
+    echo "$where did not answer" >&2
+    exit 1
+  fi
+  jq -n --argjson answer "$answer" --arg machine "$machine" --arg where "$where" "$ITEM"'
+    {items: [$answer.result.workspaces[] | item($machine; $where)]}'
+}
+
+create_tab() {
+  local input number workspace workspace_label machine where created tab
+  input=$(cat)
+  number=$(jq -r '.prs[0].pr.number' <<<"$input")
+  workspace=$(jq -r '.picked.workspace' <<<"$input")
+  workspace_label=$(jq -r '.picked.workspace_label' <<<"$input")
+  machine=$(jq -r '.picked.machine // empty' <<<"$input")
+  where=$(jq -r '.picked.machine_label // empty' <<<"$input")
+  # Making a tab on another machine takes longer than reading.
+  WAIT=4
+  created=$(on "$machine" tab create --workspace "$workspace" --label "#$number" --focus)
+  tab=$(jq -r '.result.tab.tab_id // empty' <<<"$created" 2>/dev/null || true)
+  if [[ -z $tab ]]; then
+    fail "herdr${where:+ on $where} made no tab: $(
+      jq -r '.error.message // "no answer"' <<<"$created" 2>/dev/null || echo "no answer"
+    )"
+  fi
+  jq -n --arg pr "$number" --arg tab "$tab" --arg machine "$machine" --arg where "$where" \
+    --arg message "Made herdr tab #$number in $workspace_label${where:+ on $where}" '
+    {message: $message, tone: "good",
+     data: {($pr): ({tab: $tab}
+       + (if $machine == "" then {} else {machine: $machine, machine_label: $where} end))}}'
+}
+
+show() {
+  local input machines id suffix state='{}'
+  input=$(cat)
+  machines=$(jq -r '[.prs[].data.machine? // empty] | unique | .[]' <<<"$input")
+  on "" tab list >"$scratch/tabs" &
+  on "" workspace list >"$scratch/workspaces" &
+  for id in $machines; do
+    on "$id" tab list >"$scratch/tabs-$id" &
+    on "$id" workspace list >"$scratch/workspaces-$id" &
+  done
+  wait
+  for id in "" $machines; do
+    suffix=${id:+-$id}
+    state=$(jq -cn --argjson state "$state" --arg id "$id" \
+      --rawfile tabs "$scratch/tabs$suffix" --rawfile workspaces "$scratch/workspaces$suffix" '
+      def parsed($text): try ($text | fromjson) catch null;
+      $state + {($id): {
+        tabs: (parsed($tabs) | .result.tabs? // null),
+        workspaces: (parsed($workspaces) | .result.workspaces? // []
+                     | map({key: .workspace_id, value: .label}) | from_entries)}}')
+  done
+  jq -n --argjson input "$input" --argjson state "$state" '
+    def agent($status):
+      if $status == "working" then {mark: "»", color: "yellow", says: "agent working"}
+      elif $status == "blocked" then {mark: "!", color: "red", says: "agent waiting on you"}
+      elif $status == "done" then {mark: "·", color: "green", says: "agent done"}
+      elif $status == "idle" then {mark: "·", color: "subtext", says: "agent idle"}
+      else {mark: "·", color: "overlay", says: "no agent"} end;
+    {show: ($input.prs | map(
+      (.data // {}) as $data
+      | ($data.machine // "") as $machine
+      | ($data.machine_label // $machine) as $where
+      | $state[$machine] as $here
+      | {key: (.pr.number | tostring), value: (
+          if $data.tab == null then {line: "No tab. Press h to make one."}
+          elif $here.tabs == null then
+            {line: (if $machine == "" then "herdr is not running" else "\($where) did not answer" end)}
+          elif ([$here.tabs[] | select(.tab_id == $data.tab)] | length) == 0 then
+            {mark: "?", color: "overlay", line: "Its tab was closed. Press h to make a new one."}
+          else
+            first($here.tabs[] | select(.tab_id == $data.tab)) as $tab
+            | agent($tab.agent_status) as $agent
+            | ($here.workspaces[$tab.workspace_id] // $tab.workspace_id) as $workspace
+            | {mark: $agent.mark, color: $agent.color,
+               line: "\($agent.says) · \(if $machine == "" then "" else "\($where): " end)\($workspace) › \($tab.label)"}
+          end)})
+      | from_entries)}'
+}
+
+link_tab() {
+  local number=${1:?usage: gh-tui-herdr link NUMBER [-R OWNER/NAME]}
+  shift
+  if [[ -z ${HERDR_TAB_ID:-} ]]; then
+    echo "Run this inside the herdr tab to link." >&2
+    exit 1
+  fi
+  gh-tui data "$number" --plugin herdr --set "$(jq -cn --arg tab "$HERDR_TAB_ID" '{tab: $tab}')" "$@"
+  echo "Linked #$number to this tab."
+}
+
+unlink_tab() {
+  local number=${1:?usage: gh-tui-herdr unlink NUMBER [-R OWNER/NAME]}
+  shift
+  gh-tui data "$number" --plugin herdr --clear "$@"
+  echo "Unlinked #$number."
+}
+
+case "${1:-}" in
+  go) go_to_tab ;;
+  workspaces) machine_workspaces ;;
+  create) create_tab ;;
+  show) show ;;
+  link) shift; link_tab "$@" ;;
+  unlink) shift; unlink_tab "$@" ;;
+  *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

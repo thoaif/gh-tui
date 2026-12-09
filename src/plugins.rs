@@ -1,0 +1,1019 @@
+//! Plugins: programs that add keys to the TUI, and fill one character of each pull
+//! request's row in the list and one row of its details.
+//!
+//! A plugin is a folder in `~/.config/gh-tui/plugins/` with a `plugin.json` manifest that
+//! names its command and its keys. gh-tui runs the command with an action as its last
+//! argument, writes the pull requests as JSON to its stdin, and reads a [`Reply`] from
+//! its stdout. `docs/plugins.md` describes the protocol.
+
+use std::collections::BTreeMap;
+use std::io::{ErrorKind, Read, Write as _};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use jiff::Timestamp;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use unicode_width::UnicodeWidthStr;
+
+use crate::config::PluginSettings;
+use crate::rules::Row;
+
+/// The version of the protocol this build speaks.
+pub const PROTOCOL: u32 = 1;
+/// The action that fills a plugin's column and detail row.
+pub const SHOW: &str = "show";
+/// The manifest's name in a plugin's folder.
+pub const MANIFEST: &str = "plugin.json";
+/// How long a plugin may take to answer before it is stopped.
+const TIMEOUT: Duration = Duration::from_secs(5);
+/// The most of a plugin's output that is read.
+const MAX_OUTPUT: u64 = 1 << 20;
+/// The most items a pick may offer.
+const MAX_ITEMS: usize = 1000;
+/// The most sources a pick may load items from.
+const MAX_LOADS: usize = 20;
+
+/// A plugin's `plugin.json`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    protocol: u32,
+    name: String,
+    run: Vec<String>,
+    heading: Option<String>,
+    show_every: Option<u64>,
+    #[serde(default)]
+    keys: Vec<ManifestKey>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestKey {
+    key: String,
+    action: String,
+    help: String,
+}
+
+/// A plugin as it was loaded.
+#[derive(Clone, Debug)]
+pub struct Plugin {
+    pub name: String,
+    /// The folder its manifest is in.
+    pub dir: PathBuf,
+    /// The command, with the parts that start with `./` made into paths in `dir`.
+    run: Vec<String>,
+    /// The character above its column in the list.
+    pub heading: char,
+    /// How often its column is filled again by itself, besides when something changes.
+    pub show_every: Option<Duration>,
+    pub keys: Vec<Key>,
+    /// How long it may take to answer.
+    pub timeout: Duration,
+}
+
+/// A key a plugin adds, and the action it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Key {
+    pub key: char,
+    pub action: String,
+    /// A line for the list of keys.
+    pub help: String,
+}
+
+/// Loads every plugin in `dir` that `settings` leave on, in the order of their folders'
+/// names. A plugin that cannot be loaded is left out, and why goes into the problems
+/// returned, as does a setting for a plugin that is not there.
+pub fn load(dir: &Path, settings: &BTreeMap<String, PluginSettings>) -> (Vec<Plugin>, Vec<String>) {
+    let mut plugins = Vec::new();
+    let mut problems = Vec::new();
+    let mut folders: Vec<PathBuf> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| {
+                let hidden = path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with('.'));
+                path.is_dir() && !hidden
+            })
+            .collect(),
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            problems.push(format!("could not read {}: {e}", dir.display()));
+            Vec::new()
+        }
+    };
+    folders.sort();
+    let mut names: Vec<String> = Vec::new();
+    for folder in folders {
+        let plugin = match read(&folder) {
+            Ok(plugin) => plugin,
+            Err(e) => {
+                problems.push(format!("{e:#}"));
+                continue;
+            }
+        };
+        if names.contains(&plugin.name) {
+            problems.push(format!(
+                "{} is a second plugin named {}",
+                folder.display(),
+                plugin.name
+            ));
+            continue;
+        }
+        names.push(plugin.name.clone());
+        let settings = settings.get(&plugin.name).cloned().unwrap_or_default();
+        if !settings.enabled {
+            continue;
+        }
+        match plugin.with_settings(&settings) {
+            Ok(plugin) => plugins.push(plugin),
+            Err(e) => problems.push(format!("{e:#}")),
+        }
+    }
+    for name in settings.keys() {
+        if !names.contains(name) {
+            problems.push(format!(
+                "the config sets plugin {name}, which is not in {}",
+                dir.display()
+            ));
+        }
+    }
+    (plugins, problems)
+}
+
+/// Reads the plugin in `folder`.
+fn read(folder: &Path) -> Result<Plugin> {
+    let folder = std::path::absolute(folder)?;
+    let path = folder.join(MANIFEST);
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    let manifest: Manifest = serde_json::from_str(&text)
+        .with_context(|| format!("{} is not a plugin manifest", path.display()))?;
+    let at = path.display();
+    ensure!(
+        manifest.protocol == PROTOCOL,
+        "{at} is for protocol {}, and this gh-tui speaks protocol {PROTOCOL}",
+        manifest.protocol
+    );
+    let name = manifest.name;
+    ensure!(
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'),
+        "{at}: the name {name:?} is not lowercase letters, digits, - and _"
+    );
+    ensure!(!manifest.run.is_empty(), "{at}: `run` is empty");
+    let run = manifest
+        .run
+        .iter()
+        .map(|part| {
+            if part.starts_with("./") || part.starts_with("../") {
+                folder.join(part).to_string_lossy().into_owned()
+            } else {
+                part.clone()
+            }
+        })
+        .collect();
+    let heading = match &manifest.heading {
+        Some(heading) => one_cell(heading)
+            .with_context(|| format!("{at}: the heading {heading:?} is not one character"))?,
+        None => name.chars().next().expect("the name is not empty"),
+    };
+    let mut keys: Vec<Key> = Vec::new();
+    for ManifestKey { key, action, help } in manifest.keys {
+        ensure!(
+            !action.is_empty() && action != SHOW,
+            "{at}: a key's action cannot be {action:?}"
+        );
+        ensure!(
+            !keys.iter().any(|k| k.action == action),
+            "{at}: two keys run {action}"
+        );
+        let key =
+            one_key(&key).with_context(|| format!("{at}: the key {key:?} is not one character"))?;
+        ensure!(
+            !keys.iter().any(|k| k.key == key),
+            "{at}: two actions have the key {key}"
+        );
+        keys.push(Key { key, action, help });
+    }
+    Ok(Plugin {
+        name,
+        dir: folder,
+        run,
+        heading,
+        show_every: manifest
+            .show_every
+            .filter(|&seconds| seconds > 0)
+            .map(Duration::from_secs),
+        keys,
+        timeout: TIMEOUT,
+    })
+}
+
+impl Plugin {
+    /// The plugin with the keys `settings` give in place of its own.
+    fn with_settings(mut self, settings: &PluginSettings) -> Result<Self> {
+        for (action, key) in &settings.keys {
+            let new = one_key(key).with_context(|| {
+                format!(
+                    "the config gives plugin {} the key {key:?}, which is not one character",
+                    self.name
+                )
+            })?;
+            let Some(found) = self.keys.iter_mut().find(|k| k.action == *action) else {
+                bail!(
+                    "the config sets a key for {action}, which plugin {} does not have",
+                    self.name
+                );
+            };
+            found.key = new;
+        }
+        Ok(self)
+    }
+}
+
+/// The character `text` is, when it is one character one cell wide.
+fn one_cell(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let c = chars.next()?;
+    (chars.next().is_none() && !c.is_control() && text.width() == 1).then_some(c)
+}
+
+/// The key `text` names: one character, not a space.
+fn one_key(text: &str) -> Option<char> {
+    one_cell(text).filter(|c| !c.is_whitespace())
+}
+
+/// One pull request as a plugin is sent it, with what the plugin keeps about it.
+#[derive(Serialize)]
+struct Entry<'a> {
+    pr: PrInfo<'a>,
+    data: Option<&'a Value>,
+}
+
+#[derive(Serialize)]
+struct PrInfo<'a> {
+    number: u64,
+    title: &'a str,
+    url: &'a str,
+    author: &'a str,
+    base: &'a str,
+    head: &'a str,
+    draft: bool,
+    status: &'static str,
+    updated_at: Timestamp,
+}
+
+#[derive(Serialize)]
+struct Request<'a> {
+    protocol: u32,
+    repo: &'a str,
+    action: &'a str,
+    prs: Vec<Entry<'a>>,
+    /// The value of the item picked, for the action a pick named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    picked: Option<&'a Value>,
+    /// The value of the source to load, for a load's action.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    load: Option<&'a Value>,
+}
+
+/// What a plugin reads on stdin: the action, the pull requests it is about and, after a
+/// pick, the value of the item picked, or for a load, the value of the source to load.
+pub fn request(
+    repo: &str,
+    action: &str,
+    prs: &[(&Row, Option<&Value>)],
+    picked: Option<&Value>,
+    load: Option<&Value>,
+) -> Vec<u8> {
+    let prs = prs
+        .iter()
+        .map(|&(row, data)| Entry {
+            pr: PrInfo {
+                number: row.pr.number,
+                title: &row.pr.title,
+                url: &row.pr.url,
+                author: &row.pr.author,
+                base: &row.pr.base,
+                head: &row.pr.head,
+                draft: row.pr.is_draft,
+                status: row.status.name(),
+                updated_at: row.pr.updated_at,
+            },
+            data,
+        })
+        .collect();
+    let request = Request {
+        protocol: PROTOCOL,
+        repo,
+        action,
+        prs,
+        picked,
+        load,
+    };
+    serde_json::to_vec(&request).expect("the request is plain data")
+}
+
+/// What a plugin answers on stdout. Every field may be left out, and so may the answer.
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Reply {
+    /// A message for the key bar. A `show` reply's message is not shown.
+    pub message: Option<String>,
+    pub tone: Tone,
+    /// What to keep about each pull request, in place of what was kept. `null` removes it.
+    pub data: BTreeMap<u64, Value>,
+    /// What to draw for each pull request. A `show` reply replaces all of it; another
+    /// reply changes the pull requests it names.
+    pub show: BTreeMap<u64, Shown>,
+    /// A list to pick one item from. A `show` reply cannot have one.
+    pub pick: Option<Pick>,
+    /// The items a load's action found, for the pick that named the load. Only a reply
+    /// to a load has them, and nothing else.
+    pub items: Vec<Item>,
+}
+
+/// A list the person picks one item from. gh-tui then runs `action` about the same pull
+/// requests, and sends the item's value as `picked`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pick {
+    pub title: String,
+    pub action: String,
+    /// The items there are at once.
+    #[serde(default)]
+    pub items: Vec<Item>,
+    /// Sources of more items, slower to read. The picker opens with `items`, and gh-tui
+    /// runs each load's action at the same time, adding the items each one finds.
+    #[serde(default)]
+    pub load: Vec<Load>,
+}
+
+/// A source of more items for a pick.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Load {
+    /// Shown with a spinner while it loads.
+    pub label: String,
+    /// The action that reads the items, sent the value as `load`.
+    pub action: String,
+    #[serde(default)]
+    pub value: Value,
+}
+
+/// One item of a pick.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Item {
+    pub label: String,
+    /// Drawn after the label, fainter.
+    #[serde(default)]
+    pub detail: String,
+    /// What the plugin is sent back when this item is picked.
+    #[serde(default)]
+    pub value: Value,
+}
+
+impl Reply {
+    /// Refuses what the format allows and the protocol does not.
+    fn check(&self, action: &str) -> Result<()> {
+        let Some(pick) = &self.pick else {
+            return Ok(());
+        };
+        ensure!(action != SHOW, "a show reply cannot ask to pick");
+        ensure!(
+            !pick.action.is_empty() && pick.action != SHOW,
+            "a pick cannot run the action {:?}",
+            pick.action
+        );
+        ensure!(
+            !pick.items.is_empty() || !pick.load.is_empty(),
+            "a pick has no items and nothing to load"
+        );
+        ensure!(
+            pick.items.len() <= MAX_ITEMS,
+            "a pick has more than {MAX_ITEMS} items"
+        );
+        ensure!(
+            pick.load.len() <= MAX_LOADS,
+            "a pick loads from more than {MAX_LOADS} sources"
+        );
+        for load in &pick.load {
+            ensure!(
+                !load.action.is_empty() && load.action != SHOW,
+                "a load cannot run the action {:?}",
+                load.action
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tone {
+    Good,
+    #[default]
+    Info,
+    Bad,
+}
+
+/// What a plugin draws for one pull request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Shown {
+    /// One character one cell wide, in the plugin's column of the list and in Stacks.
+    #[serde(deserialize_with = "mark")]
+    pub mark: Option<char>,
+    /// The mark's color.
+    pub color: Option<Hue>,
+    /// One row of the details, cut to fit.
+    pub line: String,
+}
+
+/// The colors a mark may have: Catppuccin's names, so that it suits both themes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Hue {
+    Rosewater,
+    Pink,
+    Mauve,
+    Red,
+    Peach,
+    Yellow,
+    Green,
+    Teal,
+    Sky,
+    Blue,
+    Lavender,
+    Text,
+    Subtext,
+    Overlay,
+}
+
+fn mark<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<char>, D::Error> {
+    let Some(text) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    one_cell(&text).map(Some).ok_or_else(|| {
+        D::Error::custom(format!(
+            "the mark {text:?} is not one character one cell wide"
+        ))
+    })
+}
+
+/// Runs `action` with `input` on stdin, and reads the reply. A plugin that takes longer
+/// than its timeout is stopped, with what it started.
+pub fn run(plugin: &Plugin, action: &str, input: &[u8]) -> Result<Reply> {
+    let output = execute(plugin, action, input)?;
+    if output.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Reply::default());
+    }
+    let reply: Reply = serde_json::from_slice(&output).context("its answer is not a reply")?;
+    reply.check(action)?;
+    Ok(reply)
+}
+
+fn execute(plugin: &Plugin, action: &str, input: &[u8]) -> Result<Vec<u8>> {
+    let (program, args) = plugin.run.split_first().expect("`run` is not empty");
+    let mut child = Command::new(program)
+        .args(args)
+        .arg(action)
+        .env("GH_TUI_PLUGIN_DIR", &plugin.dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // A process group of its own, so that stopping it stops what it started.
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("could not run {program}"))?;
+    let deadline = Instant::now() + plugin.timeout;
+    // Its input and output go through threads of their own, so that a plugin that writes
+    // before it reads, or leaves a process holding its output, cannot hold this one up.
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let input = input.to_vec();
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let stdout = read_all(child.stdout.take().expect("stdout is piped"));
+    let stderr = read_all(child.stderr.take().expect("stderr is piped"));
+    let status = loop {
+        if let Some(status) = child.try_wait().context("could not wait for it")? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            stop(&mut child);
+            bail!("gave no answer within {} s", plugin.timeout.as_secs_f32());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let left = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(100));
+    let Ok(output) = stdout.recv_timeout(left) else {
+        stop(&mut child);
+        bail!("exited but left a process holding its output open");
+    };
+    if !status.success() {
+        let said = stderr
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap_or_default();
+        let said = String::from_utf8_lossy(&said);
+        return Err(match said.trim().lines().last() {
+            Some(line) => anyhow!("{status}: {line}"),
+            None => anyhow!("{status}"),
+        });
+    }
+    Ok(output)
+}
+
+/// Kills the plugin and every process in its group.
+fn stop(child: &mut Child) {
+    let group = rustix::process::Pid::from_child(child);
+    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Reads `pipe` to its end on a thread, and sends what it read.
+fn read_all(pipe: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.take(MAX_OUTPUT).read_to_end(&mut bytes);
+        let _ = send.send(bytes);
+    });
+    receive
+}
+
+/// A plugin's answer to one call.
+pub struct Answer {
+    /// The plugin's place in the list [`Host::spawn`] was given.
+    pub plugin: usize,
+    pub action: String,
+    /// The pull requests the call was about.
+    pub numbers: Vec<u64>,
+    /// What the caller gave [`Host::call_now`] to know the answer by; 0 for [`Host::call`].
+    pub tag: u64,
+    pub reply: Result<Reply, String>,
+}
+
+struct Call {
+    action: String,
+    numbers: Vec<u64>,
+    input: Vec<u8>,
+}
+
+/// Runs plugin calls on a thread per plugin, so that a slow plugin holds up neither the
+/// interface nor another plugin.
+pub struct Host {
+    plugins: Vec<Plugin>,
+    calls: Vec<Sender<Call>>,
+    answer: Sender<Answer>,
+    answers: Receiver<Answer>,
+    /// Calls sent and not yet answered or dropped.
+    waiting: Arc<AtomicUsize>,
+}
+
+impl Host {
+    pub fn spawn(plugins: &[Plugin]) -> Self {
+        let (answer, answers) = mpsc::channel();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let calls = plugins
+            .iter()
+            .enumerate()
+            .map(|(index, plugin)| {
+                let (call, calls) = mpsc::channel::<Call>();
+                let (plugin, answer, waiting) = (plugin.clone(), answer.clone(), waiting.clone());
+                std::thread::spawn(move || {
+                    while let Ok(first) = calls.recv() {
+                        let mut queue: Vec<Call> =
+                            std::iter::once(first).chain(calls.try_iter()).collect();
+                        // Of the show calls waiting, only the last is worth making.
+                        let last = queue.iter().rposition(|call| call.action == SHOW);
+                        let before = queue.len();
+                        let mut i = 0;
+                        queue.retain(|call| {
+                            i += 1;
+                            call.action != SHOW || Some(i - 1) == last
+                        });
+                        waiting.fetch_sub(before - queue.len(), Ordering::Relaxed);
+                        for call in queue {
+                            let reply = run(&plugin, &call.action, &call.input)
+                                .map_err(|e| format!("{e:#}"));
+                            let sent = answer.send(Answer {
+                                plugin: index,
+                                action: call.action,
+                                numbers: call.numbers,
+                                tag: 0,
+                                reply,
+                            });
+                            waiting.fetch_sub(1, Ordering::Relaxed);
+                            if sent.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+                call
+            })
+            .collect();
+        Self {
+            plugins: plugins.to_vec(),
+            calls,
+            answer,
+            answers,
+            waiting,
+        }
+    }
+
+    /// Runs a call at once, on a thread of its own, beside the plugin's other calls: for
+    /// loading a pick's items from several sources at the same time. Its answer comes
+    /// through [`Host::answers`] with `tag`.
+    pub fn call_now(
+        &self,
+        plugin: usize,
+        action: &str,
+        numbers: Vec<u64>,
+        input: Vec<u8>,
+        tag: u64,
+    ) {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let (definition, answer, waiting) = (
+            self.plugins[plugin].clone(),
+            self.answer.clone(),
+            self.waiting.clone(),
+        );
+        let action = action.to_owned();
+        std::thread::spawn(move || {
+            let reply = run(&definition, &action, &input).map_err(|e| format!("{e:#}"));
+            let _ = answer.send(Answer {
+                plugin,
+                action,
+                numbers,
+                tag,
+                reply,
+            });
+            waiting.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+
+    /// Sends `plugin` the call about pull requests `numbers`. Its answer comes through
+    /// [`Host::answers`].
+    pub fn call(&self, plugin: usize, action: &str, numbers: Vec<u64>, input: Vec<u8>) {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let call = Call {
+            action: action.to_owned(),
+            numbers,
+            input,
+        };
+        if self.calls[plugin].send(call).is_err() {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The answers that have arrived since the last call.
+    pub fn answers(&self) -> impl Iterator<Item = Answer> + '_ {
+        self.answers.try_iter()
+    }
+
+    /// True while a call is waiting for its answer.
+    pub fn busy(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed) > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    /// An empty folder for one test.
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("gh-tui-plugins-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A plugin folder in `dir` with `manifest`, and `script` as `run.sh`.
+    fn plugin(dir: &Path, folder: &str, manifest: &str, script: &str) -> PathBuf {
+        let folder = dir.join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(MANIFEST), manifest).unwrap();
+        let script_path = folder.join("run.sh");
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        folder
+    }
+
+    /// A manifest that runs `run.sh` through `sh`, so that no test executes a file
+    /// another test thread may still hold open for writing.
+    fn manifest(name: &str, extra: &str) -> String {
+        format!(r#"{{"protocol": 1, "name": "{name}", "run": ["sh", "./run.sh"]{extra}}}"#)
+    }
+
+    #[test]
+    fn a_manifest_gives_a_plugin_whose_keys_the_config_can_change() {
+        let dir = scratch("load");
+        plugin(
+            &dir,
+            "herdr",
+            &manifest(
+                "herdr",
+                r#", "show_every": 5,
+                "keys": [{"key": "h", "action": "go", "help": "Go to the tab"}]"#,
+            ),
+            "",
+        );
+        plugin(&dir, "quiet", &manifest("quiet", r#", "heading": "⌂""#), "");
+        let (plugins, problems) = load(&dir, &BTreeMap::new());
+        assert_eq!(problems, Vec::<String>::new());
+        assert_eq!(plugins.len(), 2);
+        let herdr = &plugins[0];
+        assert_eq!((herdr.name.as_str(), herdr.heading), ("herdr", 'h'));
+        assert_eq!(herdr.show_every, Some(Duration::from_secs(5)));
+        assert_eq!(herdr.keys[0].key, 'h');
+        assert_eq!(herdr.run[1], dir.join("herdr/./run.sh").to_string_lossy());
+        assert_eq!(plugins[1].heading, '⌂');
+
+        let settings: BTreeMap<String, PluginSettings> = toml::from_str(
+            r#"
+            herdr = { keys = { go = "H" } }
+            quiet = { enabled = false }
+            "#,
+        )
+        .unwrap();
+        let (plugins, problems) = load(&dir, &settings);
+        assert_eq!(problems, Vec::<String>::new());
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].keys[0].key, 'H');
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_plugin_that_cannot_be_loaded_is_a_problem_and_leaves_the_others() {
+        let dir = scratch("problems");
+        plugin(&dir, "a-good", &manifest("good", ""), "");
+        let bad = [
+            (
+                "b-protocol",
+                r#"{"protocol": 2, "name": "b", "run": ["x"]}"#,
+                "protocol 2",
+            ),
+            ("c-name", &manifest("Herdr", ""), "is not lowercase"),
+            (
+                "d-heading",
+                &manifest("d", r#", "heading": "ab""#),
+                "not one character",
+            ),
+            (
+                "e-wide",
+                &manifest("e", r#", "heading": "界""#),
+                "not one character",
+            ),
+            (
+                "f-key",
+                &manifest(
+                    "f",
+                    r#", "keys": [{"key": "hh", "action": "go", "help": ""}]"#,
+                ),
+                "the key \"hh\"",
+            ),
+            (
+                "g-show",
+                &manifest(
+                    "g",
+                    r#", "keys": [{"key": "h", "action": "show", "help": ""}]"#,
+                ),
+                "cannot be \"show\"",
+            ),
+            (
+                "h-unknown",
+                &manifest("h", r#", "colour": "red""#),
+                "unknown field",
+            ),
+            (
+                "i-twice",
+                &manifest("good", ""),
+                "a second plugin named good",
+            ),
+        ];
+        for (folder, manifest, _) in &bad {
+            plugin(&dir, folder, manifest, "");
+        }
+        std::fs::create_dir_all(dir.join("j-empty")).unwrap();
+        std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+        let settings: BTreeMap<String, PluginSettings> =
+            toml::from_str("nothing = { enabled = false }").unwrap();
+        let (plugins, problems) = load(&dir, &settings);
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(problems.len(), bad.len() + 2, "{problems:#?}");
+        for (i, (_, _, says)) in bad.iter().enumerate() {
+            assert!(
+                problems[i].contains(says),
+                "{} does not say {says}",
+                problems[i]
+            );
+        }
+        assert!(problems[bad.len()].contains("could not read"));
+        assert!(problems[bad.len() + 1].contains("plugin nothing, which is not in"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reply_takes_marks_one_cell_wide_and_catppuccin_colors() {
+        let reply: Reply = serde_json::from_str(
+            r#"{"message": "Done", "tone": "good",
+                "data": {"7": {"tab": "w1:t2"}, "8": null},
+                "show": {"7": {"mark": "»", "color": "yellow", "line": "Working"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(reply.tone, Tone::Good);
+        assert_eq!(reply.data[&8], Value::Null);
+        assert_eq!(
+            reply.show[&7],
+            Shown {
+                mark: Some('»'),
+                color: Some(Hue::Yellow),
+                line: "Working".into()
+            }
+        );
+        for bad in [
+            r#"{"show": {"7": {"mark": "ab"}}}"#,
+            r#"{"show": {"7": {"mark": "👍"}}}"#,
+            r#"{"show": {"7": {"color": "orange"}}}"#,
+            r#"{"show": {"seven": {}}}"#,
+            r#"{"mesage": "typo"}"#,
+            r#"{"pick": {"title": "T", "action": "a", "items": [{"label": "x", "colour": 1}]}}"#,
+        ] {
+            assert!(serde_json::from_str::<Reply>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pick_needs_items_and_an_action_and_no_show() {
+        let pick = |action: &str, items: &str| -> Reply {
+            serde_json::from_str(&format!(
+                r#"{{"pick": {{"title": "Where?", "action": "{action}", "items": {items}}}}}"#
+            ))
+            .unwrap()
+        };
+        let good = pick(
+            "create",
+            r#"[{"label": "ground", "detail": "local", "value": 1}],
+               "load": [{"label": "lab", "action": "workspaces", "value": "m1"}]"#,
+        );
+        assert!(good.check("go").is_ok());
+        assert_eq!(good.pick.as_ref().unwrap().items[0].detail, "local");
+        assert!(good.check(SHOW).is_err(), "show cannot ask");
+        assert!(pick("show", r#"[{"label": "x"}]"#).check("go").is_err());
+        assert!(pick("", r#"[{"label": "x"}]"#).check("go").is_err());
+        assert!(pick("create", "[]").check("go").is_err());
+        let only_loads = pick(
+            "create",
+            r#"[], "load": [{"label": "lab", "action": "workspaces"}]"#,
+        );
+        assert!(
+            only_loads.check("go").is_ok(),
+            "the items can all come later"
+        );
+        let bad_load = pick(
+            "create",
+            r#"[], "load": [{"label": "lab", "action": "show"}]"#,
+        );
+        assert!(bad_load.check("go").is_err());
+        let item = pick("create", r#"[{"label": "x"}]"#)
+            .pick
+            .unwrap()
+            .items
+            .remove(0);
+        assert_eq!((item.detail.as_str(), item.value), ("", Value::Null));
+    }
+
+    fn one(dir: &Path, script: &str) -> Plugin {
+        plugin(dir, "p", &manifest("p", ""), script);
+        let (mut plugins, problems) = load(dir, &BTreeMap::new());
+        assert_eq!(problems, Vec::<String>::new());
+        plugins.remove(0)
+    }
+
+    #[test]
+    fn a_plugin_reads_its_action_and_input_and_may_answer_nothing() {
+        let dir = scratch("run");
+        let plugin = one(
+            &dir,
+            r#"read -r input
+            case "$1" in
+            echo) printf '{"message": %s}' "$input" ;;
+            fail) echo "it broke" >&2; exit 3 ;;
+            esac"#,
+        );
+        let reply = run(&plugin, "echo", b"\"hello\"\n").unwrap();
+        assert_eq!(reply.message.as_deref(), Some("hello"));
+        assert_eq!(run(&plugin, "quiet", b"{}\n").unwrap(), Reply::default());
+        let error = run(&plugin, "fail", b"{}\n").unwrap_err().to_string();
+        assert!(error.contains("3") && error.contains("it broke"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_plugin_that_hangs_is_stopped_with_what_it_started() {
+        let dir = scratch("hang");
+        let pid_file = dir.join("pid");
+        let mut plugin = one(
+            &dir,
+            &format!("sleep 30 &\necho $! > '{}'\nwait\n", pid_file.display()),
+        );
+        plugin.timeout = Duration::from_millis(300);
+        let started = Instant::now();
+        let error = run(&plugin, "go", b"{}").unwrap_err().to_string();
+        assert!(error.contains("no answer"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let stat = format!("/proc/{}/stat", pid.trim());
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            // Gone, or killed and not yet reaped.
+            std::fs::read_to_string(&stat).map_or(true, |s| s.contains(") Z "))
+        });
+        assert!(gone, "the sleep it started still runs");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn calls_made_now_run_beside_each_other_and_come_back_with_their_tags() {
+        let dir = scratch("now");
+        let plugin = one(
+            &dir,
+            "sleep 0.5; cat >/dev/null; printf '{\"items\": [{\"label\": \"%s\"}]}' \"$1\"",
+        );
+        let host = Host::spawn(&[plugin]);
+        let started = Instant::now();
+        host.call(0, "queued", vec![1], b"{}".to_vec());
+        host.call_now(0, "a", vec![1], b"{}".to_vec(), 7);
+        host.call_now(0, "b", vec![1], b"{}".to_vec(), 8);
+        while host.busy() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "one after another would take 1.5 s"
+        );
+        let mut answers: Vec<(u64, String)> = host
+            .answers()
+            .map(|answer| (answer.tag, answer.reply.unwrap().items[0].label.clone()))
+            .collect();
+        answers.sort();
+        assert_eq!(
+            answers,
+            [
+                (0, "queued".to_owned()),
+                (7, "a".to_owned()),
+                (8, "b".to_owned())
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_host_answers_each_call_and_runs_only_the_last_waiting_show() {
+        let dir = scratch("host");
+        let plugin = one(
+            &dir,
+            "sleep 0.2; cat >/dev/null; printf '{\"message\": \"%s\"}' \"$1\"",
+        );
+        let host = Host::spawn(&[plugin]);
+        host.call(0, "go", vec![1], b"{}".to_vec());
+        host.call(0, SHOW, vec![1], b"{}".to_vec());
+        host.call(0, SHOW, vec![1], b"{}".to_vec());
+        host.call(0, "again", vec![1], b"{}".to_vec());
+        assert!(host.busy());
+        let mut actions = Vec::new();
+        let started = Instant::now();
+        while host.busy() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for answer in host.answers() {
+            assert_eq!(answer.plugin, 0);
+            assert_eq!(answer.reply.unwrap().message.unwrap(), answer.action);
+            actions.push(answer.action);
+        }
+        // The first show was dropped for the second, which ran in its place.
+        assert_eq!(actions, ["go", "show", "again"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -1,0 +1,317 @@
+//! Reads the open pull requests of a repository with one GraphQL query, run through the
+//! `gh` CLI so that this program holds no token.
+
+use std::io::ErrorKind;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context as _, Result, bail};
+use jiff::Timestamp;
+use serde::Deserialize;
+
+use crate::model::{Checks, Comment, Decision, Pr, Review, ReviewState, Snapshot, Threads};
+
+/// One page costs about 29 of the 5,000 API points an hour. `gh --paginate` needs the
+/// cursor variable to be called `endCursor`.
+const QUERY: &str = "query($owner: String!, $name: String!, $endCursor: String) {
+  viewer { login }
+  rateLimit { remaining }
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title url isDraft isCrossRepository updatedAt
+        author { login }
+        baseRefName headRefName headRefOid
+        reviewDecision
+        labels(first: 20) { nodes { name } }
+        assignees(first: 10) { nodes { login } }
+        reviewRequests(first: 10) { nodes { requestedReviewer {
+          ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug }
+        } } }
+        reviews(last: 50) { nodes { author { login } state submittedAt } }
+        commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
+        comments(last: 30) { nodes { author { __typename login } createdAt } }
+        reviewThreads(first: 50) { totalCount nodes {
+          isResolved comments(last: 1) { nodes { author { login } } }
+        } }
+      }
+    }
+  }
+}";
+
+/// Fetches every open pull request of `repo` (`OWNER/NAME`).
+pub fn fetch(repo: &str) -> Result<Snapshot> {
+    let (owner, name) = repo
+        .split_once('/')
+        .with_context(|| format!("`{repo}` is not OWNER/NAME"))?;
+    let output = Command::new("gh")
+        .args(["api", "graphql", "--paginate", "--slurp"])
+        .args(["-f", &format!("query={QUERY}")])
+        .args([
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("name={name}"),
+        ])
+        .stdin(Stdio::null())
+        .output();
+    let output = match output {
+        Ok(output) => output,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            bail!("the GitHub CLI `gh` is not installed or not on PATH")
+        }
+        Err(e) => return Err(e).context("could not run `gh`"),
+    };
+    if !output.status.success() {
+        // gh starts its own messages with `gh:`.
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    let pages = String::from_utf8(output.stdout).context("gh printed text that is not UTF-8")?;
+    parse(repo, &pages, Timestamp::now())
+}
+
+/// Turns the pages `gh api graphql --paginate --slurp` printed into a snapshot.
+pub fn parse(repo: &str, pages: &str, fetched_at: Timestamp) -> Result<Snapshot> {
+    let pages: Vec<Page> = serde_json::from_str(pages).context("unexpected answer from GitHub")?;
+    let mut viewer = String::new();
+    let mut rate_remaining = None;
+    let mut prs = Vec::new();
+    for page in pages {
+        viewer = page.data.viewer.login;
+        rate_remaining = page.data.rate_limit.map(|r| r.remaining);
+        let repository = page
+            .data
+            .repository
+            .with_context(|| format!("GitHub has no repository `{repo}` that you can read"))?;
+        prs.extend(repository.pull_requests.into_iter().map(pr));
+    }
+    prs.sort_by_key(|pr| pr.number);
+    Ok(Snapshot {
+        repo: repo.to_owned(),
+        viewer,
+        fetched_at,
+        rate_remaining,
+        prs,
+    })
+}
+
+fn pr(raw: RawPr) -> Pr {
+    let author = login(raw.author);
+    let threads: Vec<RawThread> = raw.review_threads.nodes.into_iter().flatten().collect();
+    let answered = threads.iter().filter(|thread| {
+        let last = thread.comments.nodes.iter().flatten().next_back();
+        last.is_some_and(|c| c.author.as_ref().is_some_and(|a| a.login == author))
+    });
+    let threads = Threads {
+        total: raw.review_threads.total_count,
+        seen: threads.len() as u32,
+        resolved: threads.iter().filter(|t| t.is_resolved).count() as u32,
+        answered: answered.count() as u32,
+    };
+    let head_commit = raw.commits.into_iter().next().map(|node| node.commit);
+    Pr {
+        number: raw.number,
+        title: raw.title,
+        url: raw.url,
+        base: raw.base_ref_name,
+        head: raw.head_ref_name,
+        head_oid: raw.head_ref_oid,
+        is_draft: raw.is_draft,
+        is_fork: raw.is_cross_repository,
+        updated_at: raw.updated_at,
+        decision: match raw.review_decision.as_deref() {
+            Some("APPROVED") => Some(Decision::Approved),
+            Some("CHANGES_REQUESTED") => Some(Decision::ChangesRequested),
+            Some("REVIEW_REQUIRED") => Some(Decision::ReviewRequired),
+            _ => None,
+        },
+        labels: raw.labels.into_iter().map(|label| label.name).collect(),
+        assignees: raw.assignees.into_iter().map(|a| a.login).collect(),
+        requested: raw
+            .review_requests
+            .into_iter()
+            .filter_map(|request| request.requested_reviewer)
+            .filter_map(|reviewer| reviewer.login.or(reviewer.slug))
+            .collect(),
+        reviews: raw
+            .reviews
+            .into_iter()
+            .map(|review| Review {
+                author: login(review.author),
+                state: match review.state.as_str() {
+                    "APPROVED" => ReviewState::Approved,
+                    "CHANGES_REQUESTED" => ReviewState::ChangesRequested,
+                    "COMMENTED" => ReviewState::Commented,
+                    "DISMISSED" => ReviewState::Dismissed,
+                    _ => ReviewState::Pending,
+                },
+                at: review.submitted_at,
+            })
+            .collect(),
+        pushed_at: head_commit.as_ref().map(|commit| commit.committed_date),
+        checks: head_commit
+            .and_then(|commit| commit.status_check_rollup)
+            .map(|rollup| match rollup.state.as_str() {
+                "SUCCESS" => Checks::Success,
+                "FAILURE" | "ERROR" => Checks::Failure,
+                _ => Checks::Pending,
+            }),
+        comments: raw
+            .comments
+            .into_iter()
+            .map(|comment| Comment {
+                is_bot: comment
+                    .author
+                    .as_ref()
+                    .is_some_and(|a| a.typename.as_deref() == Some("Bot")),
+                author: login(comment.author),
+                at: comment.created_at,
+            })
+            .collect(),
+        threads,
+        author,
+    }
+}
+
+/// GitHub gives no author for a deleted account and shows it as `ghost`.
+fn login(author: Option<Author>) -> String {
+    author.map_or_else(|| "ghost".to_owned(), |a| a.login)
+}
+
+#[derive(Deserialize)]
+struct Page {
+    data: Data,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Data {
+    viewer: Author,
+    rate_limit: Option<RateLimit>,
+    repository: Option<Repository>,
+}
+
+#[derive(Deserialize)]
+struct RateLimit {
+    remaining: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Repository {
+    pull_requests: Nodes<RawPr>,
+}
+
+/// A GraphQL connection. GitHub may put `null` in place of a node it will not show.
+#[derive(Deserialize)]
+struct Nodes<T> {
+    nodes: Vec<Option<T>>,
+}
+
+impl<T> IntoIterator for Nodes<T> {
+    type Item = T;
+    type IntoIter = std::iter::Flatten<std::vec::IntoIter<Option<T>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.nodes.into_iter().flatten()
+    }
+}
+
+#[derive(Deserialize)]
+struct Author {
+    #[serde(rename = "__typename")]
+    typename: Option<String>,
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct Label {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPr {
+    number: u64,
+    title: String,
+    url: String,
+    is_draft: bool,
+    is_cross_repository: bool,
+    updated_at: Timestamp,
+    author: Option<Author>,
+    base_ref_name: String,
+    head_ref_name: String,
+    head_ref_oid: String,
+    review_decision: Option<String>,
+    labels: Nodes<Label>,
+    assignees: Nodes<Author>,
+    review_requests: Nodes<RawRequest>,
+    reviews: Nodes<RawReview>,
+    commits: Nodes<RawCommitNode>,
+    comments: Nodes<RawComment>,
+    review_threads: RawThreads,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRequest {
+    requested_reviewer: Option<RawReviewer>,
+}
+
+/// A user, bot or mannequin has a login. A team has a slug.
+#[derive(Deserialize)]
+struct RawReviewer {
+    login: Option<String>,
+    slug: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawReview {
+    author: Option<Author>,
+    state: String,
+    submitted_at: Option<Timestamp>,
+}
+
+#[derive(Deserialize)]
+struct RawCommitNode {
+    commit: RawCommit,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCommit {
+    committed_date: Timestamp,
+    status_check_rollup: Option<RawRollup>,
+}
+
+#[derive(Deserialize)]
+struct RawRollup {
+    state: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawComment {
+    author: Option<Author>,
+    created_at: Timestamp,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawThreads {
+    total_count: u32,
+    nodes: Vec<Option<RawThread>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawThread {
+    is_resolved: bool,
+    comments: Nodes<RawThreadComment>,
+}
+
+#[derive(Deserialize)]
+struct RawThreadComment {
+    author: Option<Author>,
+}

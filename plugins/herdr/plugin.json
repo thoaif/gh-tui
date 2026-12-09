@@ -1,0 +1,8 @@
+{
+  "protocol": 1,
+  "name": "herdr",
+  "run": ["./gh-tui-herdr"],
+  "heading": "⌂",
+  "show_every": 5,
+  "keys": [{ "key": "h", "action": "go", "help": "Go to the pull request's herdr tab" }]
+}

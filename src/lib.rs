@@ -1,0 +1,15 @@
+//! Pull request review management for one GitHub repository.
+//!
+//! The modules keep three kinds of content apart: [`model`] is what GitHub says, read by
+//! [`github`]; [`rules`] is what this program works out from it; and [`records`] is what
+//! a person or an agent found by reading. [`plugins`] runs the programs that add keys and
+//! marks. [`ui`] is the only module that draws.
+
+pub mod config;
+pub mod github;
+pub mod model;
+pub mod plugins;
+pub mod records;
+pub mod rules;
+pub mod ui;
+mod worker;

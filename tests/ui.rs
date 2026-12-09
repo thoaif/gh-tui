@@ -1,0 +1,459 @@
+//! Drives the TUI with keys and clicks, without a terminal, and reads the screen it draws
+//! from the synthetic fixture.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use gh_tui::config::Config;
+use gh_tui::github;
+use gh_tui::plugins;
+use gh_tui::records::{Records, Verdict};
+use gh_tui::ui::App;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+
+struct Screen {
+    app: App,
+    terminal: Terminal<TestBackend>,
+    records: PathBuf,
+}
+
+/// The plugins in `tests/fixtures/plugins`.
+fn fixture_plugins() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugins")
+}
+
+impl Screen {
+    fn new(name: &str, width: u16, height: u16) -> Self {
+        Self::build(name, width, height, None)
+    }
+
+    /// A screen with the plugins in `plugins`.
+    fn with_plugins(name: &str, width: u16, height: u16, plugins: &Path) -> Self {
+        Self::build(name, width, height, Some(plugins))
+    }
+
+    fn build(name: &str, width: u16, height: u16, plugins: Option<&Path>) -> Self {
+        let records =
+            std::env::temp_dir().join(format!("gh-tui-ui-{name}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&records);
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let pages = include_str!("fixtures/rocket.json");
+        let snapshot = github::parse("acme/rocket", pages, now).unwrap();
+        let mut app = App::new(
+            "acme/rocket".to_owned(),
+            &Config::default(),
+            records.clone(),
+        )
+        .unwrap();
+        app.set_headless(now);
+        if let Some(dir) = plugins {
+            let (plugins, problems) = plugins::load(dir, &BTreeMap::new());
+            app.use_plugins(plugins, problems);
+        }
+        app.load(snapshot);
+        let mut screen = Self {
+            app,
+            terminal: Terminal::new(TestBackend::new(width, height)).unwrap(),
+            records,
+        };
+        screen.draw();
+        screen
+    }
+
+    fn draw(&mut self) {
+        let app = &mut self.app;
+        self.terminal.draw(|frame| app.render(frame)).unwrap();
+    }
+
+    fn send(&mut self, event: Event) {
+        self.app.handle(&event);
+        self.draw();
+    }
+
+    fn press(&mut self, code: KeyCode) {
+        self.send(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn keys(&mut self, keys: &str) {
+        for c in keys.chars() {
+            self.press(KeyCode::Char(c));
+        }
+    }
+
+    fn click(&mut self, (column, row): (u16, u16)) {
+        self.send(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    /// The screen as lines, one cell to a character.
+    fn lines(&self) -> Vec<String> {
+        let buffer = self.terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn text(&self) -> String {
+        self.lines().join("\n")
+    }
+
+    fn has(&self, needle: &str) -> bool {
+        self.text().contains(needle)
+    }
+
+    /// Where `needle` first shows, as a column and a row.
+    fn find(&self, needle: &str) -> (u16, u16) {
+        for (y, line) in self.lines().iter().enumerate() {
+            if let Some(i) = line.find(needle) {
+                let x = line[..i].chars().count();
+                return (x as u16, y as u16);
+            }
+        }
+        panic!("{needle:?} is not on the screen:\n{}", self.text());
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.records);
+    }
+}
+
+#[test]
+fn a_wide_screen_shows_six_tiles_every_column_and_details_beside_the_list() {
+    let mut screen = Screen::new("wide", 180, 40);
+    for tile in [
+        "Not Reviewed",
+        "Review Requested",
+        "Changes Requested",
+        "Review Addressed",
+        "Reviewed",
+        "Needs Reading",
+    ] {
+        assert!(screen.has(tile), "{tile}");
+    }
+    for heading in [
+        "Reading",
+        "Author",
+        "Target",
+        "Reviewed by",
+        "Requested",
+        "Assignees",
+    ] {
+        assert!(screen.has(heading), "{heading}");
+    }
+    assert!(screen.has(" 13 of 13 "), "{}", screen.text());
+    screen.press(KeyCode::Enter);
+    assert!(screen.has(" Details "));
+    assert!(
+        screen.has(" Pull requests "),
+        "the list stays beside the details"
+    );
+}
+
+#[test]
+fn a_narrow_screen_folds_the_tiles_and_covers_the_list_with_details() {
+    let mut screen = Screen::new("narrow", 80, 24);
+    assert!(!screen.has("Needs Reading"));
+    assert!(screen.has("○ 4"), "{}", screen.text());
+    assert!(screen.has("◐ 4"), "four need reading");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has(" Details "));
+    assert!(!screen.has(" Pull requests "), "{}", screen.text());
+    screen.press(KeyCode::Esc);
+    assert!(screen.has(" Pull requests "));
+}
+
+#[test]
+fn stacks_draw_the_fusion_chain_as_a_tree() {
+    let mut screen = Screen::new("stacks", 132, 36);
+    screen.press(KeyCode::Tab);
+    assert!(screen.has("✓ #107 Stage 1"), "{}", screen.text());
+    assert!(screen.has("├─○ #108"));
+    assert!(screen.has("│ └─● #109"));
+    assert!(screen.has("└─○ #110"));
+    assert!(screen.has("release/1.x"));
+    // j moves through the stacks in their order: 107 is first, then 108.
+    screen.keys("gj");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("Stage 2: fuse the IMU"), "{}", screen.text());
+    assert!(screen.has("based on #107"));
+}
+
+#[test]
+fn a_status_key_filters_the_list_and_esc_clears_it() {
+    let mut screen = Screen::new("filter", 132, 36);
+    screen.keys("3");
+    assert!(screen.has(" 2 of 13 "), "{}", screen.text());
+    assert!(screen.has("Split the guidance loop"));
+    screen.press(KeyCode::Esc);
+    assert!(screen.has(" 13 of 13 "));
+}
+
+#[test]
+fn search_narrows_the_list_as_it_is_typed() {
+    let mut screen = Screen::new("search", 132, 36);
+    screen.keys("/fus");
+    assert!(screen.has("/fus"));
+    assert!(screen.has(" 4 of 4 "), "{}", screen.text());
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("fus"), "the search stays as a chip");
+    screen.press(KeyCode::Esc);
+    assert!(screen.has(" 13 of 13 "));
+}
+
+#[test]
+fn clicking_a_tile_filters_and_clicking_a_row_opens_details() {
+    let mut screen = Screen::new("click", 132, 36);
+    let tile = screen.find("Changes Requested");
+    screen.click(tile);
+    assert!(screen.has(" 2 of 13 "), "{}", screen.text());
+    let row = screen.find("Split the guidance loop");
+    screen.click(row);
+    assert!(screen.has(" Details "));
+    assert!(screen.has("asked for changes on"));
+}
+
+#[test]
+fn a_note_written_in_the_popup_is_saved_to_the_records_file() {
+    let mut screen = Screen::new("note", 132, 36);
+    // 101, 102, 103, 104.
+    screen.keys("jjj");
+    screen.keys("n");
+    assert!(screen.has(" Note on #104 "), "{}", screen.text());
+    screen.press(KeyCode::Right);
+    screen.press(KeyCode::Tab);
+    screen.keys("Fixed.");
+    screen.send(Event::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(screen.has("Saved the note on #104"), "{}", screen.text());
+    let records = Records::load(&screen.records).unwrap();
+    let record = &records.records[&104];
+    assert_eq!(
+        (record.verdict, record.note.as_str()),
+        (Some(Verdict::Nothing), "Fixed.")
+    );
+    assert!(screen.has("Nothing outstanding"), "the details show it");
+}
+
+#[test]
+fn q_quits_but_is_typed_into_the_search() {
+    let mut screen = Screen::new("quit", 100, 30);
+    screen.keys("/q");
+    assert!(!screen.app.quit_requested());
+    screen.press(KeyCode::Esc);
+    screen.keys("q");
+    assert!(screen.app.quit_requested());
+}
+
+#[test]
+fn no_screen_size_breaks_any_view() {
+    let widths = [
+        1, 2, 3, 5, 8, 12, 20, 40, 64, 80, 105, 106, 109, 110, 126, 127, 200,
+    ];
+    let heights = [1, 2, 3, 4, 6, 8, 12, 24, 50];
+    let states: [&dyn Fn(&mut Screen); 7] = [
+        &|_| {},
+        &|s| s.press(KeyCode::Enter),
+        &|s| s.press(KeyCode::Tab),
+        &|s| s.keys("?"),
+        &|s| s.keys("n"),
+        &|s| s.keys("/zzz"),
+        &|s| s.keys("p"),
+    ];
+    let plugins = fixture_plugins();
+    for (i, state) in states.iter().enumerate() {
+        for (j, plugins) in [None, Some(plugins.as_path())].into_iter().enumerate() {
+            let mut screen = Screen::build(&format!("sizes-{i}-{j}"), 132, 36, plugins);
+            state(&mut screen);
+            for &width in &widths {
+                for &height in &heights {
+                    screen.terminal.backend_mut().resize(width, height);
+                    screen
+                        .terminal
+                        .resize(ratatui::layout::Rect::new(0, 0, width, height))
+                        .unwrap();
+                    screen.draw();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_plugin_marks_its_column_and_fills_a_row_of_the_details() {
+    let mut screen = Screen::with_plugins("plugin-show", 132, 36, &fixture_plugins());
+    assert!(screen.has("#    F  Title"), "{}", screen.text());
+    assert!(
+        screen.has("101  »  Parse launch windows"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("102  !  Retry telemetry"));
+    assert!(screen.has("103     Split the guidance loop"), "no mark");
+    assert!(
+        screen.has("n note   h fake   p fake   / search"),
+        "the key bar has the plugin's key after the note's"
+    );
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("fake        » Tab 3 · agent working"),
+        "{}",
+        screen.text()
+    );
+    screen.keys("j");
+    assert!(screen.has("fake        ! Waiting on you"));
+    screen.keys("j");
+    assert!(
+        !screen.has("fake        "),
+        "#103 has nothing from the plugin"
+    );
+    screen.press(KeyCode::Esc);
+    screen.press(KeyCode::Tab);
+    assert!(
+        screen.has("○ » #101 Parse launch windows"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("✓   #107 Stage 1"), "the numbers line up");
+    screen.keys("?");
+    assert!(screen.has("Poke the fake plugin"));
+}
+
+#[test]
+fn a_plugin_key_sends_the_selected_pull_request_and_keeps_what_comes_back() {
+    let mut screen = Screen::with_plugins("plugin-key", 132, 36, &fixture_plugins());
+    screen.keys("h");
+    assert!(screen.has("Done: poke"), "{}", screen.text());
+    let records = Records::load(&screen.records).unwrap();
+    let request = records.plugin_data("fake", 101).unwrap();
+    assert_eq!(request["protocol"], 1);
+    assert_eq!(request["repo"], "acme/rocket");
+    assert_eq!(request["action"], "poke");
+    let pr = &request["prs"][0];
+    assert_eq!(pr["pr"]["number"], 101);
+    assert_eq!(pr["pr"]["status"], "Not Reviewed");
+    assert_eq!(pr["data"], serde_json::Value::Null, "nothing kept yet");
+    screen.keys("h");
+    let records = Records::load(&screen.records).unwrap();
+    let again = records.plugin_data("fake", 101).unwrap();
+    assert_eq!(
+        again["prs"][0]["data"]["action"], "poke",
+        "the second call is sent what the first kept"
+    );
+}
+
+#[test]
+fn a_plugin_that_takes_a_key_of_gh_tuis_loses_it_and_says_so() {
+    let dir = std::env::temp_dir().join(format!("gh-tui-ui-clash-{}", std::process::id()));
+    let folder = dir.join("clash");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("plugin.json"),
+        r#"{"protocol": 1, "name": "clash", "run": ["true"], "keys": [
+            {"key": "n", "action": "note", "help": "Not this one"},
+            {"key": "x", "action": "x", "help": "This one"}]}"#,
+    )
+    .unwrap();
+    let mut screen = Screen::with_plugins("plugin-clash", 132, 36, &dir);
+    assert!(
+        screen.has("plugin clash: the key n is gh-tui's"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("x clash"));
+    screen.keys("n");
+    assert!(screen.has(" Note on #101 "), "n still writes a note");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_plugin_can_ask_which_one_and_is_sent_the_pick() {
+    let mut screen = Screen::with_plugins("plugin-pick", 132, 36, &fixture_plugins());
+    screen.keys("p");
+    assert!(screen.has(" Workspace for #101 "), "{}", screen.text());
+    assert!(screen.has("❯ "), "the search bar is on top");
+    assert!(screen.has("4/4"), "{}", screen.text());
+    // Labels line up, and the detail follows two columns after the longest.
+    assert!(screen.has(&format!("ground{}local", " ".repeat(16))));
+    assert!(
+        screen.has(&format!("rocket{}lab", " ".repeat(16))),
+        "lab's items loaded"
+    );
+    assert!(screen.has("✗ farm did not answer"), "{}", screen.text());
+    assert!(screen.has("↑/↓ move"), "the key bar says how to pick");
+
+    // Letters are typed into the search, not taken as keys.
+    screen.keys("lab");
+    assert!(screen.has("❯ lab"));
+    assert!(screen.has("2/4"), "{}", screen.text());
+    assert!(!screen.has("ground "));
+    screen.press(KeyCode::Down);
+    screen.press(KeyCode::Enter);
+    assert!(!screen.has(" Workspace for #101 "));
+    assert!(screen.has("Done: chosen"), "{}", screen.text());
+    let records = Records::load(&screen.records).unwrap();
+    let request = records.plugin_data("fake", 101).unwrap();
+    assert_eq!(request["action"], "chosen");
+    assert_eq!(request["prs"][0]["pr"]["number"], 101);
+    assert_eq!(request["picked"]["workspace"], "w3");
+    assert_eq!(request["picked"]["machine"], "lab");
+
+    screen.keys("p");
+    screen.press(KeyCode::Esc);
+    assert!(!screen.has(" Workspace for #101 "), "esc cancels");
+
+    screen.keys("p");
+    let item = screen.find(&format!("rocket{}local", " ".repeat(16)));
+    screen.click(item);
+    let records = Records::load(&screen.records).unwrap();
+    let request = records.plugin_data("fake", 101).unwrap();
+    assert_eq!(request["picked"]["workspace"], "w2", "a click picks");
+    assert_eq!(request["picked"].get("machine"), None);
+}
+
+#[test]
+fn a_pick_opens_at_once_and_what_it_loads_joins_as_it_comes() {
+    let mut screen = Screen::with_plugins("plugin-load", 132, 36, &fixture_plugins());
+    screen.app.start_plugins();
+    let lab = format!("rocket{}lab", " ".repeat(16));
+    let wait_for = |screen: &mut Screen, ready: &dyn Fn(&Screen) -> bool| {
+        let started = std::time::Instant::now();
+        while !ready(screen) {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{}",
+                screen.text()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            screen.app.take_events();
+            screen.draw();
+        }
+    };
+    screen.keys("p");
+    wait_for(&mut screen, &|s| s.has(" Workspace for #101 "));
+    // lab takes 0.3 s, and its load started when the picker opened.
+    assert!(
+        screen.has("ground"),
+        "this machine's items are there at once"
+    );
+    assert!(!screen.has(&lab), "{}", screen.text());
+    assert!(screen.has(" lab "), "lab is loading, with a spinner");
+    wait_for(&mut screen, &|s| s.has(&lab));
+    assert!(screen.has("4/4"), "{}", screen.text());
+    assert!(screen.has("✗ farm did not answer"));
+}

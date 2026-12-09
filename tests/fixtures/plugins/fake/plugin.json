@@ -1,0 +1,10 @@
+{
+  "protocol": 1,
+  "name": "fake",
+  "run": ["sh", "./fake.sh"],
+  "heading": "F",
+  "keys": [
+    { "key": "h", "action": "poke", "help": "Poke the fake plugin" },
+    { "key": "p", "action": "choose", "help": "Pick a workspace" }
+  ]
+}
