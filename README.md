@@ -22,6 +22,16 @@ cargo install --locked --git https://github.com/thoaif/gh-tui
 This puts `gh-tui` in `~/.cargo/bin`. In a checkout, `cargo install --locked --path .` does
 the same.
 
+With Nix, the flake builds it without a Rust toolchain of your own, and brings `gh` and
+`git` in case you have none on your `PATH`. You still sign in to `gh`.
+
+```
+nix run github:thoaif/gh-tui -- -R OWNER/NAME
+```
+
+To keep it, add the flake as an input and put `packages.${system}.default` in your
+packages.
+
 ## Run it
 
 ```
