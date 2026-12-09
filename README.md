@@ -6,7 +6,8 @@ review, which are waiting on a reviewer or on the author, and which are stacked 
 It is a [ratatui](https://ratatui.rs) app in [Catppuccin](https://catppuccin.com) colors:
 Mocha in the dark theme, Latte in the light one.
 
-> **Status: early.** It reads GitHub and never writes to it.
+> **Status: early.** It reads GitHub. The one change it makes there is to assign you to a
+> pull request, and it asks first.
 
 ![The list of pull requests, with the status tiles above it and the details of #103 beside it](docs/screenshots/list.png)
 
@@ -150,6 +151,7 @@ A plugin runs as you. Read one before you install it.
 | `o` | Open the pull request in the browser |
 | `y` | Copy its link, with OSC 52 |
 | `n` | Write a note and a verdict (`←` `→` pick the verdict, `Tab` goes to the note, `Ctrl+S` saves, `Esc` drops it) |
+| `a` | Assign yourself on GitHub, after you say yes (`y` or `Enter` assigns, `n` or `Esc` does not) |
 | `1` to `5` | Show one status |
 | `6` | Show what needs reading |
 | `0` | Show all |
@@ -200,7 +202,9 @@ points an hour.
 
 ## Limitations
 
-- It reads GitHub and cannot request a review, assign, comment or close.
+- Apart from assigning you, it cannot change a pull request: it cannot request a review,
+  assign someone else, comment or close. GitHub assigns you only if you have write access
+  to the repository.
 - One repository per session.
 - A pull request is stacked on another only through its base branch. A dependency stated
   in prose is not seen.

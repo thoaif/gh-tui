@@ -5,6 +5,7 @@
 //! how the tests and `examples/render.rs` drive the app.
 
 mod bars;
+mod confirm;
 mod detail;
 mod editor;
 mod list;
@@ -41,6 +42,7 @@ use crate::records::{self, Record, Records, basis};
 use crate::rules::{self, RepoRules, Row, Stack, Status};
 use crate::worker::{self, Worker};
 use bars::{centered, put_line};
+use confirm::Confirm;
 use editor::Editor;
 use picker::Picker;
 use text::truncate;
@@ -133,6 +135,8 @@ enum Action {
     Copy,
     Refresh,
     Note,
+    /// Asks whether to assign the viewer to the selected pull request.
+    Assign,
     Help,
     Quit,
     /// Esc: closes what is open, then clears the search, then the filters.
@@ -158,6 +162,7 @@ enum Hit {
     Act(Action),
     Row(u64),
     Editor(editor::Hit),
+    Confirm(confirm::Hit),
     /// An item of a plugin's pick, by its place.
     Pick(usize),
     /// A popup's backdrop, which keeps the click from what is under it.
@@ -220,6 +225,8 @@ pub struct App {
     editor: Option<Editor>,
     /// A pick a plugin asked for.
     picker: Option<Picker>,
+    /// An assignment waiting for a yes.
+    confirm: Option<Confirm>,
     /// The last tag given to a load, which its answer comes back with.
     last_tag: u64,
     help_open: bool,
@@ -274,6 +281,7 @@ impl App {
             detail_scroll: 0,
             editor: None,
             picker: None,
+            confirm: None,
             last_tag: 0,
             help_open: false,
             toast: None,
@@ -308,6 +316,12 @@ impl App {
             self.selected = None;
             self.detail_open = false;
             self.editor = None;
+        }
+        if let Some(confirm) = &self.confirm
+            && self.row(confirm.number).is_none()
+        {
+            self.confirm = None;
+            self.toast("The pull request is no longer open".to_owned(), Tone::Bad);
         }
         self.keep_selection_listed();
         for index in 0..self.plugins.len() {
@@ -460,6 +474,7 @@ impl App {
                     }
                 }
                 worker::Event::Records(Err(e)) => self.error = Some(e),
+                worker::Event::Assigned(number, assigned) => self.assigned(number, assigned),
             }
         }
     }
@@ -651,6 +666,45 @@ impl App {
         let (number, url) = (row.pr.number, row.pr.url.clone());
         self.clipboard = Some(url);
         self.toast(format!("Copied the link to #{number}"), Tone::Good);
+    }
+
+    /// Asks whether to assign the viewer to the selected pull request, unless they are
+    /// already.
+    fn ask_to_assign(&mut self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let number = row.pr.number;
+        if row.pr.assignees.contains(&self.viewer) {
+            self.toast(format!("You are already assigned to #{number}"), Tone::Info);
+            return;
+        }
+        self.confirm = Some(Confirm { number });
+    }
+
+    /// Assigns the viewer to the pull request the popup asked about.
+    fn assign(&mut self) {
+        let Some(Confirm { number }) = self.confirm.take() else {
+            return;
+        };
+        if let Some(worker) = &self.worker {
+            worker.assign(number, self.viewer.clone());
+        }
+        self.toast(format!("Assigning you to #{number}…"), Tone::Info);
+    }
+
+    /// Takes GitHub's answer to an assignment. The pull request shows its new assignees
+    /// at once, without a read of GitHub.
+    fn assigned(&mut self, number: u64, assigned: Result<Vec<String>, String>) {
+        match assigned {
+            Ok(assignees) => {
+                if let Some(row) = self.rows.iter_mut().find(|row| row.pr.number == number) {
+                    row.pr.assignees = assignees;
+                }
+                self.toast(format!("Assigned you to #{number}"), Tone::Good);
+            }
+            Err(e) => self.toast(format!("Could not assign you to #{number}: {e}"), Tone::Bad),
+        }
     }
 
     /// Sends plugin `index` the action about pull requests `numbers`, with the value of
@@ -980,6 +1034,7 @@ impl App {
             Action::Copy => self.copy_link(),
             Action::Refresh => self.refresh(),
             Action::Note => self.open_editor(),
+            Action::Assign => self.ask_to_assign(),
             Action::Help => self.help_open = !self.help_open,
             Action::Quit => self.quit = true,
             Action::Back => {
@@ -1005,6 +1060,7 @@ impl App {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.key(*key),
             Event::Mouse(mouse) => self.mouse(*mouse),
+            Event::Paste(_) if self.confirm.is_some() => {}
             Event::Paste(text) if self.picker.is_some() => {
                 if let Some(picker) = &mut self.picker {
                     picker.paste(text);
@@ -1042,6 +1098,14 @@ impl App {
                 picker::Outcome::Continue => {}
                 picker::Outcome::Pick(value) => self.picked(value),
                 picker::Outcome::Cancel => self.picker = None,
+            }
+            return;
+        }
+        if let Some(confirm) = &self.confirm {
+            match confirm.key(key) {
+                confirm::Outcome::Continue => {}
+                confirm::Outcome::Yes => self.assign(),
+                confirm::Outcome::No => self.confirm = None,
             }
             return;
         }
@@ -1119,6 +1183,7 @@ impl App {
             KeyCode::Char('y') => Action::Copy,
             KeyCode::Char('r') => Action::Refresh,
             KeyCode::Char('n') => Action::Note,
+            KeyCode::Char('a') => Action::Assign,
             KeyCode::Char('?') => Action::Help,
             KeyCode::Char('q') => Action::Quit,
             _ => return None,
@@ -1156,6 +1221,8 @@ impl App {
                             editor::Outcome::Drop => self.editor = None,
                         }
                     }
+                    Hit::Confirm(confirm::Hit::Yes) => self.assign(),
+                    Hit::Confirm(confirm::Hit::No) => self.confirm = None,
                     Hit::Pick(place) => {
                         let outcome = match &mut self.picker {
                             Some(picker) => picker.click(place),
@@ -1174,7 +1241,7 @@ impl App {
                     picker.move_by(if down { 1 } else { -1 });
                     return;
                 }
-                if self.help_open || self.editor.is_some() {
+                if self.help_open || self.editor.is_some() || self.confirm.is_some() {
                     return;
                 }
                 if self.detail_area.is_some_and(|area| area.contains(at)) {
@@ -1246,7 +1313,10 @@ impl App {
         let detail = self.detail_open && self.selected_row().is_some();
         let side = detail && area.width >= SIDE_DETAIL_FROM;
         let over = detail && !side;
-        let popup = self.help_open || self.editor.is_some() || self.picker.is_some();
+        let popup = self.help_open
+            || self.editor.is_some()
+            || self.picker.is_some()
+            || self.confirm.is_some();
         let focus = !popup && !over && !self.searching;
         let side_width = if side {
             (area.width * 36 / 100).clamp(40, 56)
@@ -1294,6 +1364,18 @@ impl App {
             self.hits.push((area, Hit::Nothing));
             self.hits
                 .extend(hits.into_iter().map(|(rect, hit)| (rect, Hit::Editor(hit))));
+        } else if let Some(confirm) = &self.confirm
+            && let Some(row) = self.row(confirm.number)
+        {
+            let mut hits = Vec::new();
+            let popup = confirm.render(frame, area, &p, row, &self.viewer, &mut hits);
+            // A click beside the popup says no.
+            self.hits.push((area, Hit::Confirm(confirm::Hit::No)));
+            self.hits.push((popup, Hit::Nothing));
+            self.hits.extend(
+                hits.into_iter()
+                    .map(|(rect, hit)| (rect, Hit::Confirm(hit))),
+            );
         }
         if let Some(picker) = &mut self.picker {
             let mut hits = Vec::new();
@@ -1382,6 +1464,34 @@ mod tests {
             ago(now, before(10)),
             "0 s",
             "a clock that runs behind GitHub's"
+        );
+    }
+
+    #[test]
+    fn an_assignment_shows_at_once_and_a_failure_says_why() {
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let pages = include_str!("../../tests/fixtures/rocket.json");
+        let snapshot = crate::github::parse("acme/rocket", pages, now).unwrap();
+        let records =
+            std::env::temp_dir().join(format!("gh-tui-unit-assign-{}.json", std::process::id()));
+        let mut app = App::new("acme/rocket".to_owned(), &Config::default(), records).unwrap();
+        app.set_headless(now);
+        app.load(snapshot);
+        let toast = |app: &App| app.toast.as_ref().map(|t| t.text.clone());
+
+        app.assigned(103, Ok(vec!["cy".to_owned(), "ann".to_owned()]));
+        assert_eq!(app.row(103).unwrap().pr.assignees, ["cy", "ann"]);
+        assert_eq!(toast(&app).unwrap(), "Assigned you to #103");
+        app.select(103);
+        app.ask_to_assign();
+        assert!(app.confirm.is_none());
+        assert_eq!(toast(&app).unwrap(), "You are already assigned to #103");
+
+        app.assigned(105, Err("gh: Not Found (HTTP 404)".to_owned()));
+        assert!(app.row(105).unwrap().pr.assignees.is_empty());
+        assert_eq!(
+            toast(&app).unwrap(),
+            "Could not assign you to #105: gh: Not Found (HTTP 404)"
         );
     }
 

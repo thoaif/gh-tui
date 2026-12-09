@@ -251,6 +251,71 @@ fn a_note_written_in_the_popup_is_saved_to_the_records_file() {
 }
 
 #[test]
+fn a_asks_before_assigning_you_and_only_a_yes_assigns() {
+    let mut screen = Screen::new("assign", 132, 36);
+    // 101, 102, 103.
+    screen.keys("jj");
+    let ask = |screen: &mut Screen| {
+        screen.keys("a");
+        assert!(screen.has(" Assign #103 "), "{}", screen.text());
+    };
+    ask(&mut screen);
+    assert!(screen.has("Assign ann to #103 on GitHub?"));
+    assert!(screen.has("Split the guidance loop into stages"));
+    assert!(screen.has("Assigned now: nobody"));
+    assert!(screen.has("y/enter assign   n/esc cancel"), "the key bar");
+
+    screen.keys("n");
+    assert!(!screen.has(" Assign #103 "), "n says no");
+    assert!(!screen.has(" Note on #103 "), "and writes no note");
+    assert!(!screen.has("Assigning"));
+    ask(&mut screen);
+    screen.press(KeyCode::Esc);
+    assert!(!screen.has(" Assign #103 "), "esc says no");
+    ask(&mut screen);
+    screen.keys("jko");
+    assert!(screen.has(" Assign #103 "), "other keys do nothing");
+    screen.keys("q");
+    assert!(
+        !screen.app.quit_requested(),
+        "q says no instead of quitting"
+    );
+    assert!(!screen.has(" Assign #103 "));
+    ask(&mut screen);
+    screen.click((0, 0));
+    assert!(!screen.has(" Assign #103 "), "a click beside it says no");
+    assert!(!screen.has("Assigning"));
+
+    ask(&mut screen);
+    screen.keys("y");
+    assert!(!screen.has(" Assign #103 "));
+    assert!(screen.has("Assigning you to #103…"), "{}", screen.text());
+}
+
+#[test]
+fn enter_or_a_click_on_assign_says_yes() {
+    let mut screen = Screen::new("assign-yes", 132, 36);
+    screen.keys("jja");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("Assigning you to #103…"), "{}", screen.text());
+    let mut screen = Screen::new("assign-click", 132, 36);
+    screen.keys("jja");
+    let yes = screen.find("y assign");
+    screen.click(yes);
+    assert!(screen.has("Assigning you to #103…"), "{}", screen.text());
+}
+
+#[test]
+fn a_does_not_ask_about_a_pull_request_you_are_assigned_to() {
+    let mut screen = Screen::new("assigned", 132, 36);
+    // 101 to 106.
+    screen.keys("jjjjj");
+    screen.keys("a");
+    assert!(!screen.has(" Assign #106 "), "{}", screen.text());
+    assert!(screen.has("You are already assigned to #106"));
+}
+
+#[test]
 fn q_quits_but_is_typed_into_the_search() {
     let mut screen = Screen::new("quit", 100, 30);
     screen.keys("/q");
@@ -266,7 +331,7 @@ fn no_screen_size_breaks_any_view() {
         1, 2, 3, 5, 8, 12, 20, 40, 64, 80, 105, 106, 109, 110, 126, 127, 200,
     ];
     let heights = [1, 2, 3, 4, 6, 8, 12, 24, 50];
-    let states: [&dyn Fn(&mut Screen); 7] = [
+    let states: [&dyn Fn(&mut Screen); 8] = [
         &|_| {},
         &|s| s.press(KeyCode::Enter),
         &|s| s.press(KeyCode::Tab),
@@ -274,6 +339,7 @@ fn no_screen_size_breaks_any_view() {
         &|s| s.keys("n"),
         &|s| s.keys("/zzz"),
         &|s| s.keys("p"),
+        &|s| s.keys("jja"),
     ];
     let plugins = fixture_plugins();
     for (i, state) in states.iter().enumerate() {
@@ -306,7 +372,7 @@ fn a_plugin_marks_its_column_and_fills_a_row_of_the_details() {
     assert!(screen.has("102  !  Retry telemetry"));
     assert!(screen.has("103     Split the guidance loop"), "no mark");
     assert!(
-        screen.has("n note   h fake   p fake   / search"),
+        screen.has("n note   h fake   p fake   a assign   / search"),
         "the key bar has the plugin's key after the note's"
     );
     screen.press(KeyCode::Enter);

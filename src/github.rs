@@ -1,5 +1,5 @@
-//! Reads the open pull requests of a repository with one GraphQL query, run through the
-//! `gh` CLI so that this program holds no token.
+//! Reads the open pull requests of a repository with one GraphQL query, and assigns the
+//! viewer to one, through the `gh` CLI so that this program holds no token.
 
 use std::io::ErrorKind;
 use std::process::{Command, Stdio};
@@ -41,20 +41,62 @@ const QUERY: &str = "query($owner: String!, $name: String!, $endCursor: String) 
 
 /// Fetches every open pull request of `repo` (`OWNER/NAME`).
 pub fn fetch(repo: &str) -> Result<Snapshot> {
-    let (owner, name) = repo
-        .split_once('/')
-        .with_context(|| format!("`{repo}` is not OWNER/NAME"))?;
-    let output = Command::new("gh")
-        .args(["api", "graphql", "--paginate", "--slurp"])
-        .args(["-f", &format!("query={QUERY}")])
-        .args([
-            "-f",
-            &format!("owner={owner}"),
-            "-f",
-            &format!("name={name}"),
-        ])
-        .stdin(Stdio::null())
-        .output();
+    let (owner, name) = split(repo)?;
+    let pages = gh(&[
+        "api",
+        "graphql",
+        "--paginate",
+        "--slurp",
+        "-f",
+        &format!("query={QUERY}"),
+        "-f",
+        &format!("owner={owner}"),
+        "-f",
+        &format!("name={name}"),
+    ])?;
+    parse(repo, &pages, Timestamp::now())
+}
+
+/// Adds `login` to the assignees of pull request `number` of `repo`, and returns the
+/// assignees GitHub has after that.
+pub fn assign(repo: &str, number: u64, login: &str) -> Result<Vec<String>> {
+    let (owner, name) = split(repo)?;
+    // REST, because GraphQL's mutation takes node IDs, which the snapshot does not keep.
+    // To this endpoint a pull request is an issue.
+    let issue = gh(&[
+        "api",
+        "--method",
+        "POST",
+        &format!("repos/{owner}/{name}/issues/{number}/assignees"),
+        "-f",
+        &format!("assignees[]={login}"),
+    ])?;
+    assignees_after(repo, &issue, login)
+}
+
+/// The assignees in GitHub's answer to adding `login`. GitHub answers with success even
+/// when it leaves someone out, which it does when they may not be assigned.
+fn assignees_after(repo: &str, issue: &str, login: &str) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Issue {
+        assignees: Vec<Author>,
+    }
+    let issue: Issue = serde_json::from_str(issue).context("unexpected answer from GitHub")?;
+    let assignees: Vec<String> = issue.assignees.into_iter().map(|a| a.login).collect();
+    if !assignees.iter().any(|a| a.eq_ignore_ascii_case(login)) {
+        bail!("GitHub did not add you: that takes write access to {repo}");
+    }
+    Ok(assignees)
+}
+
+fn split(repo: &str) -> Result<(&str, &str)> {
+    repo.split_once('/')
+        .with_context(|| format!("`{repo}` is not OWNER/NAME"))
+}
+
+/// Runs `gh` with `args` and returns what it printed.
+fn gh(args: &[&str]) -> Result<String> {
+    let output = Command::new("gh").args(args).stdin(Stdio::null()).output();
     let output = match output {
         Ok(output) => output,
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -66,8 +108,7 @@ pub fn fetch(repo: &str) -> Result<Snapshot> {
         // gh starts its own messages with `gh:`.
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
-    let pages = String::from_utf8(output.stdout).context("gh printed text that is not UTF-8")?;
-    parse(repo, &pages, Timestamp::now())
+    String::from_utf8(output.stdout).context("gh printed text that is not UTF-8")
 }
 
 /// Turns the pages `gh api graphql --paginate --slurp` printed into a snapshot.
@@ -314,4 +355,26 @@ struct RawThread {
 #[derive(Deserialize)]
 struct RawThreadComment {
     author: Option<Author>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_with_the_login_gives_every_assignee() {
+        let issue = r#"{"number": 7, "assignees": [{"login": "bob"}, {"login": "Ann"}]}"#;
+        let assignees = assignees_after("acme/rocket", issue, "ann").unwrap();
+        assert_eq!(assignees, ["bob", "Ann"], "a login is not case-sensitive");
+    }
+
+    #[test]
+    fn an_answer_without_the_login_is_a_failure() {
+        let issue = r#"{"number": 7, "assignees": [{"login": "bob"}]}"#;
+        let error = assignees_after("acme/rocket", issue, "ann").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "GitHub did not add you: that takes write access to acme/rocket"
+        );
+    }
 }

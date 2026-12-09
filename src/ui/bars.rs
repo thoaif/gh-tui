@@ -415,6 +415,11 @@ impl App {
                 ],
                 Vec::new(),
             )
+        } else if self.confirm.is_some() {
+            (
+                vec![("y/enter", "assign", None), ("n/esc", "cancel", None)],
+                Vec::new(),
+            )
         } else if self.help_open {
             (vec![("esc", "close", Some(Action::Help))], Vec::new())
         } else if self.editor.is_some() {
@@ -440,6 +445,7 @@ impl App {
                     Some(Action::ToggleDetail),
                 ),
                 ("n", "note", Some(Action::Note)),
+                ("a", "assign", Some(Action::Assign)),
                 ("/", "search", Some(Action::Search)),
                 ("1-6", "status", None),
                 ("t", "target", Some(Action::Target)),
@@ -502,7 +508,7 @@ impl App {
 
     pub(super) fn help(&mut self, frame: &mut Frame, area: Rect) {
         let p = self.palette;
-        const KEYS: [(&str, &str); 18] = [
+        const KEYS: [(&str, &str); 19] = [
             ("j k ↑ ↓", "Move the selection"),
             ("g G", "First and last"),
             ("enter", "Open or close details"),
@@ -518,6 +524,7 @@ impl App {
             ("o", "Open in the browser"),
             ("y", "Copy the link"),
             ("n", "Note and verdict"),
+            ("a", "Assign yourself, after a yes"),
             ("r", "Read GitHub again"),
             ("?", "This list"),
             ("q", "Quit"),

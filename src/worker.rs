@@ -1,5 +1,7 @@
-//! The TUI's background thread. It reads GitHub when asked and at a set interval, and
-//! watches the records file for writes from the command line.
+//! The TUI's background thread. It reads GitHub when asked and at a set interval, makes
+//! the changes to GitHub the user confirmed, and watches the records file for writes from
+//! the command line. Changes and reads take turns, so a read never shows a pull request as
+//! it was before a change that has been made.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -18,10 +20,18 @@ pub enum Event {
     Loaded(Result<Snapshot, String>),
     /// The records file changed.
     Records(Result<Records, String>),
+    /// The viewer was assigned to a pull request, which has these assignees now.
+    Assigned(u64, Result<Vec<String>, String>),
+}
+
+enum Request {
+    Refresh,
+    /// Assign this login to this pull request.
+    Assign(u64, String),
 }
 
 pub struct Worker {
-    requests: Sender<()>,
+    requests: Sender<Request>,
     events: Receiver<Event>,
 }
 
@@ -45,7 +55,15 @@ impl Worker {
             let mut records_seen = records::modified(&records_path);
             let mut fetched: Option<Instant> = None;
             let mut requested = true;
+            let mut assigns: Vec<(u64, String)> = Vec::new();
             loop {
+                for (number, login) in assigns.drain(..) {
+                    let assigned =
+                        github::assign(&repo, number, &login).map_err(|e| format!("{e:#}"));
+                    if !emit(Event::Assigned(number, assigned)) {
+                        return;
+                    }
+                }
                 let due = fetched
                     .zip(refresh_every)
                     .is_some_and(|(at, every)| at.elapsed() >= every);
@@ -65,15 +83,20 @@ impl Worker {
                         return;
                     }
                 }
-                requested = match wanted.recv_timeout(RECORDS_CHECK) {
-                    Ok(()) => {
-                        // Several presses of the refresh key are one request.
-                        while wanted.try_recv().is_ok() {}
-                        true
-                    }
-                    Err(RecvTimeoutError::Timeout) => false,
+                let first = match wanted.recv_timeout(RECORDS_CHECK) {
+                    Ok(request) => Some(request),
+                    Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => return,
                 };
+                // Several presses of the refresh key are one request.
+                requested = false;
+                let waiting = std::iter::from_fn(|| wanted.try_recv().ok());
+                for request in first.into_iter().chain(waiting) {
+                    match request {
+                        Request::Refresh => requested = true,
+                        Request::Assign(number, login) => assigns.push((number, login)),
+                    }
+                }
             }
         });
         Self { requests, events }
@@ -81,7 +104,13 @@ impl Worker {
 
     /// Asks for a read of GitHub now.
     pub fn refresh(&self) {
-        let _ = self.requests.send(());
+        let _ = self.requests.send(Request::Refresh);
+    }
+
+    /// Asks to assign `login` to pull request `number`. The answer comes as
+    /// [`Event::Assigned`].
+    pub fn assign(&self, number: u64, login: String) {
+        let _ = self.requests.send(Request::Assign(number, login));
     }
 
     /// The events that have arrived since the last call.
