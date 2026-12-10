@@ -216,9 +216,9 @@ points an hour.
 ## Development
 
 ```
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
 ```
 
 `tests/fixtures/rocket.json` is a made-up GitHub answer with a pull request for every
