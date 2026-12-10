@@ -17,10 +17,18 @@ clap = { version = "4.6.1", features = ["derive"] }
 jiff = { version = "0.2.29", features = ["serde"] }
 # The crossterm backend only: no calendar widget and no macros.
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color"] }
+# Markdown, pictures and Mermaid diagrams for the issue preview.
+ratatui-gfm = { path = "crates/ratatui-gfm" }
 # Stops a plugin together with the processes it started.
 rustix = { version = "1.1.6", features = ["process"] }
+# ring as the cryptography for ureq's TLS: see ureq below.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 toml = "1.1.4"
 # The same major version ratatui measures text with.
 unicode-width = "0.2.2"
+# Fetches the pictures in an issue. GitHub's signed links need no token, so this needs no
+# gh. Rustls with Mozilla's roots, so it works the same everywhere, and with ring for its
+# cryptography: ureq's own choice, aws-lc, does not build under Nix without a system copy.
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }

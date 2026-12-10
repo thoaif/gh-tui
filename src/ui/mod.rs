@@ -8,8 +8,10 @@ mod bars;
 mod confirm;
 mod detail;
 mod editor;
+mod issues;
 mod list;
 mod picker;
+mod preview;
 mod stacks;
 mod text;
 mod theme;
@@ -31,15 +33,15 @@ use ratatui::crossterm::{execute, terminal};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Color;
 use ratatui::style::Style;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, ListState, TableState};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::config::Config;
-use crate::model::Snapshot;
+use crate::model::{Issues, Snapshot};
 use crate::plugins::{self, Answer, Host, Plugin, Reply, Shown};
-use crate::records::{self, Record, Records, basis};
-use crate::rules::{self, RepoRules, Row, Stack, Status};
+use crate::records::{self, Record, Records, basis, issue_basis};
+use crate::rules::{self, IssueRow, IssueStatus, RepoRules, Row, Stack, Status};
 use crate::worker::{self, Worker};
 use bars::{centered, put_line};
 use confirm::Confirm;
@@ -57,6 +59,8 @@ pub fn run(repo: String, config: &Config) -> Result<()> {
         app.use_plugins(plugins, problems);
     }
     let mut terminal = ratatui::try_init().context("could not set up the terminal")?;
+    // Asks the terminal how it shows pictures, before anything else reads its answers.
+    app.pictures.picker = ratatui_gfm::Picker::from_query_stdio().ok();
     let enhanced = setup_input();
     app.start();
     let result = app.run_loop(&mut terminal);
@@ -77,6 +81,10 @@ fn setup_input() -> bool {
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // The preview catches a panic in what it renders and shows it as an error.
+        if preview::panic_is_guarded() {
+            return;
+        }
         teardown_input(enhanced);
         previous(info);
     }));
@@ -106,6 +114,27 @@ const SIDE_DETAIL_FROM: u16 = 110;
 enum View {
     List,
     Stacks,
+    Issues,
+}
+
+impl View {
+    /// The tabs in the order Tab steps through them.
+    const ALL: [Self; 3] = [Self::List, Self::Stacks, Self::Issues];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::List => "List",
+            Self::Stacks => "Stacks",
+            Self::Issues => "Issues",
+        }
+    }
+
+    /// The tab `by` steps along, round the end.
+    fn step(self, by: isize) -> Self {
+        let at = Self::ALL.iter().position(|&v| v == self).unwrap_or(0) as isize;
+        let count = Self::ALL.len() as isize;
+        Self::ALL[(at + by).rem_euclid(count) as usize]
+    }
 }
 
 /// Which pull requests the tiles select.
@@ -114,6 +143,14 @@ enum Show {
     All,
     Status(Status),
     NeedsReading,
+}
+
+/// Which issues the tiles select.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IssueShow {
+    All,
+    Status(IssueStatus),
+    Quiet,
 }
 
 /// Something a key or a click does.
@@ -125,18 +162,31 @@ enum Action {
     ToggleDetail,
     ScrollDetail(i16),
     View(View),
-    ToggleView,
+    /// Tab and Shift+Tab: the next or the previous tab.
+    StepView(isize),
     Show(Show),
+    ShowIssues(IssueShow),
     ShowAll,
     Mine,
     Target,
+    /// The next label of the issues, most used first.
+    Label,
     Search,
     Open,
     Copy,
     Refresh,
     Note,
-    /// Asks whether to assign the viewer to the selected pull request.
+    /// Asks whether to assign the viewer to the selected pull request or issue.
     Assign,
+    /// Opens the selected issue, rendered.
+    Preview,
+    /// Switches the preview between Mocha and Latte.
+    PreviewTheme,
+    ClosePreview,
+    /// Goes from an issue to the pull request that will close it.
+    GoToFix,
+    /// Goes from a pull request to the issue it will close.
+    GoToIssue,
     Help,
     Quit,
     /// Esc: closes what is open, then clears the search, then the filters.
@@ -161,6 +211,7 @@ struct Installed {
 enum Hit {
     Act(Action),
     Row(u64),
+    Issue(u64),
     Editor(editor::Hit),
     Confirm(confirm::Hit),
     /// An item of a plugin's pick, by its place.
@@ -209,17 +260,35 @@ pub struct App {
     error: Option<String>,
     records: Records,
 
+    /// The open issues, once read.
+    issue_rows: Vec<IssueRow>,
+    /// When the issues were last read: `None` until the Issues tab first asks for them.
+    issues_read: Option<Timestamp>,
+    /// False when the repository has issues turned off.
+    issues_enabled: bool,
+    /// The worker has been asked to read issues.
+    issues_asked: bool,
+    quiet_days: u32,
+    /// A pull request whose issue `i` asked for before the issues were read.
+    issue_wanted_for: Option<u64>,
+
     view: View,
     show: Show,
+    issue_show: IssueShow,
     /// Only pull requests into this branch.
     target: Option<String>,
-    /// Only pull requests the viewer wrote, reviews or is assigned to.
+    /// Only issues with this label.
+    label: Option<String>,
+    /// Only pull requests the viewer wrote, reviews or is assigned to, and only issues the
+    /// viewer opened, commented on or is assigned to.
     mine: bool,
     search: String,
     /// The search is being typed in the key bar.
     searching: bool,
     /// A pull request number, so that a refresh cannot move the selection to a neighbour.
     selected: Option<u64>,
+    /// The selected issue's number.
+    selected_issue: Option<u64>,
     detail_open: bool,
     detail_scroll: u16,
     editor: Option<Editor>,
@@ -227,6 +296,14 @@ pub struct App {
     picker: Option<Picker>,
     /// An assignment waiting for a yes.
     confirm: Option<Confirm>,
+    /// An issue's preview.
+    preview: Option<preview::Preview>,
+    /// The preview shows Latte, for the rest of the session.
+    preview_light: bool,
+    /// What the previews fetch and draw in the background, kept for the session.
+    pictures: preview::Pictures,
+    /// The terminal shows 24-bit color.
+    truecolor: bool,
     /// The last tag given to a load, which its answer comes back with.
     last_tag: u64,
     help_open: bool,
@@ -239,6 +316,7 @@ pub struct App {
     started: Instant,
 
     table: TableState,
+    issue_table: TableState,
     list: ListState,
     /// What a click does, by area of the last frame. A later entry covers an earlier one.
     hits: Vec<(Rect, Hit)>,
@@ -270,18 +348,31 @@ impl App {
             stacks: Vec::new(),
             fetching: false,
             error: None,
+            issue_rows: Vec::new(),
+            issues_read: None,
+            issues_enabled: true,
+            issues_asked: false,
+            quiet_days: config.quiet_days,
+            issue_wanted_for: None,
             view: View::List,
             show: Show::All,
+            issue_show: IssueShow::All,
             target: None,
+            label: None,
             mine: false,
             search: String::new(),
             searching: false,
             selected: None,
+            selected_issue: None,
             detail_open: false,
             detail_scroll: 0,
             editor: None,
             picker: None,
             confirm: None,
+            preview: None,
+            preview_light: config.preview_theme == crate::config::Theme::Light,
+            pictures: preview::Pictures::new(),
+            truecolor: theme::truecolor(),
             last_tag: 0,
             help_open: false,
             toast: None,
@@ -290,6 +381,7 @@ impl App {
             now: None,
             started: Instant::now(),
             table: TableState::default(),
+            issue_table: TableState::default(),
             list: ListState::default(),
             hits: Vec::new(),
             detail_area: None,
@@ -301,6 +393,7 @@ impl App {
     /// so that a frame is the same on every machine.
     pub fn set_headless(&mut self, now: Timestamp) {
         self.now = Some(now);
+        self.truecolor = true;
         self.palette = Palette::new(self.theme, true);
     }
 
@@ -318,6 +411,7 @@ impl App {
             self.editor = None;
         }
         if let Some(confirm) = &self.confirm
+            && !confirm.issue
             && self.row(confirm.number).is_none()
         {
             self.confirm = None;
@@ -329,6 +423,32 @@ impl App {
         }
     }
 
+    /// Shows the open `issues`. The worker calls this through an event, and a headless
+    /// render calls it directly.
+    pub fn load_issues(&mut self, issues: Issues) {
+        self.issue_rows = rules::issue_rows(&issues, self.now(), self.quiet_days);
+        self.issues_read = Some(issues.fetched_at);
+        self.issues_enabled = issues.enabled;
+        self.issues_asked = true;
+        if issues.rate_remaining.is_some() {
+            self.rate_remaining = issues.rate_remaining;
+        }
+        if self.selected_issue_row().is_none() {
+            self.selected_issue = None;
+        }
+        if let Some(confirm) = &self.confirm
+            && confirm.issue
+            && self.issue_row(confirm.number).is_none()
+        {
+            self.confirm = None;
+            self.toast("The issue is no longer open".to_owned(), Tone::Bad);
+        }
+        if let Some(number) = self.issue_wanted_for.take() {
+            self.go_to_issue(number);
+        }
+        self.keep_selection_listed();
+    }
+
     /// Adds `plugins`. A key that gh-tui or an earlier plugin has already is left out.
     /// `problems` are what kept other plugins out. All of them show in the error row.
     pub fn use_plugins(&mut self, plugins: Vec<Plugin>, problems: Vec<String>) {
@@ -336,7 +456,9 @@ impl App {
         for plugin in plugins {
             let index = self.plugins.len();
             for key in &plugin.keys {
-                let owner = if Self::builtin_action(KeyCode::Char(key.key), false).is_some() {
+                // Plugin keys work on the pull request tabs only.
+                let builtin = Self::builtin_action(View::List, KeyCode::Char(key.key), false);
+                let owner = if builtin.is_some() {
                     Some("gh-tui's".to_owned())
                 } else {
                     self.plugin_keys
@@ -403,7 +525,8 @@ impl App {
             // Often enough for the spinner and for "read 3 min ago", and to take a
             // plugin's answer soon after it comes.
             let plugins_busy = self.host.as_ref().is_some_and(Host::busy);
-            let wait = if self.fetching || self.toast.is_some() || plugins_busy {
+            let busy = self.fetching || self.toast.is_some() || plugins_busy;
+            let wait = if busy || self.preview_busy() {
                 Duration::from_millis(90)
             } else {
                 Duration::from_millis(500)
@@ -424,6 +547,7 @@ impl App {
     /// Takes what the background has sent since the last call: plugins' answers, reads of
     /// GitHub and changes to the records file. The TUI does this before each frame.
     pub fn take_events(&mut self) {
+        self.take_preview_events();
         let answers: Vec<Answer> = self
             .host
             .as_ref()
@@ -471,6 +595,16 @@ impl App {
                     self.keep_selection_listed();
                     for index in changed {
                         self.show_plugin(index);
+                    }
+                }
+                worker::Event::Issues(loaded) => {
+                    self.fetching = false;
+                    match loaded {
+                        Ok(issues) => {
+                            self.error = None;
+                            self.load_issues(issues);
+                        }
+                        Err(e) => self.error = Some(format!("Could not read the issues: {e}")),
                     }
                 }
                 worker::Event::Records(Err(e)) => self.error = Some(e),
@@ -537,10 +671,79 @@ impl App {
     }
 
     fn filtered(&self) -> bool {
-        self.show != Show::All || self.target.is_some() || self.mine || !self.search.is_empty()
+        let search = !self.search.is_empty();
+        match self.view {
+            View::Issues => {
+                self.issue_show != IssueShow::All || self.label.is_some() || self.mine || search
+            }
+            View::List | View::Stacks => {
+                self.show != Show::All || self.target.is_some() || self.mine || search
+            }
+        }
     }
 
-    /// The pull requests the current view lists, in its order.
+    fn issue_row(&self, number: u64) -> Option<&IssueRow> {
+        self.issue_rows
+            .iter()
+            .find(|row| row.issue.number == number)
+    }
+
+    fn selected_issue_row(&self) -> Option<&IssueRow> {
+        self.issue_row(self.selected_issue?)
+    }
+
+    /// The pull request or issue selected in the current view.
+    fn selected_number(&self) -> Option<u64> {
+        match self.view {
+            View::Issues => self.selected_issue_row().map(|row| row.issue.number),
+            View::List | View::Stacks => self.selected_row().map(|row| row.pr.number),
+        }
+    }
+
+    /// The viewer opened the issue, commented on it or is assigned to it.
+    fn issue_involves_viewer(&self, row: &IssueRow) -> bool {
+        let me = &self.viewer;
+        let issue = &row.issue;
+        issue.author == *me
+            || issue.assignees.contains(me)
+            || issue.comments.iter().any(|c| c.author == *me)
+    }
+
+    /// Passes every issue filter but the tiles, whose counts are taken among these. The
+    /// search looks at labels too.
+    fn issue_in_scope(&self, row: &IssueRow) -> bool {
+        let issue = &row.issue;
+        if self
+            .label
+            .as_ref()
+            .is_some_and(|label| !issue.labels.contains(label))
+        {
+            return false;
+        }
+        if self.mine && !self.issue_involves_viewer(row) {
+            return false;
+        }
+        let search = self.search.trim().to_lowercase();
+        search.is_empty()
+            || issue.title.to_lowercase().contains(&search)
+            || issue.author.to_lowercase().contains(&search)
+            || format!("#{}", issue.number).contains(&search)
+            || issue
+                .labels
+                .iter()
+                .any(|label| label.to_lowercase().contains(&search))
+    }
+
+    fn issue_shown(&self, row: &IssueRow) -> bool {
+        self.issue_in_scope(row)
+            && match self.issue_show {
+                IssueShow::All => true,
+                IssueShow::Status(status) => row.status == status,
+                IssueShow::Quiet => row.quiet,
+            }
+    }
+
+    /// The pull requests or issues the current view lists, in its order.
     fn order(&self) -> Vec<u64> {
         match self.view {
             View::List => self
@@ -553,6 +756,12 @@ impl App {
                 .iter()
                 .filter_map(stacks::StackLine::selectable)
                 .collect(),
+            View::Issues => self
+                .issue_rows
+                .iter()
+                .filter(|row| self.issue_shown(row))
+                .map(|row| row.issue.number)
+                .collect(),
         }
     }
 
@@ -564,7 +773,23 @@ impl App {
         }
     }
 
-    /// Moves the selection `by` places among the listed pull requests.
+    fn select_issue(&mut self, number: u64) {
+        if self.selected_issue != Some(number) {
+            self.selected_issue = Some(number);
+            self.detail_scroll = 0;
+            self.editor = None;
+        }
+    }
+
+    /// Selects `number` among what the current view lists.
+    fn select_here(&mut self, number: u64) {
+        match self.view {
+            View::Issues => self.select_issue(number),
+            View::List | View::Stacks => self.select(number),
+        }
+    }
+
+    /// Moves the selection `by` places among what the current view lists.
     fn move_selection(&mut self, by: isize) {
         let order = self.order();
         if order.is_empty() {
@@ -572,25 +797,29 @@ impl App {
         }
         let last = order.len() as isize - 1;
         let current = self
-            .selected
+            .selected_number()
             .and_then(|n| order.iter().position(|&other| other == n));
         let next = match current {
             Some(position) => (position as isize).saturating_add(by).clamp(0, last),
             None if by >= 0 => 0,
             None => last,
         };
-        self.select(order[next as usize]);
+        self.select_here(order[next as usize]);
     }
 
-    /// When a filter has taken the selected pull request out of the list, selects the next
-    /// one that is still there. Recording a verdict under "Needs reading" so moves on to
-    /// the next pull request to read. With nothing selected, selects the first.
+    /// When a filter has taken the selected pull request or issue out of the list, selects
+    /// the next one that is still there. Recording a verdict under "Needs reading" so
+    /// moves on to the next pull request to read. With nothing selected, selects the first.
     fn keep_selection_listed(&mut self) {
         if self.editor.is_some() {
             return;
         }
         let order = self.order();
-        let next = match self.selected {
+        let selected = match self.view {
+            View::Issues => self.selected_issue,
+            View::List | View::Stacks => self.selected,
+        };
+        let next = match selected {
             Some(number) if order.contains(&number) => Some(number),
             Some(number) => order
                 .iter()
@@ -600,12 +829,101 @@ impl App {
             None => order.first().copied(),
         };
         match next {
-            Some(number) => self.select(number),
+            Some(number) => self.select_here(number),
             None => {
-                self.selected = None;
+                match self.view {
+                    View::Issues => self.selected_issue = None,
+                    View::List | View::Stacks => self.selected = None,
+                }
                 self.detail_open = false;
             }
         }
+    }
+
+    /// The labels of the open issues, the most used first.
+    fn labels(&self) -> Vec<String> {
+        let mut counts: Vec<(&String, usize)> = Vec::new();
+        for label in self.issue_rows.iter().flat_map(|row| &row.issue.labels) {
+            match counts.iter_mut().find(|(other, _)| *other == label) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((label, 1)),
+            }
+        }
+        counts.sort_by(|(a, m), (b, n)| n.cmp(m).then(a.cmp(b)));
+        counts.into_iter().map(|(label, _)| label.clone()).collect()
+    }
+
+    fn cycle_label(&mut self) {
+        let labels = self.labels();
+        let position = self
+            .label
+            .as_ref()
+            .and_then(|label| labels.iter().position(|other| other == label));
+        self.label = match position {
+            None => labels.first().cloned(),
+            Some(position) => labels.get(position + 1).cloned(),
+        };
+    }
+
+    /// Shows `view`. The Issues tab asks for the issues the first time it opens.
+    fn show_view(&mut self, view: View) {
+        self.view = view;
+        self.detail_scroll = 0;
+        if view == View::Issues && !self.issues_asked {
+            self.issues_asked = true;
+            if let Some(worker) = &self.worker {
+                worker.want_issues();
+                self.fetching = true;
+            }
+        }
+    }
+
+    /// Goes from the selected issue to the first listed pull request that will close it.
+    fn go_to_fix(&mut self) {
+        let Some(row) = self.selected_issue_row() else {
+            return;
+        };
+        let number = row.issue.number;
+        let fixes = row.issue.fixes.clone();
+        let Some(&fix) = fixes.iter().find(|&&fix| self.row(fix).is_some()) else {
+            let message = match fixes.first() {
+                Some(fix) => format!("#{fix} will close #{number}, but the list leaves it out"),
+                None => format!("No open pull request will close #{number}"),
+            };
+            self.toast(message, Tone::Info);
+            return;
+        };
+        self.show_view(View::List);
+        self.show = Show::All;
+        self.target = None;
+        self.search.clear();
+        self.select(fix);
+        self.detail_open = true;
+    }
+
+    /// Goes from pull request `number` to the first issue it will close. Before the issues
+    /// are read, it asks for them and goes there once they come.
+    fn go_to_issue(&mut self, number: u64) {
+        if self.issues_read.is_none() {
+            self.issue_wanted_for = Some(number);
+            self.show_view(View::Issues);
+            return;
+        }
+        let closes = self
+            .issue_rows
+            .iter()
+            .find(|row| row.issue.fixes.contains(&number))
+            .map(|row| row.issue.number);
+        let Some(issue) = closes else {
+            self.toast(format!("#{number} closes no open issue"), Tone::Info);
+            return;
+        };
+        self.show_view(View::Issues);
+        self.issue_show = IssueShow::All;
+        self.label = None;
+        self.search.clear();
+        self.select_issue(issue);
+        self.detail_open = true;
     }
 
     /// The base branches of the listed pull requests, the most used first.
@@ -639,11 +957,22 @@ impl App {
         }
     }
 
+    /// The number and link of the pull request or issue selected in the current view.
+    fn selected_link(&self) -> Option<(u64, String)> {
+        match self.view {
+            View::Issues => self
+                .selected_issue_row()
+                .map(|row| (row.issue.number, row.issue.url.clone())),
+            View::List | View::Stacks => self
+                .selected_row()
+                .map(|row| (row.pr.number, row.pr.url.clone())),
+        }
+    }
+
     fn open_in_browser(&mut self) {
-        let Some(row) = self.selected_row() else {
+        let Some((number, url)) = self.selected_link() else {
             return;
         };
-        let (number, url) = (row.pr.number, row.pr.url.clone());
         let spawned = Command::new("xdg-open")
             .arg(&url)
             .stdin(Stdio::null())
@@ -660,31 +989,36 @@ impl App {
     }
 
     fn copy_link(&mut self) {
-        let Some(row) = self.selected_row() else {
+        let Some((number, url)) = self.selected_link() else {
             return;
         };
-        let (number, url) = (row.pr.number, row.pr.url.clone());
         self.clipboard = Some(url);
         self.toast(format!("Copied the link to #{number}"), Tone::Good);
     }
 
-    /// Asks whether to assign the viewer to the selected pull request, unless they are
-    /// already.
+    /// Asks whether to assign the viewer to the selected pull request or issue, unless
+    /// they are already.
     fn ask_to_assign(&mut self) {
-        let Some(row) = self.selected_row() else {
-            return;
+        let (number, assignees, issue) = match self.view {
+            View::Issues => match self.selected_issue_row() {
+                Some(row) => (row.issue.number, &row.issue.assignees, true),
+                None => return,
+            },
+            View::List | View::Stacks => match self.selected_row() {
+                Some(row) => (row.pr.number, &row.pr.assignees, false),
+                None => return,
+            },
         };
-        let number = row.pr.number;
-        if row.pr.assignees.contains(&self.viewer) {
+        if assignees.contains(&self.viewer) {
             self.toast(format!("You are already assigned to #{number}"), Tone::Info);
             return;
         }
-        self.confirm = Some(Confirm { number });
+        self.confirm = Some(Confirm { number, issue });
     }
 
-    /// Assigns the viewer to the pull request the popup asked about.
+    /// Assigns the viewer to the pull request or issue the popup asked about.
     fn assign(&mut self) {
-        let Some(Confirm { number }) = self.confirm.take() else {
+        let Some(Confirm { number, .. }) = self.confirm.take() else {
             return;
         };
         if let Some(worker) = &self.worker {
@@ -693,13 +1027,21 @@ impl App {
         self.toast(format!("Assigning you to #{number}…"), Tone::Info);
     }
 
-    /// Takes GitHub's answer to an assignment. The pull request shows its new assignees
-    /// at once, without a read of GitHub.
+    /// Takes GitHub's answer to an assignment. The pull request or issue shows its new
+    /// assignees at once, without a read of GitHub, and an issue its new status.
     fn assigned(&mut self, number: u64, assigned: Result<Vec<String>, String>) {
         match assigned {
             Ok(assignees) => {
                 if let Some(row) = self.rows.iter_mut().find(|row| row.pr.number == number) {
                     row.pr.assignees = assignees;
+                } else if let Some(index) = self
+                    .issue_rows
+                    .iter()
+                    .position(|row| row.issue.number == number)
+                {
+                    let mut issue = self.issue_rows[index].issue.clone();
+                    issue.assignees = assignees;
+                    self.issue_rows[index] = rules::issue_row(&issue, self.now(), self.quiet_days);
                 }
                 self.toast(format!("Assigned you to #{number}"), Tone::Good);
             }
@@ -953,17 +1295,56 @@ impl App {
     }
 
     fn open_editor(&mut self) {
-        let Some(row) = self.selected_row() else {
-            return;
+        let editor = match self.view {
+            View::Issues => {
+                let Some(row) = self.selected_issue_row() else {
+                    return;
+                };
+                let record = self.records.records.get(&row.issue.number);
+                Editor::for_issue(
+                    row.issue.number,
+                    issue_basis(&row.issue),
+                    record.map(|record| record.note.clone()).unwrap_or_default(),
+                )
+            }
+            View::List | View::Stacks => {
+                let Some(row) = self.selected_row() else {
+                    return;
+                };
+                let record = self.records.records.get(&row.pr.number);
+                Editor::new(
+                    row.pr.number,
+                    basis(&row.pr),
+                    record.and_then(|record| record.verdict),
+                    record.map(|record| record.note.clone()).unwrap_or_default(),
+                )
+            }
         };
-        let record = self.records.records.get(&row.pr.number);
-        self.editor = Some(Editor::new(
-            row.pr.number,
-            basis(&row.pr),
-            record.and_then(|record| record.verdict),
-            record.map(|record| record.note.clone()).unwrap_or_default(),
-        ));
+        self.editor = Some(editor);
         self.detail_open = true;
+    }
+
+    /// The title of what `editor` writes about, and what a note written now reads.
+    fn editor_context(&self, editor: &Editor) -> Option<(String, Vec<Span<'static>>)> {
+        let p = &self.palette;
+        if editor.issue {
+            let row = self.issue_row(editor.number)?;
+            Some((row.issue.title.clone(), editor::issue_basis_words(row, p)))
+        } else {
+            let row = self.row(editor.number)?;
+            Some((row.pr.title.clone(), editor::basis_words(row, p)))
+        }
+    }
+
+    /// The title and the assignees of what `confirm` asks about.
+    fn confirm_context(&self, confirm: &Confirm) -> Option<(String, Vec<String>)> {
+        if confirm.issue {
+            let issue = &self.issue_row(confirm.number)?.issue;
+            Some((issue.title.clone(), issue.assignees.clone()))
+        } else {
+            let pr = &self.row(confirm.number)?.pr;
+            Some((pr.title.clone(), pr.assignees.clone()))
+        }
     }
 
     /// Writes the editor's record. A record with no note and no verdict is removed.
@@ -1011,30 +1392,45 @@ impl App {
             Action::First => self.move_selection(isize::MIN / 2),
             Action::Last => self.move_selection(isize::MAX / 2),
             Action::ToggleDetail => {
-                self.detail_open = !self.detail_open && self.selected.is_some();
+                self.detail_open = !self.detail_open && self.selected_number().is_some();
             }
             Action::ScrollDetail(by) => {
                 self.detail_scroll = self.detail_scroll.saturating_add_signed(by);
             }
-            Action::View(view) => self.view = view,
-            Action::ToggleView => {
-                self.view = match self.view {
-                    View::List => View::Stacks,
-                    View::Stacks => View::List,
-                };
-            }
+            Action::View(view) => self.show_view(view),
+            Action::StepView(by) => self.show_view(self.view.step(by)),
             Action::Show(show) => {
                 self.show = if self.show == show { Show::All } else { show };
             }
-            Action::ShowAll => self.show = Show::All,
+            Action::ShowIssues(show) => {
+                self.issue_show = if self.issue_show == show {
+                    IssueShow::All
+                } else {
+                    show
+                };
+            }
+            Action::ShowAll => match self.view {
+                View::Issues => self.issue_show = IssueShow::All,
+                View::List | View::Stacks => self.show = Show::All,
+            },
             Action::Mine => self.mine = !self.mine,
             Action::Target => self.cycle_target(),
+            Action::Label => self.cycle_label(),
             Action::Search => self.searching = true,
             Action::Open => self.open_in_browser(),
             Action::Copy => self.copy_link(),
             Action::Refresh => self.refresh(),
             Action::Note => self.open_editor(),
             Action::Assign => self.ask_to_assign(),
+            Action::Preview => self.open_preview(),
+            Action::PreviewTheme => self.toggle_preview_theme(),
+            Action::ClosePreview => self.preview = None,
+            Action::GoToFix => self.go_to_fix(),
+            Action::GoToIssue => {
+                if let Some(number) = self.selected_row().map(|row| row.pr.number) {
+                    self.go_to_issue(number);
+                }
+            }
             Action::Help => self.help_open = !self.help_open,
             Action::Quit => self.quit = true,
             Action::Back => {
@@ -1044,6 +1440,10 @@ impl App {
                     self.detail_open = false;
                 } else if !self.search.is_empty() {
                     self.search.clear();
+                } else if self.view == View::Issues {
+                    self.issue_show = IssueShow::All;
+                    self.label = None;
+                    self.mine = false;
                 } else {
                     self.show = Show::All;
                     self.target = None;
@@ -1109,6 +1509,12 @@ impl App {
             }
             return;
         }
+        if self.preview.is_some() {
+            if !ctrl && !alt {
+                self.preview_key(key);
+            }
+            return;
+        }
         if self.searching {
             match key.code {
                 KeyCode::Esc => {
@@ -1144,11 +1550,12 @@ impl App {
         }
     }
 
-    /// What a key does: gh-tui's own keys first, then the plugins'.
+    /// What a key does: gh-tui's own keys first, then the plugins'. Plugins act on pull
+    /// requests, so their keys do nothing on the Issues tab.
     fn action_for(&self, code: KeyCode) -> Option<Action> {
-        let detail = self.detail_open && self.selected.is_some();
-        Self::builtin_action(code, detail).or_else(|| match code {
-            KeyCode::Char(c) => self
+        let detail = self.detail_open && self.selected_number().is_some();
+        Self::builtin_action(self.view, code, detail).or_else(|| match code {
+            KeyCode::Char(c) if self.view != View::Issues => self
                 .plugin_keys
                 .iter()
                 .position(|(_, key)| key.key == c)
@@ -1157,8 +1564,10 @@ impl App {
         })
     }
 
-    /// What one of gh-tui's own keys does. `detail` is true while the details are open.
-    fn builtin_action(code: KeyCode, detail: bool) -> Option<Action> {
+    /// What one of gh-tui's own keys does on the tab `view`. `detail` is true while the
+    /// details are open.
+    fn builtin_action(view: View, code: KeyCode, detail: bool) -> Option<Action> {
+        let issues = view == View::Issues;
         Some(match code {
             KeyCode::Char('j') | KeyCode::Down => Action::Move(1),
             KeyCode::Char('k') | KeyCode::Up => Action::Move(-1),
@@ -1170,14 +1579,23 @@ impl App {
             KeyCode::Char('G') | KeyCode::End => Action::Last,
             KeyCode::Enter => Action::ToggleDetail,
             KeyCode::Esc => Action::Back,
-            KeyCode::Tab | KeyCode::BackTab => Action::ToggleView,
+            KeyCode::Tab => Action::StepView(1),
+            KeyCode::BackTab => Action::StepView(-1),
+            KeyCode::Char(c @ '1'..='5') if issues => Action::ShowIssues(IssueShow::Status(
+                IssueStatus::ALL[c as usize - '1' as usize],
+            )),
             KeyCode::Char(c @ '1'..='5') => {
                 Action::Show(Show::Status(Status::ALL[c as usize - '1' as usize]))
             }
+            KeyCode::Char('6') if issues => Action::ShowIssues(IssueShow::Quiet),
             KeyCode::Char('6') => Action::Show(Show::NeedsReading),
             KeyCode::Char('0') => Action::ShowAll,
             KeyCode::Char('m') => Action::Mine,
-            KeyCode::Char('t') => Action::Target,
+            KeyCode::Char('t') if !issues => Action::Target,
+            KeyCode::Char('l') if issues => Action::Label,
+            KeyCode::Char('p') if issues => Action::Preview,
+            KeyCode::Char('f') if issues => Action::GoToFix,
+            KeyCode::Char('i') if !issues => Action::GoToIssue,
             KeyCode::Char('/') => Action::Search,
             KeyCode::Char('o') => Action::Open,
             KeyCode::Char('y') => Action::Copy,
@@ -1205,6 +1623,13 @@ impl App {
                     Hit::Act(action) => self.act(action),
                     Hit::Row(number) => {
                         self.select(number);
+                        self.detail_open = true;
+                        if double {
+                            self.open_in_browser();
+                        }
+                    }
+                    Hit::Issue(number) => {
+                        self.select_issue(number);
                         self.detail_open = true;
                         if double {
                             self.open_in_browser();
@@ -1242,6 +1667,10 @@ impl App {
                     return;
                 }
                 if self.help_open || self.editor.is_some() || self.confirm.is_some() {
+                    return;
+                }
+                if self.preview.is_some() {
+                    self.scroll_preview(if down { 3 } else { -3 });
                     return;
                 }
                 if self.detail_area.is_some_and(|area| area.contains(at)) {
@@ -1310,13 +1739,14 @@ impl App {
             self.tile_line(frame, tile_row, &counts);
         }
 
-        let detail = self.detail_open && self.selected_row().is_some();
+        let detail = self.detail_open && self.selected_number().is_some();
         let side = detail && area.width >= SIDE_DETAIL_FROM;
         let over = detail && !side;
         let popup = self.help_open
             || self.editor.is_some()
             || self.picker.is_some()
-            || self.confirm.is_some();
+            || self.confirm.is_some()
+            || self.preview.is_some();
         let focus = !popup && !over && !self.searching;
         let side_width = if side {
             (area.width * 36 / 100).clamp(40, 56)
@@ -1325,12 +1755,26 @@ impl App {
         };
         let [list_area, detail_area] =
             Layout::horizontal([Constraint::Fill(1), Constraint::Length(side_width)]).areas(main);
-        if self.fetched_at.is_none() {
-            let message = if self.error.is_some() {
+        let waiting = match self.view {
+            View::Issues if self.issues_read.is_none() => Some(if self.error.is_some() {
                 "Nothing to show. Press r to try again."
             } else {
-                "Reading pull requests from GitHub…"
-            };
+                "Reading issues from GitHub…"
+            }),
+            View::Issues if !self.issues_enabled => {
+                Some("This repository has issues turned off on GitHub.")
+            }
+            View::Issues => None,
+            View::List | View::Stacks if self.fetched_at.is_none() => {
+                Some(if self.error.is_some() {
+                    "Nothing to show. Press r to try again."
+                } else {
+                    "Reading pull requests from GitHub…"
+                })
+            }
+            View::List | View::Stacks => None,
+        };
+        if let Some(message) = waiting {
             let at = Rect {
                 y: list_area.y + list_area.height / 2,
                 height: 1.min(list_area.height),
@@ -1341,34 +1785,46 @@ impl App {
             match self.view {
                 View::List => self.list(frame, list_area, focus),
                 View::Stacks => self.stacks(frame, list_area, focus),
+                View::Issues => self.issue_list(frame, list_area, focus),
             }
         }
-        if side {
-            self.detail(frame, detail_area, false);
+        let detail_at = if side {
+            Some((detail_area, false))
         } else if over {
             let below_title = Rect {
                 y: area.y + 1,
                 height: area.height.saturating_sub(2),
                 ..area
             };
-            self.detail(frame, below_title, true);
+            Some((below_title, true))
+        } else {
+            None
+        };
+        match (detail_at, self.view) {
+            (Some((at, over)), View::Issues) => self.issue_detail(frame, at, over),
+            (Some((at, over)), View::List | View::Stacks) => self.detail(frame, at, over),
+            (None, _) => {}
         }
         self.key_bar(frame, keys);
+        if self.preview.is_some() {
+            self.render_preview(frame, area);
+        }
         if self.help_open {
             self.help(frame, area);
         } else if let Some(editor) = &self.editor
-            && let Some(row) = self.row(editor.number)
+            && let Some((title, about)) = self.editor_context(editor)
         {
             let mut hits = Vec::new();
-            editor.render(frame, area, &p, row, &mut hits);
+            editor.render(frame, area, &p, &title, about, &mut hits);
             self.hits.push((area, Hit::Nothing));
             self.hits
                 .extend(hits.into_iter().map(|(rect, hit)| (rect, Hit::Editor(hit))));
         } else if let Some(confirm) = &self.confirm
-            && let Some(row) = self.row(confirm.number)
+            && let Some((title, assignees)) = self.confirm_context(confirm)
         {
             let mut hits = Vec::new();
-            let popup = confirm.render(frame, area, &p, row, &self.viewer, &mut hits);
+            let popup =
+                confirm.render(frame, area, &p, &title, &assignees, &self.viewer, &mut hits);
             // A click beside the popup says no.
             self.hits.push((area, Hit::Confirm(confirm::Hit::No)));
             self.hits.push((popup, Hit::Nothing));
@@ -1493,6 +1949,27 @@ mod tests {
             toast(&app).unwrap(),
             "Could not assign you to #105: gh: Not Found (HTTP 404)"
         );
+    }
+
+    #[test]
+    fn i_before_the_issues_are_read_goes_there_once_they_come() {
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let pages = include_str!("../../tests/fixtures/rocket.json");
+        let snapshot = crate::github::parse("acme/rocket", pages, now).unwrap();
+        let records =
+            std::env::temp_dir().join(format!("gh-tui-unit-jump-{}.json", std::process::id()));
+        let mut app = App::new("acme/rocket".to_owned(), &Config::default(), records).unwrap();
+        app.set_headless(now);
+        app.load(snapshot);
+        app.select(108);
+        app.act(Action::GoToIssue);
+        assert_eq!(app.view, View::Issues);
+        assert_eq!(app.selected_issue, None, "nothing to select yet");
+
+        let pages = include_str!("../../tests/fixtures/issues.json");
+        app.load_issues(crate::github::parse_issues("acme/rocket", pages, now).unwrap());
+        assert_eq!(app.selected_issue, Some(88));
+        assert!(app.detail_open);
     }
 
     #[test]

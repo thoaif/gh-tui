@@ -24,6 +24,10 @@ pub struct Config {
     /// How often the TUI reads GitHub again by itself. 0 turns that off.
     pub refresh_minutes: u64,
     pub theme: Theme,
+    /// The theme an issue's preview opens in. `t` switches it for the session.
+    pub preview_theme: Theme,
+    /// An issue with no comment or change for this many days is quiet. 0 turns that off.
+    pub quiet_days: u32,
     /// Rules per repository, keyed by `OWNER/NAME`.
     pub repo: BTreeMap<String, RepoRules>,
     /// Settings per plugin, keyed by the plugin's name.
@@ -35,6 +39,8 @@ impl Default for Config {
         Self {
             refresh_minutes: 5,
             theme: Theme::default(),
+            preview_theme: Theme::Dark,
+            quiet_days: 30,
             repo: BTreeMap::new(),
             plugin: BTreeMap::new(),
         }
@@ -172,6 +178,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!((config.refresh_minutes, config.theme), (0, Theme::Light));
+        assert_eq!(
+            (config.preview_theme, config.quiet_days),
+            (Theme::Dark, 30),
+            "the defaults stay"
+        );
         let rules = config.rules("owner/name");
         assert_eq!(rules.skip_bases, ["release"]);
         assert!(!rules.include_drafts, "the default stays");

@@ -1,0 +1,34 @@
+{
+ "data": {
+  "repository": {
+   "issue": {
+    "body": "## What happens\n\nAfter about **20 minutes** of flight the attitude estimate drifts away from the star tracker fix. It grows steadily, so it looks like gyro bias that the filter never learns.\n\n![Attitude drift against flight time, bench-14](https://github.com/user-attachments/assets/7d0c2f4e-drift)\n\n## Where it goes wrong\n\n```mermaid\nflowchart LR\n  IMU[IMU 400 Hz] --> F[Sensor fusion]\n  GPS[GPS 10 Hz] --> F\n  ST[Star tracker 1 Hz] --> F\n  F --> G[Guidance loop]\n```\n\nThe bias state in `fusion::Ekf` is reset on every star tracker fix:\n\n```rust\nif fix.is_some() {\n    self.bias = Vector3::zeros(); // drops what it learned\n}\n```\n\n| Run | Minutes | Drift |\n|---|---|---|\n| bench-14 | 20 | 0.41° |\n| bench-15 | 35 | 0.77° |\n\n- [x] Reproduced on the bench\n- [ ] Reproduced in flight",
+    "bodyHTML": "<h2>What happens</h2>\n<p><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"https://github.com/user-attachments/assets/7d0c2f4e-drift\"><img src=\"https://private-user-images.githubusercontent.com/4242/drift.png?jwt=made.up.token\" alt=\"Attitude drift against flight time, bench-14\" style=\"max-width: 100%;\"></a></p>\n<section class=\"js-render-needs-enrichment\" data-type=\"mermaid\"><pre lang=\"mermaid\">flowchart LR</pre></section>",
+    "comments": {
+     "nodes": [
+      {
+       "author": {
+        "__typename": "User",
+        "login": "cy"
+       },
+       "authorAssociation": "MEMBER",
+       "createdAt": "2026-11-27T07:00:00Z",
+       "body": "Confirmed on the bench. The reset should keep the bias and only widen its covariance. I will fix it as part of the stage 2 work in #108.",
+       "bodyHTML": "<p>Confirmed on the bench. The reset should keep the bias and only widen its covariance. I will fix it as part of the stage 2 work in #108.</p>"
+      },
+      {
+       "author": {
+        "__typename": "User",
+        "login": "kai"
+       },
+       "authorAssociation": "CONTRIBUTOR",
+       "createdAt": "2026-11-28T07:00:00Z",
+       "body": "Still drifting on the latest build, about **0.4°** after 20 minutes.",
+       "bodyHTML": "<p>Still drifting on the latest build, about <strong>0.4°</strong> after 20 minutes.</p>"
+      }
+     ]
+    }
+   }
+  }
+ }
+}

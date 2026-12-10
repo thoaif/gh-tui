@@ -9,19 +9,39 @@ use ratatui::style::Color;
 use crate::config::Theme;
 use crate::plugins::Hue;
 use crate::records::Verdict;
-use crate::rules::Status;
+use crate::rules::{IssueStatus, Status};
 
 /// The glyph of "needs reading": half read.
 pub const READING_GLYPH: &str = "◐";
+/// The glyph of a quiet issue: a clock. Not `◌`, which means checks are running.
+pub const QUIET_GLYPH: &str = "◷";
 
-/// True for the glyph of a status or of "needs reading". A plugin's mark may not be one,
-/// so that a mark is never taken for a status.
+/// True for the glyph of a status, "needs reading" or "quiet". A plugin's mark may not be
+/// one, so that a mark is never taken for a status.
 pub fn is_status_glyph(c: char) -> bool {
     Status::ALL
         .into_iter()
         .map(glyph)
-        .chain([READING_GLYPH])
+        .chain(IssueStatus::ALL.into_iter().map(issue_glyph))
+        .chain([READING_GLYPH, QUIET_GLYPH])
         .any(|glyph| glyph.chars().eq([c]))
+}
+
+/// The glyph of the pull request status that means the same move.
+pub fn issue_glyph(status: IssueStatus) -> &'static str {
+    glyph(same_move(status))
+}
+
+/// The pull request status whose glyph, color and key an issue status borrows: ○ still
+/// means nobody has acted, and ▲ that the other side has the next move.
+fn same_move(status: IssueStatus) -> Status {
+    match status {
+        IssueStatus::New => Status::NotReviewed,
+        IssueStatus::Assigned => Status::ReviewRequested,
+        IssueStatus::Answered => Status::ChangesRequested,
+        IssueStatus::NeedsReply => Status::ReviewAddressed,
+        IssueStatus::FixOpen => Status::Reviewed,
+    }
 }
 
 /// A ring, a disc, a triangle, a diamond or a tick, as the egui build drew them.
@@ -62,21 +82,22 @@ pub struct Palette {
     pub mauve: Color,
     pub pink: Color,
     pub rosewater: Color,
+    pub sapphire: Color,
 }
 
 /// A flavour as hex values, from catppuccin.com/palette.
-struct Flavour([u32; 23]);
+struct Flavour([u32; 24]);
 
 const MOCHA: Flavour = Flavour([
     0x1e1e2e, 0x181825, 0x11111b, 0x313244, 0x45475a, 0x585b70, 0x6c7086, 0x7f849c, 0x9399b2,
     0xa6adc8, 0xbac2de, 0xcdd6f4, 0xb4befe, 0x89b4fa, 0x89dceb, 0x94e2d5, 0xa6e3a1, 0xf9e2af,
-    0xfab387, 0xf38ba8, 0xcba6f7, 0xf5c2e7, 0xf5e0dc,
+    0xfab387, 0xf38ba8, 0xcba6f7, 0xf5c2e7, 0xf5e0dc, 0x74c7ec,
 ]);
 
 const LATTE: Flavour = Flavour([
     0xeff1f5, 0xe6e9ef, 0xdce0e8, 0xccd0da, 0xbcc0cc, 0xacb0be, 0x9ca0b0, 0x8c8fa1, 0x7c7f93,
     0x6c6f85, 0x5c5f77, 0x4c4f69, 0x7287fd, 0x1e66f5, 0x04a5e5, 0x179299, 0x40a02b, 0xdf8e1d,
-    0xfe640b, 0xd20f39, 0x8839ef, 0xea76cb, 0xdc8a78,
+    0xfe640b, 0xd20f39, 0x8839ef, 0xea76cb, 0xdc8a78, 0x209fb5,
 ]);
 
 impl Palette {
@@ -112,6 +133,7 @@ impl Palette {
             mauve: c[20],
             pink: c[21],
             rosewater: c[22],
+            sapphire: c[23],
         }
     }
 
@@ -123,6 +145,10 @@ impl Palette {
             Status::ReviewAddressed => self.mauve,
             Status::Reviewed => self.green,
         }
+    }
+
+    pub fn issue_status(&self, status: IssueStatus) -> Color {
+        self.status(same_move(status))
     }
 
     pub fn verdict(&self, verdict: Verdict) -> Color {
@@ -163,6 +189,12 @@ pub fn truecolor() -> bool {
         || ["kitty", "wezterm", "alacritty", "ghostty", "foot"]
             .iter()
             .any(|name| term.contains(name))
+}
+
+/// The terminal's color nearest to `r g b` among the 256, for a terminal without 24-bit
+/// color.
+pub fn nearest(r: u8, g: u8, b: u8) -> Color {
+    Color::Indexed(nearest_256(r, g, b))
 }
 
 fn color(hex: u32, truecolor: bool) -> Color {
@@ -227,6 +259,24 @@ mod tests {
             assert!(is_status_glyph(glyph(a).chars().next().unwrap()));
         }
         assert!(is_status_glyph('◐'));
+        assert!(is_status_glyph('◷'));
         assert!(!is_status_glyph('»'));
+        assert!(
+            !is_status_glyph('◌'),
+            "running checks are not a status, and quiet is not ◌"
+        );
+    }
+
+    #[test]
+    fn each_issue_status_borrows_a_different_pull_request_status() {
+        let palette = Palette::new(Theme::Dark, true);
+        for (i, a) in IssueStatus::ALL.into_iter().enumerate() {
+            for b in IssueStatus::ALL.into_iter().skip(i + 1) {
+                assert_ne!(issue_glyph(a), issue_glyph(b));
+                assert_ne!(palette.issue_status(a), palette.issue_status(b));
+            }
+        }
+        assert_eq!(issue_glyph(IssueStatus::New), "○");
+        assert_eq!(issue_glyph(IssueStatus::FixOpen), "✓");
     }
 }

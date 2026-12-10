@@ -15,12 +15,45 @@ use crate::rules::{Row, Status};
 /// The width of the names in front of the facts.
 const LABEL: usize = 12;
 
+/// A key in the panel's row of actions: the key, its label and what a click does.
+pub(super) type PanelAction = (String, String, Action);
+
 impl App {
     /// Draws the panel. `over` is true when it covers the list on a narrow screen.
     pub(super) fn detail(&mut self, frame: &mut Frame, area: Rect, over: bool) {
         let Some(row) = self.selected_row().cloned() else {
             return;
         };
+        let edit = if self.records.records.contains_key(&row.pr.number) {
+            "edit note"
+        } else {
+            "write note"
+        };
+        let mut actions: Vec<PanelAction> = vec![
+            ("o".into(), "open".into(), Action::Open),
+            ("y".into(), "copy link".into(), Action::Copy),
+            ("n".into(), edit.into(), Action::Note),
+        ];
+        for (i, (index, key)) in self.plugin_keys.iter().enumerate() {
+            let name = self.plugins[*index].plugin.name.clone();
+            actions.push((key.key.to_string(), name, Action::Plugin(i)));
+        }
+        self.detail_panel(frame, area, over, actions, |app, width| {
+            app.detail_lines(&row, width)
+        });
+    }
+
+    /// Draws a details panel of `lines`, which `lines` makes for a width, scrolled, with
+    /// `actions` along the bottom. `over` is true when it covers the list on a narrow
+    /// screen.
+    pub(super) fn detail_panel(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        over: bool,
+        mut actions: Vec<PanelAction>,
+        lines: impl FnOnce(&Self, usize) -> Vec<Line<'static>>,
+    ) {
         let p = self.palette;
         self.detail_area = Some(area);
         frame.render_widget(Clear, area);
@@ -42,7 +75,7 @@ impl App {
             height: inner.height - 2,
             ..inner.inner(Margin::new(1, 0))
         };
-        let lines = self.detail_lines(&row, content.width as usize);
+        let lines = lines(self, content.width as usize);
         let most = lines.len().saturating_sub(content.height as usize) as u16;
         self.detail_scroll = self.detail_scroll.min(most);
         frame.render_widget(
@@ -67,30 +100,8 @@ impl App {
             frame.render_widget(more(" ↓ PgDn "), bottom);
         }
 
-        let edit = if self.records.records.contains_key(&row.pr.number) {
-            "edit note"
-        } else {
-            "write note"
-        };
-        let plugin_keys: Vec<(String, String, Action)> = self
-            .plugin_keys
-            .iter()
-            .enumerate()
-            .map(|(i, (index, key))| {
-                let name = self.plugins[*index].plugin.name.clone();
-                (key.key.to_string(), name, Action::Plugin(i))
-            })
-            .collect();
-        let mut actions = vec![
-            ("o", "open", Action::Open),
-            ("y", "copy link", Action::Copy),
-            ("n", edit, Action::Note),
-        ];
-        for (key, name, action) in &plugin_keys {
-            actions.push((key.as_str(), name.as_str(), *action));
-        }
         if over {
-            actions.push(("esc", "back", Action::Back));
+            actions.push(("esc".into(), "back".into(), Action::Back));
         }
         let bar = Rect {
             y: inner.bottom() - 1,
@@ -100,7 +111,7 @@ impl App {
         let mut x = bar.x;
         for (key, label, action) in actions {
             let line = Line::from(vec![
-                Span::styled(key.to_owned(), Style::new().fg(p.lavender).bold()),
+                Span::styled(key, Style::new().fg(p.lavender).bold()),
                 Span::styled(format!(" {label}"), p.overlay1),
             ]);
             if x + line.width() as u16 > bar.right() {

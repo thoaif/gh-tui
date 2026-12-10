@@ -1,12 +1,13 @@
-//! What this program works out from a snapshot: which pull requests are listed, the review
-//! status of each, and which one each is stacked on. Every function here is pure.
+//! What this program works out from what GitHub says: which pull requests are listed, the
+//! review status of each, and which one each is stacked on; and whose move each open issue
+//! waits for. Every function here is pure.
 
 use std::collections::HashMap;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 
-use crate::model::{Decision, Pr, ReviewState, Snapshot};
+use crate::model::{Decision, Issue, IssueComment, Issues, Pr, ReviewState, Snapshot};
 
 /// The per-repository settings of the rules.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -272,6 +273,114 @@ fn node(number: u64, children: &HashMap<u64, Vec<u64>>) -> Node {
     }
 }
 
+/// Whose move an open issue waits for. Each borrows the glyph, color and number key of
+/// the pull request status that means the same move. In the order the tiles and the number
+/// keys use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum IssueStatus {
+    New,
+    Assigned,
+    Answered,
+    NeedsReply,
+    FixOpen,
+}
+
+impl IssueStatus {
+    pub const ALL: [Self; 5] = [
+        Self::New,
+        Self::Assigned,
+        Self::Answered,
+        Self::NeedsReply,
+        Self::FixOpen,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::New => "New",
+            Self::Assigned => "Assigned",
+            Self::Answered => "Answered",
+            Self::NeedsReply => "Needs Reply",
+            Self::FixOpen => "Fix Open",
+        }
+    }
+
+    pub fn meaning(self) -> &'static str {
+        match self {
+            Self::New => "Nobody on the team has commented, and nobody is assigned.",
+            Self::Assigned => "Someone is assigned, and no pull request will close it yet.",
+            Self::Answered => {
+                "Someone on the team commented last, so the next move is the other side's."
+            }
+            Self::NeedsReply => "Someone outside the team commented after the team did.",
+            Self::FixOpen => "An open pull request will close it when it merges.",
+        }
+    }
+}
+
+/// One open issue with its status worked out.
+#[derive(Clone, Debug)]
+pub struct IssueRow {
+    pub issue: Issue,
+    pub status: IssueStatus,
+    /// No comment or change for the number of days the config calls quiet.
+    pub quiet: bool,
+}
+
+impl IssueRow {
+    /// The comments by people, not bots, oldest first. Bots count for neither side.
+    pub fn people(&self) -> impl DoubleEndedIterator<Item = &IssueComment> {
+        self.issue.comments.iter().filter(|c| !c.is_bot)
+    }
+
+    /// The latest comment by someone on the team.
+    pub fn last_from_team(&self) -> Option<&IssueComment> {
+        self.people().rfind(|c| c.on_team)
+    }
+}
+
+/// The open issues, ordered by number. An issue with no change for `quiet_days` days at
+/// `now` is quiet.
+pub fn issue_rows(issues: &Issues, now: Timestamp, quiet_days: u32) -> Vec<IssueRow> {
+    issues
+        .issues
+        .iter()
+        .map(|issue| issue_row(issue, now, quiet_days))
+        .collect()
+}
+
+/// One issue with its status worked out, as [`issue_rows`] gives it.
+pub fn issue_row(issue: &Issue, now: Timestamp, quiet_days: u32) -> IssueRow {
+    let quiet_for = SignedDuration::from_hours(24 * i64::from(quiet_days));
+    IssueRow {
+        status: issue_status(issue),
+        quiet: quiet_days > 0 && now.duration_since(issue.updated_at) >= quiet_for,
+        issue: issue.clone(),
+    }
+}
+
+/// The first rule that matches gives the status: Fix Open, Needs Reply, Assigned,
+/// Answered, New. Labels do not count as acting, because issue forms add them by
+/// themselves.
+fn issue_status(issue: &Issue) -> IssueStatus {
+    if !issue.fixes.is_empty() {
+        return IssueStatus::FixOpen;
+    }
+    let people: Vec<&IssueComment> = issue.comments.iter().filter(|c| !c.is_bot).collect();
+    let last_team = people.iter().rposition(|c| c.on_team);
+    if let Some(at) = last_team
+        && people[at + 1..].iter().any(|c| !c.on_team)
+    {
+        return IssueStatus::NeedsReply;
+    }
+    if !issue.assignees.is_empty() {
+        IssueStatus::Assigned
+    } else if last_team.is_some() {
+        IssueStatus::Answered
+    } else {
+        IssueStatus::New
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,6 +578,96 @@ mod tests {
             (stacks[1].base.as_str(), &stacks[1].singles[..]),
             ("feature", &[6][..])
         );
+    }
+
+    fn issue(number: u64) -> Issue {
+        Issue {
+            number,
+            title: format!("Issue {number}"),
+            url: format!("https://example.test/issues/{number}"),
+            author: "reporter".into(),
+            author_on_team: false,
+            created_at: at(1),
+            updated_at: at(1),
+            milestone: None,
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            thumbs_up: 0,
+            comment_count: 0,
+            comments: Vec::new(),
+            latest: None,
+            fixes: Vec::new(),
+        }
+    }
+
+    fn said(author: &str, on_team: bool, day: i8) -> IssueComment {
+        IssueComment {
+            author: author.into(),
+            on_team,
+            is_bot: false,
+            at: at(day),
+        }
+    }
+
+    #[test]
+    fn an_issue_waits_on_whoever_did_not_speak_last() {
+        let mut issue = issue(1);
+        assert_eq!(issue_status(&issue), IssueStatus::New);
+        issue.comments = vec![said("visitor", false, 2)];
+        assert_eq!(
+            issue_status(&issue),
+            IssueStatus::New,
+            "nobody on the team yet"
+        );
+        issue.comments.push(said("ann", true, 3));
+        assert_eq!(issue_status(&issue), IssueStatus::Answered);
+        issue.comments.push(said("reporter", false, 4));
+        assert_eq!(issue_status(&issue), IssueStatus::NeedsReply);
+        issue.assignees = vec!["ann".into()];
+        assert_eq!(
+            issue_status(&issue),
+            IssueStatus::NeedsReply,
+            "a reply shows on an assigned issue"
+        );
+        issue.comments.push(said("ann", true, 5));
+        assert_eq!(issue_status(&issue), IssueStatus::Assigned);
+        issue.fixes = vec![108];
+        assert_eq!(issue_status(&issue), IssueStatus::FixOpen);
+    }
+
+    #[test]
+    fn bots_count_for_neither_side() {
+        let mut issue = issue(1);
+        issue.comments = vec![said("ann", true, 2), said("ci", false, 3)];
+        issue.comments[1].is_bot = true;
+        assert_eq!(issue_status(&issue), IssueStatus::Answered);
+        issue.comments[1].on_team = true;
+        issue.comments.push(said("dependabot", false, 4));
+        issue.comments[2].is_bot = true;
+        assert_eq!(issue_status(&issue), IssueStatus::Answered);
+    }
+
+    #[test]
+    fn an_issue_is_quiet_after_the_days_the_config_gives() {
+        let mut quiet = issue(1);
+        quiet.updated_at = at(1);
+        let mut busy = issue(2);
+        busy.updated_at = at(20);
+        let issues = Issues {
+            fetched_at: at(31),
+            rate_remaining: None,
+            enabled: true,
+            issues: vec![quiet, busy],
+        };
+        let flags = |days| -> Vec<bool> {
+            issue_rows(&issues, at(31), days)
+                .iter()
+                .map(|row| row.quiet)
+                .collect()
+        };
+        assert_eq!(flags(30), [true, false]);
+        assert_eq!(flags(10), [true, true]);
+        assert_eq!(flags(0), [false, false], "0 turns it off");
     }
 
     #[test]

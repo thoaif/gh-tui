@@ -2,12 +2,14 @@
 
 Review status of a GitHub repository's open pull requests, in the terminal: which have no
 review, which are waiting on a reviewer or on the author, and which are stacked on which.
+And for its open issues, whose move each one waits for, with a preview that renders an
+issue as GitHub shows it, pictures and Mermaid diagrams included.
 
 It is a [ratatui](https://ratatui.rs) app in [Catppuccin](https://catppuccin.com) colors:
 Mocha in the dark theme, Latte in the light one.
 
 > **Status: early.** It reads GitHub. The one change it makes there is to assign you to a
-> pull request, and it asks first.
+> pull request or an issue, and it asks first.
 
 ![The list of pull requests, with the status tiles above it and the details of #103 beside it](docs/screenshots/list.png)
 
@@ -45,7 +47,8 @@ not say it has it (`COLORTERM=truecolor`) gets the nearest of its 256 colors.
 Without `-R` it shows the repository the current folder's `origin` remote points at. Quit
 with `q`.
 
-`gh-tui list` prints the same pull requests as text or JSON.
+`gh-tui list` prints the same pull requests as text or JSON, and `gh-tui list --issues`
+the issues.
 
 ## What it shows
 
@@ -62,6 +65,14 @@ review threads, checks and place in its stack, and the note someone wrote about 
 
 ![Stacks: a chain of three pull requests on main drawn as a tree, then the ones with nothing stacked on them](docs/screenshots/stacks.png)
 
+**Issues** is a table of the open issues, with its own tiles: whose move each issue waits
+for, the pull request that will close it (with that pull request's own status glyph), its
+labels and your note. The issues are read the first time the tab opens, then with every
+read. The details give the evidence for the status: who spoke last, and when, and how many
+comments came from the team and how many from others.
+
+![The Issues tab: status tiles, the table of open issues with the pull request that will fix each, and the details of #81](docs/screenshots/issues.png)
+
 ### Statuses
 
 The first rule that matches gives the status:
@@ -76,6 +87,44 @@ The first rule that matches gives the status:
 
 Each status has its own color and its own glyph, and its name is always printed. The colors
 alone do not hold up for color-blind readers. Needs reading is `◐`.
+
+An issue status borrows the glyph, color and number key of the pull request status that
+means the same move, so `○` still means nobody has acted and `▲` that the other side has
+the next move. The team is anyone GitHub calls an owner, member or collaborator of the
+repository. Bots count for neither side, and labels do not count as acting.
+
+| Issue status | Glyph | Rule |
+|---|---|---|
+| Fix Open | `✓` | An open pull request here will close it when it merges: `Closes #95`, or the link in GitHub's sidebar. |
+| Needs Reply | `◆` | Someone outside the team commented after the team's last comment. |
+| Assigned | `●` | Someone is assigned. |
+| Answered | `▲` | Someone on the team commented last. |
+| New | `○` | None of the above. An issue the team filed itself is New until someone comments or is assigned. |
+
+**Quiet** (`◷`) is a flag on top of the status: no comment or change in 30 days
+(`quiet_days`). Answered cannot tell a question to the reporter from "thanks, we will look
+at it", and Needs Reply cannot tell new information from a "+1".
+
+## Issue preview
+
+`p` on an issue opens it at full height: its text, then every comment, as rendered Markdown,
+with headings, tables, task lists, alerts, colored code, and its pictures and Mermaid
+diagrams drawn as pictures. It opens in Catppuccin Mocha; `t` switches to Latte and back for
+the session, and `preview_theme` sets where it starts.
+
+![The preview of issue #88 in kitty: its title and status, a heading, an attached chart and a Mermaid flowchart, all drawn as pictures](docs/screenshots/preview.png)
+
+- Pictures use the terminal's graphics protocol: kitty's in kitty and Ghostty, Sixel in foot
+  and others, iTerm2's in iTerm2 and WezTerm. Elsewhere they are drawn in half blocks, and a
+  Mermaid diagram as box-drawing text. Inside tmux, pictures need
+  `set -g allow-passthrough on`.
+- Picture links come from the HTML GitHub makes of the issue, so a picture from another site
+  comes through GitHub's image proxy and does not tell that site your address. An attached
+  picture comes as a short-lived signed link, which needs no token. Fetched pictures are
+  kept in `~/.cache/gh-tui/pictures`.
+- Mermaid is drawn in Rust by [merman](https://crates.io/crates/merman), which follows
+  mermaid.js 12, the version GitHub runs. No Node or browser is needed.
+- The Markdown renderer is its own crate, [`crates/ratatui-gfm`](crates/ratatui-gfm).
 
 ### What the rules cannot know
 
@@ -114,7 +163,18 @@ and the latest review or comment that were read. When the pull request moves on,
 is shown as stale and the pull request needs reading again. A record is never dropped by
 itself. [docs/reading-prs.md](docs/reading-prs.md) is the procedure for an agent.
 
-Records are kept in `~/.local/share/gh-tui/OWNER/NAME.json`. A TUI that is open shows a
+A note on an issue has no verdict, since none, some and blocking are about a review. `n`
+writes one on the Issues tab or in the preview, and a new comment makes it stale. From the
+command line, `list --issues --json` gives each issue's basis, and `note` takes `--text`
+alone for an issue:
+
+```
+gh-tui list --issues --json
+gh-tui note 88 --basis TOKEN --text "Waiting on #108."
+```
+
+Records are kept in `~/.local/share/gh-tui/OWNER/NAME.json`. GitHub numbers issues and pull
+requests from one sequence, so a number never names both. A TUI that is open shows a
 record written from the command line within a few seconds.
 
 ## Plugins
@@ -148,23 +208,29 @@ A plugin runs as you. Read one before you install it.
 | `Enter` | Open or close the detail panel |
 | `PgUp` `PgDn` | Scroll the detail panel |
 | `Esc` | Close what is open, then clear the search, then the filters |
-| `o` | Open the pull request in the browser |
+| `o` | Open the pull request or issue in the browser |
 | `y` | Copy its link, with OSC 52 |
 | `n` | Write a note and a verdict (`←` `→` pick the verdict, `Tab` goes to the note, `Ctrl+S` saves, `Esc` drops it) |
 | `a` | Assign yourself on GitHub, after you say yes (`y` or `Enter` assigns, `n` or `Esc` does not) |
 | `1` to `5` | Show one status |
-| `6` | Show what needs reading |
+| `6` | Show what needs reading; on Issues, the quiet issues |
 | `0` | Show all |
-| `m` | Only pull requests that involve you |
-| `t` | Next target branch |
-| `/` | Search title, author or number as you type (`Enter` keeps it, `Esc` clears it) |
-| `Tab` | Switch between List and Stacks |
+| `m` | Only the pull requests or issues that involve you |
+| `t` | Next target branch (pull requests) |
+| `l` | Next label, most used first (issues) |
+| `/` | Search title, author or number as you type, and labels on Issues (`Enter` keeps it, `Esc` clears it) |
+| `Tab` | List, Stacks and Issues in turn (`Shift+Tab` goes back) |
+| `i` | Go to the issue the pull request will close |
+| `f` | Go to the pull request that will close the issue |
+| `p` | Preview the issue, rendered (`j` `k` `Space` `PgUp` `PgDn` `g` `G` scroll, `t` light or dark, `n` note, `o` open, `y` copy the link, `Esc` closes) |
 | `r` | Read GitHub again |
 | `?` | The list of keys |
 | `q` or `Ctrl+C` | Quit |
 
 A plugin's keys come after `n` in the key bar, under the plugin's name, and in the `?`
-list. A plugin cannot take one of the keys above.
+list. A plugin cannot take one of the keys above that works on pull requests. Plugins act on
+pull requests, so their keys do nothing on the Issues tab, where `p`, `f` and `l` are
+gh-tui's.
 
 `Ctrl+Enter` saves a note too in terminals with the kitty keyboard protocol, such as kitty,
 WezTerm, foot and Ghostty. Elsewhere a terminal sends it as a plain `Enter`.
@@ -181,6 +247,10 @@ bar, double-click a row to open it in the browser, and scroll the list or the pa
 refresh_minutes = 5
 # "dark" (the default, Catppuccin Mocha) or "light" (Catppuccin Latte).
 theme = "dark"
+# The theme an issue's preview opens in. "dark" is the default.
+preview_theme = "dark"
+# An issue with no comment or change for this many days is quiet. 0 turns that off.
+quiet_days = 30
 
 [repo."OWNER/NAME"]
 # Pull requests into these branches are left out.
@@ -198,13 +268,14 @@ keys = { go = "H" }
 ```
 
 One read of a repository with 60 open pull requests costs about 60 of GitHub's 5,000 API
-points an hour.
+points an hour. Once the Issues tab has opened, each read costs about 3 more per 50 open
+issues, and opening a preview about 1.
 
 ## Limitations
 
-- Apart from assigning you, it cannot change a pull request: it cannot request a review,
-  assign someone else, comment or close. GitHub assigns you only if you have write access
-  to the repository.
+- Apart from assigning you, it cannot change a pull request or an issue: it cannot request a
+  review, assign someone else, comment or close. GitHub assigns you only if you have write
+  access to the repository.
 - One repository per session.
 - A pull request is stacked on another only through its base branch. A dependency stated
   in prose is not seen.
@@ -212,6 +283,11 @@ points an hour.
 - `y` puts the link on the clipboard with OSC 52, which most terminals take. Inside tmux
   it needs `set -g set-clipboard on`.
 - With more than 50 review threads on a pull request, the thread counts cover the first 50.
+- The issue rules see an issue's latest 30 comments, and a preview its first 100.
+- Fix Open trusts GitHub's closing references. A pull request that only mentions the issue
+  does not count, and one in another repository is not listed.
+- The preview does not show SVG pictures, `:emoji:` shortcodes or videos, and its links
+  cannot be clicked.
 
 ## Development
 
@@ -222,15 +298,26 @@ cargo fmt --all --check
 ```
 
 `tests/fixtures/rocket.json` is a made-up GitHub answer with a pull request for every
-status and one stack. `tests/ui.rs` drives the TUI with keys and clicks through ratatui's
-`TestBackend` and reads the screen it draws. The `render` example draws it the same way and
-prints the frame, as text or, with `--ansi`, in color for a terminal:
+status and one stack, `tests/fixtures/issues.json` one with an issue for every issue status,
+and `tests/fixtures/issue-88.json` the text and comments of one issue, for its preview.
+`tests/ui.rs` drives the TUI with keys and clicks through ratatui's `TestBackend` and reads
+the screen it draws. The `render` example draws it the same way and prints the frame, as
+text or, with `--ansi`, in color for a terminal:
 
 ```
 cargo run --example render -- --keys "j j Enter"
 cargo run --example render -- --size 80x24 --ansi --keys "Tab"
 cargo run --example render -- --light --ansi --keys "n Right Tab text:Fixed. Ctrl+s"
 cargo run --example render -- --plugins tests/fixtures/plugins --keys "Enter"
+cargo run --example render -- --size 132x50 --keys "Tab Tab j j j j j p"
+```
+
+The README's screenshots are such frames printed with `--ansi` in kitty, JetBrains Mono at
+16 pt. `--pictures` asks the terminal how it shows pictures, so that the preview's are drawn
+as kitty graphics rather than in half blocks:
+
+```
+cargo run --example render -- --ansi --pictures --size 132x48 --keys "Tab Tab j j j j j p"
 ```
 
 `tests/fixtures/plugins/fake` is a plugin in `sh` for the tests, with no dependencies.

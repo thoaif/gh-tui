@@ -1,6 +1,7 @@
-//! What someone found by reading a pull request's review: a note and a verdict. Records
-//! are kept in one JSON file per repository, which the TUI and the `note` command both
-//! write.
+//! What someone found by reading a pull request's review: a note and a verdict; or a note
+//! on an issue, which has no verdict. Records are kept in one JSON file per repository,
+//! which the TUI and the `note` command both write. GitHub numbers issues and pull
+//! requests from one sequence, so a number never names both.
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -11,8 +12,12 @@ use anyhow::{Context as _, Result};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::model::Pr;
+use crate::model::{Issue, Pr};
 use crate::rules::Row;
+
+/// How the basis of an issue starts, so that the `note` command can tell an issue from a
+/// pull request without asking GitHub.
+pub const ISSUE_BASIS: &str = "issue.";
 
 /// What is still outstanding on the pull request, in the reader's judgment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -102,10 +107,31 @@ pub fn basis(pr: &Pr) -> String {
     format!("{commit}.{last}")
 }
 
+/// Names the state of an issue that a note is about: the time of its latest comment. A new
+/// comment makes the note stale; comments by bots do not count.
+pub fn issue_basis(issue: &Issue) -> String {
+    let last = issue
+        .comments
+        .iter()
+        .filter(|c| !c.is_bot)
+        .map(|c| c.at)
+        .max()
+        .map_or(0, Timestamp::as_second);
+    format!("{ISSUE_BASIS}{last}")
+}
+
 impl Records {
     pub fn standing(&self, pr: &Pr) -> Option<Standing<'_>> {
-        let record = self.records.get(&pr.number)?;
-        Some(if record.basis == basis(pr) {
+        self.standing_by(pr.number, &basis(pr))
+    }
+
+    pub fn issue_standing(&self, issue: &Issue) -> Option<Standing<'_>> {
+        self.standing_by(issue.number, &issue_basis(issue))
+    }
+
+    fn standing_by(&self, number: u64, basis: &str) -> Option<Standing<'_>> {
+        let record = self.records.get(&number)?;
+        Some(if record.basis == basis {
             Standing::Current(record)
         } else {
             Standing::Stale(record)
@@ -267,6 +293,51 @@ mod tests {
         pr.comments.clear();
         pr.head_oid = "fedcba9876543210".into();
         assert!(records.standing(&pr).unwrap().is_stale());
+    }
+
+    #[test]
+    fn an_issue_note_goes_stale_on_a_persons_comment_only() {
+        use crate::model::IssueComment;
+        let comment = |author: &str, is_bot: bool, day: i8| IssueComment {
+            author: author.into(),
+            on_team: false,
+            is_bot,
+            at: at(day),
+        };
+        let mut issue = Issue {
+            number: 88,
+            title: "Title".into(),
+            url: String::new(),
+            author: "kai".into(),
+            author_on_team: false,
+            created_at: at(1),
+            updated_at: at(2),
+            milestone: None,
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            thumbs_up: 0,
+            comment_count: 1,
+            comments: vec![comment("cy", false, 2)],
+            latest: None,
+            fixes: Vec::new(),
+        };
+        assert_eq!(issue_basis(&issue), format!("issue.{}", at(2).as_second()));
+        let mut records = Records::default();
+        records.records.insert(
+            88,
+            Record {
+                note: "Waiting on #108.".into(),
+                verdict: None,
+                by: "me".into(),
+                at: at(3),
+                basis: issue_basis(&issue),
+            },
+        );
+        assert!(!records.issue_standing(&issue).unwrap().is_stale());
+        issue.comments.push(comment("ci", true, 4));
+        assert!(!records.issue_standing(&issue).unwrap().is_stale());
+        issue.comments.push(comment("kai", false, 5));
+        assert!(records.issue_standing(&issue).unwrap().is_stale());
     }
 
     #[test]

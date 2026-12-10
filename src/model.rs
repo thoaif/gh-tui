@@ -1,5 +1,5 @@
-//! What GitHub says about the open pull requests of one repository. Nothing here is
-//! decided by this program.
+//! What GitHub says about the open pull requests and issues of one repository. Nothing
+//! here is decided by this program.
 
 use jiff::Timestamp;
 
@@ -122,4 +122,65 @@ impl Checks {
             Self::Pending => "running",
         }
     }
+}
+
+/// The open issues of the repository. They are read by a query of their own, the first
+/// time the Issues tab opens, and with every read after that.
+#[derive(Clone, Debug)]
+pub struct Issues {
+    pub fetched_at: Timestamp,
+    pub rate_remaining: Option<u32>,
+    /// False when the repository has issues turned off.
+    pub enabled: bool,
+    /// Ordered by number.
+    pub issues: Vec<Issue>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Issue {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub author: String,
+    /// GitHub calls the author an owner, member or collaborator of the repository.
+    pub author_on_team: bool,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub milestone: Option<String>,
+    pub labels: Vec<String>,
+    pub assignees: Vec<String>,
+    /// How many people gave it a thumbs up.
+    pub thumbs_up: u32,
+    /// How many comments it has. `comments` holds the latest of them.
+    pub comment_count: u32,
+    /// The latest comments, oldest first.
+    pub comments: Vec<IssueComment>,
+    /// The text of the latest comment, without its Markdown.
+    pub latest: Option<String>,
+    /// The open pull requests of this repository that will close it when they merge.
+    pub fixes: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueComment {
+    pub author: String,
+    /// GitHub calls the author an owner, member or collaborator of the repository.
+    pub on_team: bool,
+    pub is_bot: bool,
+    pub at: Timestamp,
+}
+
+/// An issue's text and its conversation, read when its preview opens.
+#[derive(Clone, Debug)]
+pub struct Thread {
+    pub body: Text,
+    /// Oldest first.
+    pub comments: Vec<(IssueComment, Text)>,
+}
+
+/// Text someone wrote on GitHub: the Markdown, and the HTML GitHub makes of it.
+#[derive(Clone, Debug, Default)]
+pub struct Text {
+    pub markdown: String,
+    pub html: String,
 }

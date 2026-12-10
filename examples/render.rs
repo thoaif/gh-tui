@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo run --example render -- [--size 132x36] [--light] [--ansi] [--keys "j j Enter"]
-//!     [--plugins tests/fixtures/plugins]
+//!     [--plugins tests/fixtures/plugins] [--pictures]
 //! ```
 //!
 //! `--keys` takes key names (`j`, `G`, `Enter`, `Esc`, `Tab`, `Down`, `PageDown`, `Ctrl+s`),
@@ -11,13 +11,16 @@
 //! Each is one event, with a frame drawn before it so that clicks land where they would.
 //! `--ansi` prints the colors as 24-bit escape codes, to look at the frame in a terminal.
 //! `--plugins` loads the plugins in a folder, and runs them as the frame is drawn.
+//! `--pictures` asks the terminal it runs in how it shows pictures, so that a preview's
+//! pictures are drawn for it, as kitty graphics for example, instead of in half blocks. It
+//! goes with `--ansi`, printed to that same terminal.
 
 use std::fmt::Write as _;
 
 use anyhow::{Context as _, bail};
 use gh_tui::config::{Config, Theme};
 use gh_tui::github;
-use gh_tui::records::{Record, Records, Verdict, basis};
+use gh_tui::records::{Record, Records, Verdict, basis, issue_basis};
 use gh_tui::ui::App;
 use jiff::Timestamp;
 use ratatui::Terminal;
@@ -35,6 +38,7 @@ fn main() -> anyhow::Result<()> {
     let mut keys = String::new();
     let mut ansi = false;
     let mut plugins = None;
+    let mut pictures = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
@@ -48,6 +52,7 @@ fn main() -> anyhow::Result<()> {
             "--ansi" => ansi = true,
             "--keys" => keys = value()?,
             "--plugins" => plugins = Some(std::path::PathBuf::from(value()?)),
+            "--pictures" => pictures = true,
             other => bail!("unknown argument {other}"),
         }
     }
@@ -56,6 +61,11 @@ fn main() -> anyhow::Result<()> {
     let snapshot = github::parse(
         "acme/rocket",
         include_str!("../tests/fixtures/rocket.json"),
+        now,
+    )?;
+    let issues = github::parse_issues(
+        "acme/rocket",
+        include_str!("../tests/fixtures/issues.json"),
         now,
     )?;
 
@@ -99,6 +109,35 @@ fn main() -> anyhow::Result<()> {
                 false,
             ),
         ]);
+        // Notes on issues: one current, and one written before the latest comment.
+        let issue_note = |number: u64, note: &str, current: bool| {
+            let issue = issues.issues.iter().find(|i| i.number == number).unwrap();
+            let record = Record {
+                note: note.to_owned(),
+                verdict: None,
+                by: "ann".to_owned(),
+                at: now,
+                basis: if current {
+                    issue_basis(issue)
+                } else {
+                    "issue.0".to_owned()
+                },
+            };
+            (number, record)
+        };
+        records.records.extend([
+            issue_note(
+                81,
+                "Only on the lunar flyby replay so far. Check how the star catalogue \
+                 handles bright limbs.",
+                true,
+            ),
+            issue_note(
+                90,
+                "Waiting for the planner rewrite before adding units.",
+                false,
+            ),
+        ]);
     })?;
 
     let config = Config {
@@ -107,11 +146,29 @@ fn main() -> anyhow::Result<()> {
     };
     let mut app = App::new("acme/rocket".to_owned(), &config, records_path.clone())?;
     app.set_headless(now);
+    if pictures {
+        let picker = ratatui_gfm::Picker::from_query_stdio()
+            .map_err(|e| anyhow::anyhow!("could not ask the terminal: {e}"))?;
+        app.set_picker(picker);
+    }
     if let Some(dir) = &plugins {
         let (plugins, problems) = gh_tui::plugins::load(dir, &config.plugin);
         app.use_plugins(plugins, problems);
     }
     app.load(snapshot);
+    app.load_issues(issues);
+    // Issue #88's text and its attached picture, for its preview.
+    let thread = github::parse_thread(
+        "acme/rocket",
+        88,
+        include_str!("../tests/fixtures/issue-88.json"),
+    )?;
+    app.show_thread(88, thread);
+    let drift = include_bytes!("../crates/ratatui-gfm/tests/fixtures/drift.png");
+    app.show_picture(
+        "https://github.com/user-attachments/assets/7d0c2f4e-drift",
+        ratatui_gfm::decode(drift).map_err(anyhow::Error::msg)?,
+    );
 
     let mut terminal = Terminal::new(TestBackend::new(width, height))?;
     terminal.draw(|frame| app.render(frame))?;
@@ -189,7 +246,13 @@ fn screen(buffer: &Buffer, ansi: bool) -> String {
             }
             let cell = &buffer[(x, y)];
             let symbol = cell.symbol();
-            skip = symbol.width().saturating_sub(1);
+            // A kitty picture's cell holds its escape sequence and a placeholder, which
+            // take one column.
+            skip = if symbol.contains(['\x1b', '\u{10EEEE}']) {
+                0
+            } else {
+                symbol.width().saturating_sub(1)
+            };
             if ansi {
                 let style = (cell.fg, cell.bg, cell.modifier);
                 if last != Some(style) {

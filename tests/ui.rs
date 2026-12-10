@@ -43,6 +43,8 @@ impl Screen {
         let now = "2026-12-08T09:00:00Z".parse().unwrap();
         let pages = include_str!("fixtures/rocket.json");
         let snapshot = github::parse("acme/rocket", pages, now).unwrap();
+        let issues =
+            github::parse_issues("acme/rocket", include_str!("fixtures/issues.json"), now).unwrap();
         let mut app = App::new(
             "acme/rocket".to_owned(),
             &Config::default(),
@@ -55,6 +57,11 @@ impl Screen {
             app.use_plugins(plugins, problems);
         }
         app.load(snapshot);
+        app.load_issues(issues);
+        let thread =
+            github::parse_thread("acme/rocket", 88, include_str!("fixtures/issue-88.json"))
+                .unwrap();
+        app.show_thread(88, thread);
         let mut screen = Self {
             app,
             terminal: Terminal::new(TestBackend::new(width, height)).unwrap(),
@@ -331,7 +338,11 @@ fn no_screen_size_breaks_any_view() {
         1, 2, 3, 5, 8, 12, 20, 40, 64, 80, 105, 106, 109, 110, 126, 127, 200,
     ];
     let heights = [1, 2, 3, 4, 6, 8, 12, 24, 50];
-    let states: [&dyn Fn(&mut Screen); 8] = [
+    let issues = |s: &mut Screen| {
+        s.press(KeyCode::Tab);
+        s.press(KeyCode::Tab);
+    };
+    let states: [&dyn Fn(&mut Screen); 13] = [
         &|_| {},
         &|s| s.press(KeyCode::Enter),
         &|s| s.press(KeyCode::Tab),
@@ -340,6 +351,24 @@ fn no_screen_size_breaks_any_view() {
         &|s| s.keys("/zzz"),
         &|s| s.keys("p"),
         &|s| s.keys("jja"),
+        &|s| issues(s),
+        &|s| {
+            issues(s);
+            s.keys("jjjjj");
+            s.press(KeyCode::Enter);
+        },
+        &|s| {
+            issues(s);
+            s.keys("n");
+        },
+        &|s| {
+            issues(s);
+            s.keys("?");
+        },
+        &|s| {
+            issues(s);
+            s.keys("jjjjjp");
+        },
     ];
     let plugins = fixture_plugins();
     for (i, state) in states.iter().enumerate() {
@@ -522,4 +551,239 @@ fn a_pick_opens_at_once_and_what_it_loads_joins_as_it_comes() {
     wait_for(&mut screen, &|s| s.has(&lab));
     assert!(screen.has("4/4"), "{}", screen.text());
     assert!(screen.has("✗ farm did not answer"));
+}
+
+/// Goes to the Issues tab.
+fn issues(screen: &mut Screen) {
+    screen.press(KeyCode::Tab);
+    screen.press(KeyCode::Tab);
+}
+
+#[test]
+fn the_issues_tab_borrows_the_pull_request_glyphs_for_the_same_move() {
+    let mut screen = Screen::new("issues", 132, 36);
+    issues(&mut screen);
+    for tile in [
+        "New",
+        "Assigned",
+        "Answered",
+        "Needs Reply",
+        "Fix Open",
+        "Quiet",
+    ] {
+        assert!(screen.has(tile), "{tile}");
+    }
+    assert!(screen.has("○ 4"), "{}", screen.text());
+    assert!(screen.has("◷ 2"));
+    assert!(screen.has(" Issues "));
+    assert!(screen.has(" 15 of 15 "));
+    assert!(screen.has("15 open"), "the title bar counts issues");
+    assert!(
+        screen.has("✓ Fix Open     #108 ○"),
+        "the fix shows the pull request's own status: {}",
+        screen.text()
+    );
+    assert!(screen.has("◷ 47 d"), "a quiet issue's age");
+    assert!(screen.has("l any label"));
+    assert!(!screen.has("t any target"), "target is for pull requests");
+    assert!(screen.has("p preview"), "{}", screen.text());
+}
+
+#[test]
+fn issue_filters_have_their_own_status_and_labels_and_search_labels_too() {
+    let mut screen = Screen::new("issue-filters", 132, 36);
+    screen.keys("3");
+    issues(&mut screen);
+    assert!(
+        screen.has(" 15 of 15 "),
+        "the pull requests' filter stays there"
+    );
+    screen.keys("4");
+    assert!(screen.has(" 2 of 15 "), "{}", screen.text());
+    assert!(screen.has("Add a dry-run mode"));
+    screen.keys("6");
+    assert!(screen.has(" 2 of 15 "));
+    assert!(screen.has("Thruster valve test"), "quiet");
+    screen.keys("0l");
+    assert!(screen.has(" 8 of 8 "), "bug, the most used label");
+    assert!(screen.has("l  bug "), "{}", screen.text());
+    screen.press(KeyCode::Esc);
+    screen.keys("/schedule");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has(" 2 of 2 "), "{}", screen.text());
+    assert!(screen.has("Crash when the schedule file is empty"));
+    screen.press(KeyCode::Esc);
+    screen.press(KeyCode::Tab);
+    assert!(
+        screen.has(" 2 of 13 "),
+        "back on List, its own filter stays: {}",
+        screen.text()
+    );
+}
+
+#[test]
+fn issue_details_give_the_evidence_and_the_latest_comment() {
+    let mut screen = Screen::new("issue-details", 132, 36);
+    issues(&mut screen);
+    screen.keys("jjj");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("● Assigned"), "{}", screen.text());
+    assert!(screen.has("ann is assigned. The team last commented"));
+    assert!(screen.has("2: 1 from the team, 1 from"));
+    assert!(screen.has("ann, on the team, 4 d ago"));
+    assert!(screen.has("I can reproduce it with the lunar flyby"));
+    screen.keys("jj");
+    assert!(
+        screen.has("#108 says it closes this issue"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("Fixed by    #108 ○ Not Reviewed"));
+}
+
+#[test]
+fn a_note_on_an_issue_has_no_verdict_and_shows_as_noted() {
+    let mut screen = Screen::new("issue-note", 132, 36);
+    issues(&mut screen);
+    screen.keys("jjjjj");
+    screen.keys("n");
+    assert!(screen.has(" Note on issue #88 "), "{}", screen.text());
+    assert!(!screen.has("What is still outstanding?"));
+    assert!(screen.has("Reads the issue and its 2 comments. A new one makes it stale."));
+    screen.keys("Waiting on #108.");
+    screen.send(Event::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(screen.has("Saved the note on #88"), "{}", screen.text());
+    let records = Records::load(&screen.records).unwrap();
+    let record = &records.records[&88];
+    assert_eq!(
+        (record.verdict, record.note.as_str()),
+        (None, "Waiting on #108.")
+    );
+    assert!(record.basis.starts_with("issue."));
+    screen.press(KeyCode::PageDown);
+    assert!(screen.has("Waiting on #108."), "the details end with it");
+    screen.press(KeyCode::Esc);
+    assert!(screen.has("noted"), "{}", screen.text());
+}
+
+#[test]
+fn f_goes_to_the_fixing_pull_request_and_i_comes_back() {
+    let mut screen = Screen::new("issue-jumps", 132, 36);
+    issues(&mut screen);
+    screen.keys("f");
+    assert!(
+        screen.has("No open pull request will close #63"),
+        "{}",
+        screen.text()
+    );
+    screen.keys("jjjjjf");
+    assert!(screen.has(" Pull requests "), "{}", screen.text());
+    assert!(screen.has("Stage 2: fuse the IMU"));
+    screen.press(KeyCode::Esc);
+    screen.keys("i");
+    assert!(screen.has(" Issues "), "{}", screen.text());
+    assert!(screen.has("IMU drift grows after 20 minutes of flight"));
+    assert!(screen.has(" Details "));
+    screen.press(KeyCode::Tab);
+    screen.keys("gi");
+    assert!(screen.has("#101 closes no open issue"), "{}", screen.text());
+}
+
+#[test]
+fn a_asks_before_assigning_you_to_an_issue() {
+    let mut screen = Screen::new("issue-assign", 132, 36);
+    issues(&mut screen);
+    screen.keys("a");
+    assert!(screen.has(" Assign #63 "), "{}", screen.text());
+    assert!(screen.has("Rename the sim crate to flight-sim"));
+    assert!(screen.has("Assigned now: nobody"));
+    screen.keys("y");
+    assert!(screen.has("Assigning you to #63…"), "{}", screen.text());
+    screen.keys("jjj");
+    screen.keys("a");
+    assert!(screen.has("You are already assigned to #81"));
+}
+
+#[test]
+fn plugin_keys_do_nothing_on_the_issues_tab() {
+    let mut screen = Screen::with_plugins("plugin-issues", 132, 36, &fixture_plugins());
+    issues(&mut screen);
+    assert!(!screen.has("h fake"), "{}", screen.text());
+    screen.keys("h");
+    assert!(!screen.has("Done: poke"));
+    screen.keys("?");
+    assert!(!screen.has("Poke the fake plugin"));
+    assert!(screen.has("Preview the issue, rendered"));
+}
+
+#[test]
+fn p_previews_an_issue_rendered_with_its_comments() {
+    let mut screen = Screen::new("preview", 132, 40);
+    issues(&mut screen);
+    screen.keys("jjjjjp");
+    assert!(screen.has(" Issue #88 "), "{}", screen.text());
+    assert!(screen.has("#88  kai opened 12 d ago  ·  2 comments  ·  bug, fusion"));
+    assert!(screen.has("✓ Fix Open   #108 will close it   assigned to cy"));
+    assert!(screen.has("What happens"));
+    assert!(
+        !screen.has("## What"),
+        "the Markdown is rendered, not shown"
+    );
+    assert!(
+        screen.has("Attitude drift against flight time, bench-14"),
+        "the image's caption: {}",
+        screen.text()
+    );
+    assert!(screen.has("t light"), "the key bar has the preview's keys");
+    // Without pictures in the terminal, the diagram is drawn in text.
+    screen.keys("G");
+    assert!(screen.has("cy · team · 11 d ago"), "{}", screen.text());
+    assert!(screen.has("End of #88. o opens it on GitHub."));
+    screen.keys("g");
+    assert!(screen.has("What happens"));
+    screen.press(KeyCode::PageDown);
+    assert!(screen.has("│ Sensor fusion ├"), "{}", screen.text());
+
+    screen.keys("t");
+    assert!(screen.has("t dark"), "Latte now");
+    screen.keys("p");
+    assert!(!screen.has(" Issue #88 "), "p closes it");
+    screen.keys("p");
+    assert!(screen.has("t dark"), "the flavour holds for the session");
+    screen.press(KeyCode::Esc);
+    assert!(!screen.has(" Issue #88 "));
+    assert!(screen.has(" Issues "), "back on the tab");
+}
+
+#[test]
+fn n_in_the_preview_writes_a_note_over_it() {
+    let mut screen = Screen::new("preview-note", 132, 40);
+    issues(&mut screen);
+    screen.keys("jjjjjp");
+    screen.keys("n");
+    assert!(screen.has(" Note on issue #88 "), "{}", screen.text());
+    screen.keys("Bias reset.");
+    screen.send(Event::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(!screen.has(" Note on issue #88 "));
+    assert!(screen.has(" Issue #88 "), "the preview stays open");
+    let records = Records::load(&screen.records).unwrap();
+    assert_eq!(records.records[&88].note, "Bias reset.");
+}
+
+#[test]
+fn an_issue_not_read_yet_says_so_in_the_preview() {
+    let mut screen = Screen::new("preview-reading", 132, 40);
+    issues(&mut screen);
+    screen.keys("p");
+    assert!(screen.has(" Issue #63 "), "{}", screen.text());
+    assert!(screen.has("Reading #63 from GitHub…"));
+    let outside = screen.find("gh-tui");
+    screen.click(outside);
+    assert!(!screen.has(" Issue #63 "), "a click beside it closes it");
 }
