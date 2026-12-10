@@ -24,7 +24,7 @@ pub struct Config {
     /// How often the TUI reads GitHub again by itself. 0 turns that off.
     pub refresh_minutes: u64,
     pub theme: Theme,
-    /// The theme an issue's preview opens in. `t` switches it for the session.
+    /// The theme a preview opens in. `t` switches it for the session.
     pub preview_theme: Theme,
     /// An issue with no comment or change for this many days is quiet. 0 turns that off.
     pub quiet_days: u32,

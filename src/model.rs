@@ -178,6 +178,68 @@ pub struct Thread {
     pub comments: Vec<(IssueComment, Text)>,
 }
 
+/// A pull request's description and conversation, read when its preview opens.
+#[derive(Clone, Debug)]
+pub struct Conversation {
+    pub body: Text,
+    pub created_at: Timestamp,
+    pub additions: u32,
+    pub deletions: u32,
+    pub changed_files: u32,
+    /// The latest of the timeline, oldest first.
+    pub timeline: Vec<TimelineItem>,
+    /// How many older comments, reviews and commits there are than `timeline` holds.
+    pub earlier: u32,
+    /// Review threads whose review is not in `timeline`: one in a review older than the
+    /// part read, or in the viewer's pending review.
+    pub loose_threads: Vec<ReviewThread>,
+}
+
+/// One step of a pull request's conversation.
+#[derive(Clone, Debug)]
+pub enum TimelineItem {
+    /// A comment on the pull request itself. GitHub calls it an issue comment too.
+    Comment(IssueComment, Text),
+    Review(ReviewPost),
+    /// Commits that came one after another, oldest first.
+    Commits(Vec<Commit>),
+}
+
+/// A submitted review, with the threads it started.
+#[derive(Clone, Debug)]
+pub struct ReviewPost {
+    pub by: IssueComment,
+    pub state: ReviewState,
+    pub text: Text,
+    pub threads: Vec<ReviewThread>,
+}
+
+/// Comments on one place in the changed code.
+#[derive(Clone, Debug)]
+pub struct ReviewThread {
+    pub path: String,
+    /// The line it is on, or was on before the code changed under it.
+    pub line: Option<u32>,
+    /// How many lines it covers, ending at `line`: the lines a suggestion replaces.
+    pub lines: u32,
+    pub resolved: bool,
+    /// The code it is on has changed since.
+    pub outdated: bool,
+    /// The diff as the first comment saw it, ending on the line it is on.
+    pub hunk: String,
+    /// Oldest first.
+    pub comments: Vec<(IssueComment, Text)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Commit {
+    pub oid: String,
+    pub headline: String,
+    /// The author's login, or their name when GitHub links no account to them.
+    pub author: String,
+    pub at: Timestamp,
+}
+
 /// Text someone wrote on GitHub: the Markdown, and the HTML GitHub makes of it.
 #[derive(Clone, Debug, Default)]
 pub struct Text {

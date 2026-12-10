@@ -2,8 +2,9 @@
 
 Review status of a GitHub repository's open pull requests, in the terminal: which have no
 review, which are waiting on a reviewer or on the author, and which are stacked on which.
-And for its open issues, whose move each one waits for, with a preview that renders an
-issue as GitHub shows it, pictures and Mermaid diagrams included.
+And for its open issues, whose move each one waits for. A preview renders a pull request or
+an issue as GitHub shows it, pictures and Mermaid diagrams included, and a pull request's
+reviews and review threads with it.
 
 It is a [ratatui](https://ratatui.rs) app in [Catppuccin](https://catppuccin.com) colors:
 Mocha in the dark theme, Latte in the light one.
@@ -105,12 +106,26 @@ repository. Bots count for neither side, and labels do not count as acting.
 (`quiet_days`). Answered cannot tell a question to the reporter from "thanks, we will look
 at it", and Needs Reply cannot tell new information from a "+1".
 
-## Issue preview
+## Preview
 
 `p` on an issue opens it at full height: its text, then every comment, as rendered Markdown,
 with headings, tables, task lists, alerts, colored code, and its pictures and Mermaid
 diagrams drawn as pictures. It opens in Catppuccin Mocha; `t` switches to Latte and back for
 the session, and `preview_theme` sets where it starts.
+
+`p` on a pull request, in List or Stacks, opens it the same way: its description, its
+branches and size, then its conversation in GitHub's order.
+
+- A review shows its verdict and text, and under it each thread it started: the file and
+  line, the last lines of the diff the thread is on, then the comments. A suggested change
+  shows the line it replaces in red and the suggestion in green. A thread on code that has
+  changed since says `outdated`.
+- Resolved threads and what bots wrote, such as coverage reports, fold to one line each. `z`
+  unfolds them all, and folds them again.
+- Each run of commits is one line: who pushed how many, and the newest one.
+- Your note sits where it was written. A stale one is yellow, what came after it is below,
+  and a reply in an older thread is marked `new`. A current note comes last.
+- The changed files are not in the preview: `o` opens the pull request on GitHub.
 
 ![The preview of issue #88 in kitty: its title and status, a heading, an attached chart and a Mermaid flowchart, all drawn as pictures](docs/screenshots/preview.png)
 
@@ -222,15 +237,14 @@ A plugin runs as you. Read one before you install it.
 | `Tab` | List, Stacks and Issues in turn (`Shift+Tab` goes back) |
 | `i` | Go to the issue the pull request will close |
 | `f` | Go to the pull request that will close the issue |
-| `p` | Preview the issue, rendered (`j` `k` `Space` `PgUp` `PgDn` `g` `G` scroll, `t` light or dark, `n` note, `o` open, `y` copy the link, `Esc` closes) |
+| `p` | Preview the pull request or issue, rendered (`j` `k` `Space` `PgUp` `PgDn` `g` `G` scroll, `z` unfolds a pull request's resolved threads and bots' comments, `t` light or dark, `n` note, `o` open, `y` copy the link, `Esc` closes) |
 | `r` | Read GitHub again |
 | `?` | The list of keys |
 | `q` or `Ctrl+C` | Quit |
 
 A plugin's keys come after `n` in the key bar, under the plugin's name, and in the `?`
 list. A plugin cannot take one of the keys above that works on pull requests. Plugins act on
-pull requests, so their keys do nothing on the Issues tab, where `p`, `f` and `l` are
-gh-tui's.
+pull requests, so their keys do nothing on the Issues tab, where `f` and `l` are gh-tui's.
 
 `Ctrl+Enter` saves a note too in terminals with the kitty keyboard protocol, such as kitty,
 WezTerm, foot and Ghostty. Elsewhere a terminal sends it as a plain `Enter`.
@@ -247,7 +261,7 @@ bar, double-click a row to open it in the browser, and scroll the list or the pa
 refresh_minutes = 5
 # "dark" (the default, Catppuccin Mocha) or "light" (Catppuccin Latte).
 theme = "dark"
-# The theme an issue's preview opens in. "dark" is the default.
+# The theme a preview opens in. "dark" is the default.
 preview_theme = "dark"
 # An issue with no comment or change for this many days is quiet. 0 turns that off.
 quiet_days = 30
@@ -283,7 +297,10 @@ issues, and opening a preview about 1.
 - `y` puts the link on the clipboard with OSC 52, which most terminals take. Inside tmux
   it needs `set -g set-clipboard on`.
 - With more than 50 review threads on a pull request, the thread counts cover the first 50.
-- The issue rules see an issue's latest 30 comments, and a preview its first 100.
+- The issue rules see an issue's latest 30 comments, and an issue's preview its first 100.
+- A pull request's preview reads the latest 100 of its comments, reviews and commits, its
+  first 50 review threads and the first 20 comments of each. It says how many earlier ones
+  are only on GitHub.
 - Fix Open trusts GitHub's closing references. A pull request that only mentions the issue
   does not count, and one in another repository is not listed.
 - The preview does not show SVG pictures, `:emoji:` shortcodes or videos, and its links
@@ -299,7 +316,8 @@ cargo fmt --all --check
 
 `tests/fixtures/rocket.json` is a made-up GitHub answer with a pull request for every
 status and one stack, `tests/fixtures/issues.json` one with an issue for every issue status,
-and `tests/fixtures/issue-88.json` the text and comments of one issue, for its preview.
+`tests/fixtures/issue-88.json` the text and comments of one issue, and
+`tests/fixtures/pull-104.json` the conversation of one pull request, for their previews.
 `tests/ui.rs` drives the TUI with keys and clicks through ratatui's `TestBackend` and reads
 the screen it draws. The `render` example draws it the same way and prints the frame, as
 text or, with `--ansi`, in color for a terminal:
@@ -310,6 +328,7 @@ cargo run --example render -- --size 80x24 --ansi --keys "Tab"
 cargo run --example render -- --light --ansi --keys "n Right Tab text:Fixed. Ctrl+s"
 cargo run --example render -- --plugins tests/fixtures/plugins --keys "Enter"
 cargo run --example render -- --size 132x50 --keys "Tab Tab j j j j j p"
+cargo run --example render -- --size 132x50 --keys "j j j p z"
 ```
 
 The README's screenshots are such frames printed with `--ansi` in kitty, JetBrains Mono at

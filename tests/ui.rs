@@ -36,10 +36,28 @@ impl Screen {
         Self::build(name, width, height, Some(plugins))
     }
 
+    /// A screen whose records file holds `records` from the start.
+    fn with_records(name: &str, width: u16, height: u16, records: &Records) -> Self {
+        Self::build_with(name, width, height, None, Some(records))
+    }
+
     fn build(name: &str, width: u16, height: u16, plugins: Option<&Path>) -> Self {
+        Self::build_with(name, width, height, plugins, None)
+    }
+
+    fn build_with(
+        name: &str,
+        width: u16,
+        height: u16,
+        plugins: Option<&Path>,
+        kept: Option<&Records>,
+    ) -> Self {
         let records =
             std::env::temp_dir().join(format!("gh-tui-ui-{name}-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&records);
+        if let Some(kept) = kept {
+            Records::update(&records, |records| *records = kept.clone()).unwrap();
+        }
         let now = "2026-12-08T09:00:00Z".parse().unwrap();
         let pages = include_str!("fixtures/rocket.json");
         let snapshot = github::parse("acme/rocket", pages, now).unwrap();
@@ -62,6 +80,10 @@ impl Screen {
             github::parse_thread("acme/rocket", 88, include_str!("fixtures/issue-88.json"))
                 .unwrap();
         app.show_thread(88, thread);
+        let conversation =
+            github::parse_conversation("acme/rocket", 104, include_str!("fixtures/pull-104.json"))
+                .unwrap();
+        app.show_conversation(104, conversation);
         let mut screen = Self {
             app,
             terminal: Terminal::new(TestBackend::new(width, height)).unwrap(),
@@ -342,7 +364,7 @@ fn no_screen_size_breaks_any_view() {
         s.press(KeyCode::Tab);
         s.press(KeyCode::Tab);
     };
-    let states: [&dyn Fn(&mut Screen); 13] = [
+    let states: [&dyn Fn(&mut Screen); 15] = [
         &|_| {},
         &|s| s.press(KeyCode::Enter),
         &|s| s.press(KeyCode::Tab),
@@ -350,6 +372,8 @@ fn no_screen_size_breaks_any_view() {
         &|s| s.keys("n"),
         &|s| s.keys("/zzz"),
         &|s| s.keys("p"),
+        &|s| s.keys("jjjp"),
+        &|s| s.keys("jjjpzG"),
         &|s| s.keys("jja"),
         &|s| issues(s),
         &|s| {
@@ -401,7 +425,7 @@ fn a_plugin_marks_its_column_and_fills_a_row_of_the_details() {
     assert!(screen.has("102  !  Retry telemetry"));
     assert!(screen.has("103     Split the guidance loop"), "no mark");
     assert!(
-        screen.has("n note   h fake   p fake   a assign   / search"),
+        screen.has("p preview   n note   h fake   w fake   a assign   / search"),
         "the key bar has the plugin's key after the note's"
     );
     screen.press(KeyCode::Enter);
@@ -479,7 +503,7 @@ fn a_plugin_that_takes_a_key_of_gh_tuis_loses_it_and_says_so() {
 #[test]
 fn a_plugin_can_ask_which_one_and_is_sent_the_pick() {
     let mut screen = Screen::with_plugins("plugin-pick", 132, 36, &fixture_plugins());
-    screen.keys("p");
+    screen.keys("w");
     assert!(screen.has(" Workspace for #101 "), "{}", screen.text());
     assert!(screen.has("❯ "), "the search bar is on top");
     assert!(screen.has("4/4"), "{}", screen.text());
@@ -508,11 +532,11 @@ fn a_plugin_can_ask_which_one_and_is_sent_the_pick() {
     assert_eq!(request["picked"]["workspace"], "w3");
     assert_eq!(request["picked"]["machine"], "lab");
 
-    screen.keys("p");
+    screen.keys("w");
     screen.press(KeyCode::Esc);
     assert!(!screen.has(" Workspace for #101 "), "esc cancels");
 
-    screen.keys("p");
+    screen.keys("w");
     let item = screen.find(&format!("rocket{}local", " ".repeat(16)));
     screen.click(item);
     let records = Records::load(&screen.records).unwrap();
@@ -539,7 +563,7 @@ fn a_pick_opens_at_once_and_what_it_loads_joins_as_it_comes() {
             screen.draw();
         }
     };
-    screen.keys("p");
+    screen.keys("w");
     wait_for(&mut screen, &|s| s.has(" Workspace for #101 "));
     // lab takes 0.3 s, and its load started when the picker opened.
     assert!(
@@ -786,4 +810,160 @@ fn an_issue_not_read_yet_says_so_in_the_preview() {
     let outside = screen.find("gh-tui");
     screen.click(outside);
     assert!(!screen.has(" Issue #63 "), "a click beside it closes it");
+}
+
+#[test]
+fn p_previews_a_pull_request_with_its_reviews_and_threads() {
+    let mut screen = Screen::new("pull-preview", 132, 80);
+    assert!(screen.has("p preview"), "{}", screen.text());
+    screen.keys("jjjp");
+    assert!(screen.has(" Pull request #104 "), "{}", screen.text());
+    assert!(screen.has("#104  ann opened 9 d ago  ·  feature/104 → main  ·  +118 −12 in 3 files"));
+    assert!(screen.has("◆ Review Addressed   ✓ checks passing   ◐ needs reading"));
+    assert!(screen.has("On the bench this saves about 3.2 ms per fix."));
+    assert!(screen.has("↑ ann pushed 2 commits · 9 d ago  2222222 Reuse frames"));
+    assert!(screen.has("bob · team · ▲ changes requested · 4 d ago ─"));
+    assert!(screen.has("Nice saving. Three things before it goes in."));
+    assert!(
+        screen.has("✓ src/tracker/cache.rs:22  resolved · 2 comments"),
+        "a resolved thread folds: {}",
+        screen.text()
+    );
+    assert!(!screen.has("Bounded at 4 frames."));
+    assert!(screen.has("┌ src/tracker/cache.rs:31"));
+    assert!(
+        screen.has("│  @@ -0,0 +1,40 @@"),
+        "the diff starts with where it is"
+    );
+    assert!(screen.has("│  +        frame.exposure_us"));
+    assert!(
+        !screen.has("+use crate::frame::Frame;"),
+        "only its last lines"
+    );
+    assert!(screen.has("┌ src/tracker/mod.rs:99  outdated"));
+    assert!(
+        screen.has("│  -        let frame = self.decode(raw);"),
+        "a suggestion shows the line it replaces: {}",
+        screen.text()
+    );
+    assert!(screen.has("│  +        let frame = self.cache.get_or_decode(raw);"));
+    assert!(
+        !screen.has("ann · team · reviewed"),
+        "a reply in a thread is not a review of its own"
+    );
+    assert!(
+        screen.has("⋯ codecov · bot · 2 d ago  Codecov Report"),
+        "a bot's comment folds"
+    );
+    assert!(!screen.has("96.4%"));
+    assert!(screen.has("End of #104. o opens the changed files on GitHub."));
+    assert!(screen.has("z unfold"), "{}", screen.text());
+
+    screen.keys("z");
+    assert!(screen.has("┌ src/tracker/cache.rs:22  resolved"));
+    assert!(screen.has("Bounded at 4 frames."));
+    assert!(screen.has("z fold"));
+    screen.keys("G");
+    assert!(screen.has("codecov · bot · 2 d ago"), "{}", screen.text());
+    assert!(screen.has("src/tracker/cache.rs │ 96.4%"));
+    screen.keys("p");
+    assert!(!screen.has(" Pull request #104 "), "p closes it");
+    screen.keys("p");
+    assert!(
+        screen.has("✓ src/tracker/cache.rs:22  resolved · 2 comments"),
+        "a new preview starts folded"
+    );
+}
+
+#[test]
+fn p_previews_a_pull_request_from_stacks_and_the_details() {
+    let mut screen = Screen::new("pull-preview-stacks", 132, 40);
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("p preview   o open"), "{}", screen.text());
+    screen.press(KeyCode::Esc);
+    screen.press(KeyCode::Tab);
+    screen.keys("/frames");
+    screen.press(KeyCode::Enter);
+    screen.keys("p");
+    assert!(screen.has(" Pull request #104 "), "{}", screen.text());
+    screen.press(KeyCode::Esc);
+    screen.keys("gp");
+    assert!(
+        screen.has(" Pull request #104 "),
+        "the only one the search leaves"
+    );
+    screen.press(KeyCode::Esc);
+    screen.press(KeyCode::Esc);
+    screen.keys("gp");
+    assert!(
+        screen.has("Reading #107 from GitHub…"),
+        "the first in Stacks, not read here: {}",
+        screen.text()
+    );
+}
+
+#[test]
+fn a_note_written_in_a_pull_requests_preview_ends_it() {
+    let mut screen = Screen::new("pull-preview-note", 132, 80);
+    screen.keys("jjjp");
+    screen.keys("n");
+    assert!(screen.has(" Note on #104 "), "{}", screen.text());
+    screen.press(KeyCode::Right);
+    screen.press(KeyCode::Right);
+    screen.press(KeyCode::Tab);
+    screen.keys("The key still ignores gain.");
+    screen.send(Event::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(screen.has(" Pull request #104 "), "the preview stays open");
+    assert!(
+        screen.has("· some points open"),
+        "the note is on the page now: {}",
+        screen.text()
+    );
+    assert!(screen.has("▌ The key still ignores gain."));
+    assert!(screen.has("▌ Nothing has changed since."));
+    assert!(!screen.has("◐ needs reading"), "a verdict reads it");
+    let text = screen.text();
+    assert!(
+        text.find("Nothing has changed since.") > text.find("Codecov Report"),
+        "a current note comes last"
+    );
+}
+
+#[test]
+fn a_stale_note_sits_where_it_was_written_and_what_came_since_is_new() {
+    let mut records = Records::default();
+    records.records.insert(
+        104,
+        gh_tui::records::Record {
+            note: "Waiting for a bound on the cache.".to_owned(),
+            verdict: Some(Verdict::Blocking),
+            by: "ann".to_owned(),
+            at: "2026-12-03T12:00:00Z".parse().unwrap(),
+            // The second commit, and bob's review on 3 Dec at 09:30.
+            basis: "2222222.1796290200".to_owned(),
+        },
+    );
+    let mut screen = Screen::with_records("pull-preview-stale", 132, 80, &records);
+    screen.keys("jjjp");
+    assert!(screen.has("· blocking point open"), "{}", screen.text());
+    assert!(screen.has("▌ Waiting for a bound on the cache."));
+    assert!(screen.has("▌ Stale: what came after it is below."));
+    let text = screen.text();
+    let note = text.find("Stale: what came after").unwrap();
+    assert!(
+        text.find("Nice saving.").unwrap() < note,
+        "bob's review was read"
+    );
+    assert!(
+        note < text.find("pushed 1 commit").unwrap(),
+        "the push came after"
+    );
+    assert!(
+        screen.has("│ ann · team · 2 d ago · new"),
+        "a reply in an older thread is marked new"
+    );
+    assert!(!screen.has("bob · team · 4 d ago · new"));
 }

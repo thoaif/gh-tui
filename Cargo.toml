@@ -17,7 +17,7 @@ clap = { version = "4.6.1", features = ["derive"] }
 jiff = { version = "0.2.29", features = ["serde"] }
 # The crossterm backend only: no calendar widget and no macros.
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color"] }
-# Markdown, pictures and Mermaid diagrams for the issue preview.
+# Markdown, pictures and Mermaid diagrams for the previews.
 ratatui-gfm = { path = "crates/ratatui-gfm" }
 # Stops a plugin together with the processes it started.
 rustix = { version = "1.1.6", features = ["process"] }

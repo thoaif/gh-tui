@@ -178,10 +178,12 @@ enum Action {
     Note,
     /// Asks whether to assign the viewer to the selected pull request or issue.
     Assign,
-    /// Opens the selected issue, rendered.
+    /// Opens the selected pull request or issue, rendered.
     Preview,
     /// Switches the preview between Mocha and Latte.
     PreviewTheme,
+    /// Unfolds a pull request's resolved threads and what bots wrote, or folds them.
+    Unfold,
     ClosePreview,
     /// Goes from an issue to the pull request that will close it.
     GoToFix,
@@ -296,7 +298,7 @@ pub struct App {
     picker: Option<Picker>,
     /// An assignment waiting for a yes.
     confirm: Option<Confirm>,
-    /// An issue's preview.
+    /// The preview of a pull request or an issue.
     preview: Option<preview::Preview>,
     /// The preview shows Latte, for the rest of the session.
     preview_light: bool,
@@ -1424,6 +1426,7 @@ impl App {
             Action::Assign => self.ask_to_assign(),
             Action::Preview => self.open_preview(),
             Action::PreviewTheme => self.toggle_preview_theme(),
+            Action::Unfold => self.toggle_unfolded(),
             Action::ClosePreview => self.preview = None,
             Action::GoToFix => self.go_to_fix(),
             Action::GoToIssue => {
@@ -1593,7 +1596,7 @@ impl App {
             KeyCode::Char('m') => Action::Mine,
             KeyCode::Char('t') if !issues => Action::Target,
             KeyCode::Char('l') if issues => Action::Label,
-            KeyCode::Char('p') if issues => Action::Preview,
+            KeyCode::Char('p') => Action::Preview,
             KeyCode::Char('f') if issues => Action::GoToFix,
             KeyCode::Char('i') if !issues => Action::GoToIssue,
             KeyCode::Char('/') => Action::Search,

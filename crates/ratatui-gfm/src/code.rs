@@ -46,6 +46,9 @@ fn syntax(language: &str) -> Option<&'static SyntaxReference> {
     if token.is_empty() {
         return None;
     }
+    // A change GitHub suggests in a review. Its lines start with `-` or `+` once the caller
+    // gives it the lines it replaces, as gh-tui does.
+    let token = if token == "suggestion" { "diff" } else { token };
     syntaxes().find_syntax_by_token(token)
 }
 
@@ -120,6 +123,15 @@ mod tests {
         assert!(syntax("toml").is_some(), "from bat, not syntect's own set");
         assert!(syntax("diff").is_some());
         assert!(syntax("no-such-language").is_none());
+    }
+
+    #[test]
+    fn a_suggestion_is_coloured_as_a_diff() {
+        let rows = highlight("-old\n+new\n", "suggestion", &Theme::mocha());
+        let fg = |row: &Row| row.last().and_then(|span| span.style.fg);
+        // Mocha's red for the line taken out, its green for the line put in.
+        assert_eq!(fg(&rows[0]), Some(Color::Rgb(0xf3, 0x8b, 0xa8)));
+        assert_eq!(fg(&rows[1]), Some(Color::Rgb(0xa6, 0xe3, 0xa1)));
     }
 
     #[test]

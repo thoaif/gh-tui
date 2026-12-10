@@ -278,7 +278,15 @@
         ]
        },
        "comments": {
-        "nodes": []
+        "nodes": [
+         {
+          "author": {
+           "__typename": "Bot",
+           "login": "codecov"
+          },
+          "createdAt": "2026-12-05T14:05:00Z"
+         }
+        ]
        },
        "reviewThreads": {
         "totalCount": 3,

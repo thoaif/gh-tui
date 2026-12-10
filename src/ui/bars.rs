@@ -549,6 +549,7 @@ impl App {
                 vec![
                     ("j/k", "move", None),
                     enter,
+                    ("p", "preview", Some(Action::Preview)),
                     ("n", "note", Some(Action::Note)),
                     ("a", "assign", Some(Action::Assign)),
                     ("/", "search", Some(Action::Search)),
@@ -615,7 +616,7 @@ impl App {
 
     pub(super) fn help(&mut self, frame: &mut Frame, area: Rect) {
         let p = self.palette;
-        const KEYS: [(&str, &str); 20] = [
+        const KEYS: [(&str, &str); 21] = [
             ("j k ↑ ↓", "Move the selection"),
             ("g G", "First and last"),
             ("enter", "Open or close details"),
@@ -628,6 +629,7 @@ impl App {
             ("m", "Only pull requests involving you"),
             ("t", "Next target branch"),
             ("/", "Search title, author or number"),
+            ("p", "Preview the pull request, rendered"),
             ("o", "Open in the browser"),
             ("y", "Copy the link"),
             ("n", "Note and verdict"),

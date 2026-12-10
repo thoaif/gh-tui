@@ -30,6 +30,7 @@ impl App {
             "write note"
         };
         let mut actions: Vec<PanelAction> = vec![
+            ("p".into(), "preview".into(), Action::Preview),
             ("o".into(), "open".into(), Action::Open),
             ("y".into(), "copy link".into(), Action::Copy),
             ("n".into(), edit.into(), Action::Note),

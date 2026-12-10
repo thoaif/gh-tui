@@ -164,6 +164,13 @@ fn main() -> anyhow::Result<()> {
         include_str!("../tests/fixtures/issue-88.json"),
     )?;
     app.show_thread(88, thread);
+    // Pull request #104's description, reviews and threads, for its preview.
+    let conversation = github::parse_conversation(
+        "acme/rocket",
+        104,
+        include_str!("../tests/fixtures/pull-104.json"),
+    )?;
+    app.show_conversation(104, conversation);
     let drift = include_bytes!("../crates/ratatui-gfm/tests/fixtures/drift.png");
     app.show_picture(
         "https://github.com/user-attachments/assets/7d0c2f4e-drift",

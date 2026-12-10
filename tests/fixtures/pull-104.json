@@ -1,0 +1,225 @@
+{
+ "data": {
+  "repository": {
+   "pullRequest": {
+    "body": "The star tracker decodes every frame twice: once for the fix and once for the health check. This keeps the last decoded frames and reuses them.\n\nOn the bench this saves about **3.2 ms** per fix.",
+    "bodyHTML": "<p>The star tracker decodes every frame twice: once for the fix and once for the health check. This keeps the last decoded frames and reuses them.</p>\n<p>On the bench this saves about <strong>3.2 ms</strong> per fix.</p>",
+    "createdAt": "2026-11-28T10:00:00Z",
+    "additions": 118,
+    "deletions": 12,
+    "changedFiles": 3,
+    "timelineItems": {
+     "filteredCount": 6,
+     "nodes": [
+      {
+       "__typename": "PullRequestCommit",
+       "commit": {
+        "oid": "1111111111111111111111111111111111111111",
+        "committedDate": "2026-11-28T09:50:00Z",
+        "messageHeadline": "Cache decoded frames",
+        "author": {
+         "name": "Ann",
+         "user": {
+          "login": "ann"
+         }
+        }
+       }
+      },
+      {
+       "__typename": "PullRequestCommit",
+       "commit": {
+        "oid": "2222222222222222222222222222222222222222",
+        "committedDate": "2026-11-28T09:55:00Z",
+        "messageHeadline": "Reuse frames in the health check",
+        "author": {
+         "name": "Ann",
+         "user": {
+          "login": "ann"
+         }
+        }
+       }
+      },
+      {
+       "__typename": "PullRequestReview",
+       "id": "R1",
+       "author": {
+        "__typename": "User",
+        "login": "bob"
+       },
+       "authorAssociation": "MEMBER",
+       "state": "CHANGES_REQUESTED",
+       "submittedAt": "2026-12-03T09:30:00Z",
+       "body": "Nice saving. Three things before it goes in.",
+       "bodyHTML": "<p>Nice saving. Three things before it goes in.</p>"
+      },
+      {
+       "__typename": "PullRequestCommit",
+       "commit": {
+        "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa68",
+        "committedDate": "2026-12-05T14:00:00Z",
+        "messageHeadline": "Bound the frame cache at 4 frames",
+        "author": {
+         "name": "Ann",
+         "user": {
+          "login": "ann"
+         }
+        }
+       }
+      },
+      {
+       "__typename": "IssueComment",
+       "author": {
+        "__typename": "Bot",
+        "login": "codecov"
+       },
+       "authorAssociation": "NONE",
+       "createdAt": "2026-12-05T14:05:00Z",
+       "body": "<!-- codecov comment -->\n## [Codecov](https://app.codecov.io/gh/acme/rocket/pull/104) Report\n\nAll modified lines are covered by tests.\n\n| File | Coverage |\n|---|---|\n| src/tracker/cache.rs | 96.4% |",
+       "bodyHTML": "<p>&lt;!-- codecov comment --&gt;\n## [Codecov](https://app.codecov.io/gh/acme/rocket/pull/104) Report\n\nAll modified lines are covered by tests.\n\n| File | Coverage |\n|---|---|\n| src/tracker/cache.rs | 96.4% |</p>"
+      },
+      {
+       "__typename": "PullRequestReview",
+       "id": "R2",
+       "author": {
+        "__typename": "User",
+        "login": "ann"
+       },
+       "authorAssociation": "MEMBER",
+       "state": "COMMENTED",
+       "submittedAt": "2026-12-05T14:10:00Z",
+       "body": "",
+       "bodyHTML": ""
+      }
+     ]
+    },
+    "reviewThreads": {
+     "nodes": [
+      {
+       "isResolved": true,
+       "isOutdated": false,
+       "path": "src/tracker/cache.rs",
+       "line": 22,
+       "originalLine": 22,
+       "startLine": null,
+       "originalStartLine": null,
+       "comments": {
+        "nodes": [
+         {
+          "author": {
+           "__typename": "User",
+           "login": "bob"
+          },
+          "authorAssociation": "MEMBER",
+          "createdAt": "2026-12-03T09:30:00Z",
+          "body": "This needs a bound, or a stuck clock fills memory.",
+          "bodyHTML": "<p>This needs a bound, or a stuck clock fills memory.</p>",
+          "diffHunk": "@@ -0,0 +1,40 @@\n+use crate::frame::Frame;\n+\n+/// The last frames decoded, by exposure.\n+pub struct FrameCache {\n+    frames: Vec<Frame>,",
+          "pullRequestReview": {
+           "id": "R1"
+          }
+         },
+         {
+          "author": {
+           "__typename": "User",
+           "login": "ann"
+          },
+          "authorAssociation": "MEMBER",
+          "createdAt": "2026-12-05T14:10:00Z",
+          "body": "Bounded at 4 frames.",
+          "bodyHTML": "<p>Bounded at 4 frames.</p>",
+          "diffHunk": "@@ -0,0 +1,40 @@\n+use crate::frame::Frame;\n+\n+/// The last frames decoded, by exposure.\n+pub struct FrameCache {\n+    frames: Vec<Frame>,",
+          "pullRequestReview": {
+           "id": "R2"
+          }
+         }
+        ]
+       }
+      },
+      {
+       "isResolved": false,
+       "isOutdated": false,
+       "path": "src/tracker/cache.rs",
+       "line": 31,
+       "originalLine": 31,
+       "startLine": null,
+       "originalStartLine": null,
+       "comments": {
+        "nodes": [
+         {
+          "author": {
+           "__typename": "User",
+           "login": "bob"
+          },
+          "authorAssociation": "MEMBER",
+          "createdAt": "2026-12-03T09:30:00Z",
+          "body": "The key is the exposure alone. Two frames with the same exposure and a different gain would share an entry.",
+          "bodyHTML": "<p>The key is the exposure alone. Two frames with the same exposure and a different gain would share an entry.</p>",
+          "diffHunk": "@@ -0,0 +1,40 @@\n+use crate::frame::Frame;\n+\n+pub struct FrameCache {\n+    frames: Vec<Frame>,\n+}\n+\n+impl FrameCache {\n+    fn key(&self, frame: &Frame) -> u64 {\n+        frame.exposure_us",
+          "pullRequestReview": {
+           "id": "R1"
+          }
+         },
+         {
+          "author": {
+           "__typename": "User",
+           "login": "ann"
+          },
+          "authorAssociation": "MEMBER",
+          "createdAt": "2026-12-05T14:10:00Z",
+          "body": "Gain changes only on a mode switch, and that clears the cache, so I left it out.",
+          "bodyHTML": "<p>Gain changes only on a mode switch, and that clears the cache, so I left it out.</p>",
+          "diffHunk": "@@ -0,0 +1,40 @@\n+use crate::frame::Frame;\n+\n+pub struct FrameCache {\n+    frames: Vec<Frame>,\n+}\n+\n+impl FrameCache {\n+    fn key(&self, frame: &Frame) -> u64 {\n+        frame.exposure_us",
+          "pullRequestReview": {
+           "id": "R2"
+          }
+         }
+        ]
+       }
+      },
+      {
+       "isResolved": false,
+       "isOutdated": true,
+       "path": "src/tracker/mod.rs",
+       "line": null,
+       "originalLine": 99,
+       "startLine": null,
+       "originalStartLine": null,
+       "comments": {
+        "nodes": [
+         {
+          "author": {
+           "__typename": "User",
+           "login": "bob"
+          },
+          "authorAssociation": "MEMBER",
+          "createdAt": "2026-12-03T09:30:00Z",
+          "body": "Use the cache in `fix` too:\n\n```suggestion\n        let frame = self.cache.get_or_decode(raw);\n```",
+          "bodyHTML": "<p>Use the cache in `fix` too:\n\n```suggestion\n        let frame = self.cache.get_or_decode(raw);\n```</p>",
+          "diffHunk": "@@ -96,6 +96,6 @@ impl Tracker {\n     fn fix(&mut self) -> Fix {\n         let raw = self.camera.read();\n         let frame = self.decode(raw);",
+          "pullRequestReview": {
+           "id": "R1"
+          }
+         },
+         {
+          "author": {
+           "__typename": "User",
+           "login": "ann"
+          },
+          "authorAssociation": "MEMBER",
+          "createdAt": "2026-12-05T14:10:00Z",
+          "body": "Done in the last push.",
+          "bodyHTML": "<p>Done in the last push.</p>",
+          "diffHunk": "@@ -96,6 +96,6 @@ impl Tracker {\n     fn fix(&mut self) -> Fix {\n         let raw = self.camera.read();\n         let frame = self.decode(raw);",
+          "pullRequestReview": {
+           "id": "R2"
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
+  }
+ }
+}
