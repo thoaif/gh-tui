@@ -142,8 +142,6 @@ impl Worker {
     }
 }
 
-/// Watches the records file for writes from the command line, such as `gh-tui note` and
-/// `gh-tui set`.
 struct RecordsWatch {
     path: PathBuf,
     seen: Option<SystemTime>,
@@ -155,7 +153,6 @@ impl RecordsWatch {
         Self { path, seen }
     }
 
-    /// The records as the file holds them, when it was written since the last call.
     fn changed(&mut self) -> Option<Result<Records, String>> {
         let modified = records::modified(&self.path);
         if modified == self.seen {
@@ -179,7 +176,6 @@ mod tests {
         let mut watch = RecordsWatch::new(path.clone());
         assert!(watch.changed().is_none(), "no file yet");
 
-        // What `gh-tui set 114 addressed=partly` does.
         let config: Config = toml::from_str(
             r#"
             [field.addressed]

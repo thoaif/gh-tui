@@ -19,30 +19,20 @@ use crate::config::Config;
 use crate::fields::{Choice, Kind, Registry, Type, Value};
 use crate::records::{FieldValue, is_issue_basis};
 
-/// The built-in fields that rules work out. A later version lets you set them by hand.
 const COMPUTED: [&str; 1] = ["status"];
 
-/// `[field.KEY]` in the config, or `[repo."OWNER/NAME".field.KEY]` for one repository. So
-/// far each defines a field whose value you set. Fields worked out by rules will take more
-/// keys in the same table.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FieldConfig {
-    /// The kind of item it is on. Without it, it is on pull requests and issues.
     pub on: Option<On>,
-    /// Without it, a field with `options` is a select field.
     #[serde(rename = "type")]
     pub ty: Option<TypeName>,
-    /// The heading of its column. The default is the key, with spaces for `_`.
     pub name: Option<String>,
     /// The question the field answers, for whoever sets it.
     pub description: Option<String>,
-    /// The values of a select field, or the tags a tags field allows.
     pub options: Vec<OptionConfig>,
-    /// The ends of a scale.
     pub min: Option<i64>,
     pub max: Option<i64>,
-    /// How long a value lasts when `set` does not say. The default is `change`.
     pub until: Option<Until>,
 }
 
@@ -77,25 +67,20 @@ pub enum TypeName {
     YesNo,
 }
 
-/// One of a field's options: `"yes"`, or `{ id = "yes", name = "Yes", color = "green" }`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OptionConfig {
-    /// What a filter and `set` write, such as `partly`.
     pub id: String,
-    /// What a column prints. The default is the id, with spaces for `_`.
     pub name: Option<String>,
     /// A color of the theme's palette, such as `green`.
     pub color: Option<String>,
 }
 
-/// How long a value set by hand lasts. It is kept with the value. Nothing ends a value yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub enum Until {
     /// Until the item changes: a new push, review or comment by a person on a pull
     /// request, a new comment by a person on an issue.
     Change,
-    /// Until the pull request's head commit changes.
     Push,
     /// Until the rules give something else than when it was set.
     Rules,
@@ -104,11 +89,9 @@ pub enum Until {
     Date(Date),
 }
 
-/// A field of your own, checked, as the config defines it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredField {
     pub key: String,
-    /// The heading of its column.
     pub name: String,
     pub description: Option<String>,
     pub ty: Type,
@@ -117,7 +100,6 @@ pub struct StoredField {
     pub options: Vec<Choice>,
     /// The kind of item it is on, or `None` for pull requests and issues.
     pub only: Option<Kind>,
-    /// How long a value lasts when `set` does not say.
     pub until: Until,
 }
 
@@ -199,8 +181,6 @@ impl fmt::Display for Until {
 }
 
 impl Until {
-    /// Whether a value you set, of a field with no rules, can last this way on an item of
-    /// kind `on`, or on every kind when it is `None`.
     fn check(self, on: Option<Kind>) -> Result<(), String> {
         match self {
             Self::Rules => Err("`rules` needs a field worked out by rules".to_owned()),
@@ -213,7 +193,6 @@ impl Until {
 }
 
 impl FieldConfig {
-    /// The field this table defines under `key`, or what is wrong with it.
     pub fn stored(&self, key: &str) -> Result<StoredField, String> {
         check_key(key)?;
         let options = self
@@ -292,7 +271,6 @@ impl OptionConfig {
     }
 }
 
-/// `field_key` as words: `field key`, or `Field key` as a heading.
 fn words(key: &str, heading: bool) -> String {
     let words = key.replace('_', " ");
     let mut chars = words.chars();
@@ -320,7 +298,6 @@ fn check_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads the `[field.KEY]` tables of a config and checks that each defines a field.
 pub fn tables<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<String, FieldConfig>, D::Error> {
@@ -333,9 +310,6 @@ pub fn tables<'de, D: Deserializer<'de>>(
     Ok(tables)
 }
 
-/// The fields of your own in `repo`: each `[field.KEY]`, and each
-/// `[repo."OWNER/NAME".field.KEY]` of `repo`, which takes the place of a `[field.KEY]` of
-/// the same key. Ordered by key.
 pub fn fields(config: &Config, repo: &str) -> Result<Vec<StoredField>> {
     let mut tables = config.field.clone();
     tables.extend(config.rules(repo).field);
@@ -346,7 +320,6 @@ pub fn fields(config: &Config, repo: &str) -> Result<Vec<StoredField>> {
 }
 
 impl StoredField {
-    /// The JSON that the records file keeps for `text`, a value as `set` is given it.
     pub fn parse(&self, text: &str) -> Result<serde_json::Value, String> {
         let text = text.trim();
         let key = &self.key;
@@ -389,7 +362,6 @@ impl StoredField {
         }
     }
 
-    /// The id of the option that `text` names, in any case.
     fn option(&self, text: &str) -> Result<String, String> {
         let found = self
             .options
@@ -404,7 +376,6 @@ impl StoredField {
         })
     }
 
-    /// What it takes and where, for a list of the fields you can set.
     fn summary(&self) -> String {
         let takes = match &self.ty {
             Type::Select(options) => ids(options),
@@ -430,8 +401,6 @@ fn ids(options: &[Choice]) -> String {
     ids.join(", ")
 }
 
-/// A kept value as a value of a field of type `ty`, or `None` when it does not fit the
-/// type, as after an option was taken out of the config.
 pub fn value(ty: &Type, kept: &serde_json::Value) -> Option<Value> {
     match ty {
         Type::Select(options) => {
@@ -459,12 +428,9 @@ pub fn value(ty: &Type, kept: &serde_json::Value) -> Option<Value> {
     }
 }
 
-/// What `gh-tui set` was given, besides the item's number.
 #[derive(Clone, Debug)]
 pub struct Setting<'a> {
-    /// `KEY=VALUE`, or `KEY=` to clear the value.
     pub assignment: &'a str,
-    /// The basis `list --json` gave for the item.
     pub basis: Option<String>,
     pub by: String,
     pub until: Option<&'a str>,
@@ -532,7 +498,6 @@ pub fn assign(
     Ok((field.key.clone(), Some(value)))
 }
 
-/// Why `key` cannot be set, and the fields that can.
 fn unknown(fields: &[StoredField], key: &str) -> String {
     let why = if COMPUTED.iter().any(|c| c.eq_ignore_ascii_case(key)) {
         format!("`{key}` is worked out by rules, and gh-tui cannot set it by hand yet")
@@ -561,7 +526,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The fields of the plan's examples: `addressed`, `effort` and `started`.
     const CONFIG: &str = r#"
         [field.addressed]
         on = "pr"

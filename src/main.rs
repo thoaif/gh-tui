@@ -332,13 +332,11 @@ fn list_issues(repo: &str, config: &Config, json: bool, unread: bool) -> Result<
     Ok(())
 }
 
-/// Who wrote a note or set a value: `by`, or else $USER.
 fn who(by: Option<String>) -> String {
     by.or_else(|| std::env::var("USER").ok())
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
-/// What an item with no values of fields of your own has.
 static NO_FIELDS: BTreeMap<String, FieldValue> = BTreeMap::new();
 
 fn dot(records: &Records, number: u64) -> &'static str {
@@ -394,7 +392,6 @@ struct Entry<'a> {
     /// Pass this to `note --basis` after reading the pull request in this state.
     basis: String,
     record: Option<RecordOut<'a>>,
-    /// The values of fields of your own, by key.
     fields: &'a BTreeMap<String, FieldValue>,
 }
 
@@ -457,7 +454,6 @@ struct IssueEntry<'a> {
     /// Pass this to `note --basis` after reading the issue in this state.
     basis: String,
     record: Option<RecordOut<'a>>,
-    /// The values of fields of your own, by key.
     fields: &'a BTreeMap<String, FieldValue>,
 }
 

@@ -162,7 +162,6 @@ pub struct Field {
 enum Source {
     Builtin(fn(Item, &Context) -> Option<Value>),
     Mark(String),
-    /// A field of your own, kept in the records file under its key.
     Stored,
 }
 
@@ -229,7 +228,6 @@ impl Registry {
         Self { fields }
     }
 
-    /// Adds a field for each of `stored`, the fields of your own that the config defines.
     pub fn with_stored(mut self, stored: &[StoredField]) -> Self {
         self.fields.extend(stored.iter().map(|field| Field {
             key: field.key.clone(),
@@ -387,13 +385,6 @@ fn builtin() -> Vec<Field> {
     ]
 }
 
-/// What [`crate::rules`] works out about an item besides its status, and the facts it
-/// works from, for filters and for status rules written in config. On pull requests:
-/// whether the author responded to the last request for changes, who left a standing review
-/// that only comments, who made the last request for changes, GitHub's review decision and
-/// the checks. On issues: which side has the last word, whether the team has commented, and
-/// how many words the latest comment has. Why each is what it is:
-/// docs/adr/0008a-signals-read-what-the-status-rules-read.md.
 fn signals() -> Vec<Field> {
     vec![
         field(
@@ -539,7 +530,6 @@ fn decision_name(decision: Decision) -> &'static str {
     }
 }
 
-/// By the words the details print: `passing`, `failing` and `running`.
 fn checks() -> Vec<Choice> {
     [
         (Checks::Success, "Passing"),
@@ -552,7 +542,6 @@ fn checks() -> Vec<Choice> {
     .collect()
 }
 
-/// Who spoke last on an issue: someone on the team, or someone outside it.
 fn sides() -> Vec<Choice> {
     [(side_id(true), "Team"), (side_id(false), "Outside")]
         .into_iter()

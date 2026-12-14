@@ -36,7 +36,6 @@ pub struct Config {
     pub plugin: BTreeMap<String, PluginSettings>,
     pub unread: Unread,
     pub units: UnitSettings,
-    /// Fields of your own, keyed by field key.
     #[serde(deserialize_with = "stored::tables")]
     pub field: BTreeMap<String, FieldConfig>,
 }

@@ -20,8 +20,6 @@ pub struct RepoRules {
     /// Reviews by these logins do not count, for example a bot that comments on every
     /// pull request.
     pub ignore_reviewers: Vec<String>,
-    /// Fields of your own in this repository, keyed by field key. Each takes the place of
-    /// the config's field of the same key.
     #[serde(deserialize_with = "crate::stored::tables")]
     pub field: BTreeMap<String, FieldConfig>,
 }
@@ -108,7 +106,6 @@ pub struct ChangesAsked {
 }
 
 impl ChangesAsked {
-    /// The author has both pushed and replied since the request.
     pub fn responded(&self) -> bool {
         self.pushed && self.replied
     }
@@ -382,14 +379,10 @@ impl IssueRow {
         self.people().rfind(|c| c.on_team)
     }
 
-    /// Whether the latest comment by a person came from the team, or `None` when no person
-    /// has commented.
     pub fn last_word_on_team(&self) -> Option<bool> {
         self.people().next_back().map(|c| c.on_team)
     }
 
-    /// How many words the latest comment has, when a person wrote it and it has text. A
-    /// bot's comment has no count, because bots count for neither side.
     pub fn latest_words(&self) -> Option<usize> {
         if self.issue.comments.last().is_none_or(|c| c.is_bot) {
             return None;
@@ -449,8 +442,6 @@ mod tests {
     use crate::model::{Comment, Review, Threads};
     use crate::records::Records;
 
-    /// The status rules of issue #7, in order, each a test of field values alone, as the
-    /// rules in config will be. Gives the status that the first rule that matches names.
     fn status_by_fields(item: Item) -> &'static str {
         let registry = Registry::new([]);
         let records = Records::default();
@@ -499,9 +490,6 @@ mod tests {
             .expect("the last rule of each kind matches anything");
         then
     }
-
-    // These stand in for the functions of the same name in the tests below, so that every
-    // pull request and issue the tests build also gets its status from the fields.
 
     fn row(pr: &Pr, rules: &RepoRules, depends_on: Option<u64>) -> Row {
         let row = super::row(pr, rules, depends_on);

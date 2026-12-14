@@ -47,24 +47,18 @@ pub struct Records {
     /// number. A unit of work counts them as it counts GitHub's closing references.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub links: BTreeMap<u64, BTreeSet<u64>>,
-    /// The values of fields of your own, by item number, then by field key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<u64, BTreeMap<String, FieldValue>>,
 }
 
-/// The value of a field of your own on one item, kept with who set it, when, and the basis
-/// of the item as they saw it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldValue {
-    /// As JSON: an option's id, a list of tags, a number, text, or true or false. A value
-    /// that no longer fits the field's definition stays here and reads as no value.
+    /// As JSON: an option's id, a list of tags, a number, text, or true or false.
     pub v: serde_json::Value,
     pub by: String,
     pub at: Timestamp,
-    /// The [`basis`] or [`issue_basis`] of the item when the value was set.
     pub basis: String,
-    /// How long the value lasts: `change`, `push`, `rules`, `never` or a date. Nothing
-    /// ends a value yet.
+    /// How long the value lasts: `change`, `push`, `rules`, `never` or a date.
     #[serde(default = "until_change")]
     pub until: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,8 +139,6 @@ pub fn basis(pr: &Pr) -> String {
     format!("{commit}.{last}")
 }
 
-/// True when `basis` names the state of an issue, as [`issue_basis`] gives it, rather than
-/// that of a pull request.
 pub fn is_issue_basis(basis: &str) -> bool {
     basis.starts_with(ISSUE_BASIS)
 }
@@ -322,13 +314,10 @@ impl Records {
         item.was.get(STATUS)?.as_str()
     }
 
-    /// The value of field `key` on item `number`.
     pub fn field(&self, number: u64, key: &str) -> Option<&FieldValue> {
         self.fields.get(&number)?.get(key)
     }
 
-    /// Keeps `value` as the value of field `key` on item `number`, or removes the value
-    /// when it is `None`.
     pub fn set_field(&mut self, number: u64, key: &str, value: Option<FieldValue>) {
         match value {
             Some(value) => {
@@ -769,7 +758,6 @@ mod tests {
                 .fields
                 .is_empty()
         );
-        // A later version keeps more about a value, and may leave out `until`.
         let later = r#"{"fields": {"104": {"status": {
             "v": "changes_requested", "by": "me", "at": "2026-12-14T10:00:00Z",
             "basis": "a1b2c3d.1765706400", "rules_said": "review_addressed",
