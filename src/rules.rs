@@ -2,12 +2,13 @@
 //! review status of each, and which one each is stacked on; and whose move each open issue
 //! waits for. Every function here is pure.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 
 use crate::model::{Decision, Issue, IssueComment, Issues, Pr, ReviewState, Snapshot};
+use crate::stored::FieldConfig;
 
 /// The per-repository settings of the rules.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -19,6 +20,10 @@ pub struct RepoRules {
     /// Reviews by these logins do not count, for example a bot that comments on every
     /// pull request.
     pub ignore_reviewers: Vec<String>,
+    /// Fields of your own in this repository, keyed by field key. Each takes the place of
+    /// the config's field of the same key.
+    #[serde(deserialize_with = "crate::stored::tables")]
+    pub field: BTreeMap<String, FieldConfig>,
 }
 
 /// In the order the tiles and the number keys use.

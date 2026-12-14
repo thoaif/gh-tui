@@ -1,7 +1,8 @@
 //! Fields: what a column, a filter, a sort key or a tile count reads from an item. A field
 //! has a key, a name, a type, and a way to get its value from an item. The [`Registry`]
 //! holds the built-in fields, which cover every column of the two tables and what the
-//! status rules read, and one field for the marks of each plugin. Nothing here draws.
+//! status rules read, one field for the marks of each plugin, and the fields of your own.
+//! Nothing here draws.
 
 use std::collections::BTreeMap;
 
@@ -11,6 +12,7 @@ use crate::model::{Checks, Decision, ReviewState};
 use crate::plugins::Shown;
 use crate::records::{Records, Standing};
 use crate::rules::{ChangesAsked, IssueRow, IssueStatus, Row, Status};
+use crate::stored::{self, StoredField};
 
 const PLUGIN: &str = "plugin.";
 
@@ -160,6 +162,8 @@ pub struct Field {
 enum Source {
     Builtin(fn(Item, &Context) -> Option<Value>),
     Mark(String),
+    /// A field of your own, kept in the records file under its key.
+    Stored,
 }
 
 impl Field {
@@ -169,6 +173,7 @@ impl Field {
         let value = match &self.source {
             Source::Builtin(get) => get(item, cx),
             Source::Mark(plugin) => mark(plugin, item, cx),
+            Source::Stored => self.stored(item, cx),
         }?;
         (!value.is_empty()).then_some(value)
     }
@@ -176,8 +181,16 @@ impl Field {
     pub fn plugin(&self) -> Option<&str> {
         match &self.source {
             Source::Mark(plugin) => Some(plugin),
-            Source::Builtin(_) => None,
+            Source::Builtin(_) | Source::Stored => None,
         }
+    }
+
+    fn stored(&self, item: Item, cx: &Context) -> Option<Value> {
+        if self.only.is_some_and(|only| only != item.kind()) {
+            return None;
+        }
+        let kept = cx.records.field(item.number(), &self.key)?;
+        stored::value(&self.ty, &kept.v)
     }
 
     fn is_named(&self, key: &str) -> bool {
@@ -216,12 +229,26 @@ impl Registry {
         Self { fields }
     }
 
+    /// Adds a field for each of `stored`, the fields of your own that the config defines.
+    pub fn with_stored(mut self, stored: &[StoredField]) -> Self {
+        self.fields.extend(stored.iter().map(|field| Field {
+            key: field.key.clone(),
+            aliases: &[],
+            name: field.name.clone(),
+            ty: field.ty.clone(),
+            only: field.only,
+            source: Source::Stored,
+        }));
+        self
+    }
+
     /// The field that `key`, or one of its aliases, names, ignoring case.
     pub fn get(&self, key: &str) -> Option<&Field> {
         self.fields.iter().find(|field| field.is_named(key))
     }
 
-    /// Every field: the built-in ones, then the plugins' in their order.
+    /// Every field: the built-in ones, then the plugins' in their order, then those of your
+    /// own.
     pub fn fields(&self) -> &[Field] {
         &self.fields
     }
@@ -911,6 +938,58 @@ mod tests {
         ] {
             assert_eq!(value(&row, key), None, "{key} is on pull requests");
         }
+    }
+
+    #[test]
+    fn a_field_of_your_own_reads_its_value_from_the_records_file() {
+        use crate::config::Config;
+        use crate::records::FieldValue;
+        let config: Config = toml::from_str(
+            r#"
+            [field.addressed]
+            on = "pr"
+            options = ["yes", "partly", "no"]
+            [field.effort]
+            type = "scale"
+            min = 1
+            max = 5
+            "#,
+        )
+        .unwrap();
+        let stored = stored::fields(&config, "acme/rocket").unwrap();
+        let registry = Registry::new([("ci", 'c')]).with_stored(&stored);
+        let kept = |v: serde_json::Value| FieldValue {
+            v,
+            by: "me".into(),
+            at: at(4),
+            basis: String::new(),
+            until: "change".into(),
+            why: None,
+        };
+        let mut records = Records::default();
+        records.set_field(7, "addressed", Some(kept("partly".into())));
+        records.set_field(7, "effort", Some(kept(4.into())));
+        records.set_field(9, "addressed", Some(kept("yes".into())));
+        records.set_field(9, "effort", Some(kept(9.into())));
+        let marks = BTreeMap::new();
+        let cx = context(&records, &marks);
+        let (pr, issue) = (pr_row(), issue_row());
+        let value = |item: Item, key: &str| registry.get(key).unwrap().value(item, &cx);
+        assert_eq!(value(Item::Pr(&pr), "addressed"), select("partly"));
+        assert_eq!(value(Item::Pr(&pr), "Effort"), Some(Value::Number(4)));
+        assert_eq!(
+            value(Item::Issue(&issue), "addressed"),
+            None,
+            "a value on an item of the wrong kind"
+        );
+        assert_eq!(value(Item::Issue(&issue), "effort"), None, "off the scale");
+        let addressed = registry.get("addressed").unwrap();
+        assert_eq!(
+            (addressed.name.as_str(), addressed.only),
+            ("Addressed", Some(Kind::Pr))
+        );
+        let last = registry.fields().last().unwrap();
+        assert_eq!(last.key, "effort", "after the plugins' fields");
     }
 
     #[test]

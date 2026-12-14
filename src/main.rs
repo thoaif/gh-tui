@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -7,8 +8,9 @@ use serde::Serialize;
 
 use gh_tui::config::{self, Config};
 use gh_tui::github;
-use gh_tui::records::{self, Kind, Record, Records, Standing, basis, issue_basis};
+use gh_tui::records::{self, FieldValue, Kind, Record, Records, Standing, basis, issue_basis};
 use gh_tui::rules::{self, IssueRow, IssueStatus, Row, Status};
+use gh_tui::stored::{self, Setting};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -56,6 +58,29 @@ enum Cmd {
         /// Remove the note.
         #[arg(long, conflicts_with_all = ["basis", "text", "by"])]
         clear: bool,
+    },
+    /// Set a field of your own on a pull request or an issue, or clear it. `[field.KEY]` in
+    /// the config defines the fields. Replaces the value it had. Does not use the network.
+    Set {
+        /// The pull request's or the issue's number.
+        number: u64,
+        /// The field and its value, such as `effort=3`. `effort=` clears it.
+        #[arg(value_name = "KEY=VALUE")]
+        value: String,
+        /// The basis `list --json` or `list --issues --json` gave when you read it. Needed
+        /// to set a value, not to clear one.
+        #[arg(long, value_name = "TOKEN")]
+        basis: Option<String>,
+        /// Who set it. The default is $USER.
+        #[arg(long, value_name = "NAME")]
+        by: Option<String>,
+        /// How long it lasts: change, push, never, or a date such as 2027-01-15. The
+        /// default is the field's own `until`, or change.
+        #[arg(long, value_name = "MODE")]
+        until: Option<String>,
+        /// Why, in a sentence.
+        #[arg(long, value_name = "TEXT")]
+        why: Option<String>,
     },
     /// Print, set or clear what a plugin keeps about a pull request. Does not use the
     /// network.
@@ -135,14 +160,36 @@ fn main() -> Result<()> {
             }
             let record = Record {
                 note,
-                by: by
-                    .or_else(|| std::env::var("USER").ok())
-                    .unwrap_or_else(|| "unknown".to_owned()),
+                by: who(by),
                 at: Timestamp::now(),
                 basis,
             };
             Records::update(&path, |records| {
                 records.records.insert(pr, record);
+            })?;
+            Ok(())
+        }
+        Some(Cmd::Set {
+            number,
+            value,
+            basis,
+            by,
+            until,
+            why,
+        }) => {
+            let config = Config::load(cli.config.as_deref())?;
+            let fields = stored::fields(&config, &repo)?;
+            let setting = Setting {
+                assignment: &value,
+                basis,
+                by: who(by),
+                until: until.as_deref(),
+                why,
+                at: Timestamp::now(),
+            };
+            let (key, value) = stored::assign(&fields, number, setting)?;
+            Records::update(&records::path(&repo)?, |records| {
+                records.set_field(number, &key, value);
             })?;
             Ok(())
         }
@@ -285,6 +332,15 @@ fn list_issues(repo: &str, config: &Config, json: bool, unread: bool) -> Result<
     Ok(())
 }
 
+/// Who wrote a note or set a value: `by`, or else $USER.
+fn who(by: Option<String>) -> String {
+    by.or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// What an item with no values of fields of your own has.
+static NO_FIELDS: BTreeMap<String, FieldValue> = BTreeMap::new();
+
 fn dot(records: &Records, number: u64) -> &'static str {
     if records.is_unread(number) {
         "●"
@@ -338,6 +394,8 @@ struct Entry<'a> {
     /// Pass this to `note --basis` after reading the pull request in this state.
     basis: String,
     record: Option<RecordOut<'a>>,
+    /// The values of fields of your own, by key.
+    fields: &'a BTreeMap<String, FieldValue>,
 }
 
 #[derive(Serialize)]
@@ -399,6 +457,8 @@ struct IssueEntry<'a> {
     /// Pass this to `note --basis` after reading the issue in this state.
     basis: String,
     record: Option<RecordOut<'a>>,
+    /// The values of fields of your own, by key.
+    fields: &'a BTreeMap<String, FieldValue>,
 }
 
 fn issue_entry<'a>(row: &'a IssueRow, records: &'a Records) -> IssueEntry<'a> {
@@ -429,6 +489,7 @@ fn issue_entry<'a>(row: &'a IssueRow, records: &'a Records) -> IssueEntry<'a> {
             record: standing.record(),
             stale: standing.is_stale(),
         }),
+        fields: records.fields.get(&issue.number).unwrap_or(&NO_FIELDS),
     }
 }
 
@@ -477,6 +538,7 @@ fn entry<'a>(row: &'a Row, records: &'a Records) -> Entry<'a> {
             record: standing.record(),
             stale: standing.is_stale(),
         }),
+        fields: records.fields.get(&pr.number).unwrap_or(&NO_FIELDS),
     }
 }
 
@@ -518,5 +580,44 @@ mod tests {
         assert_eq!(json(106)["was"], serde_json::Value::Null);
         assert_eq!(json(101)["unread"], true, "new since the first read");
         assert_eq!(json(101)["was"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn the_json_gives_the_values_of_fields_of_your_own() {
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let pages = include_str!("../tests/fixtures/rocket.json");
+        let snapshot = github::parse("acme/rocket", pages, now).unwrap();
+        let rows = rules::rows(&snapshot, &Default::default());
+        let pages = include_str!("../tests/fixtures/issues.json");
+        let issues = github::parse_issues("acme/rocket", pages, now).unwrap();
+        let issue_rows = rules::issue_rows(&issues, now, 30);
+        let mut records = Records::default();
+        let value = |v: &str, basis: String| FieldValue {
+            v: v.into(),
+            by: "me".into(),
+            at: now,
+            basis,
+            until: "change".into(),
+            why: Some("Two points have no reply".into()),
+        };
+        let (pr, issue) = (&rows[0], &issue_rows[0]);
+        records.set_field(
+            pr.pr.number,
+            "addressed",
+            Some(value("partly", basis(&pr.pr))),
+        );
+        let effort = value("3", issue_basis(&issue.issue));
+        records.set_field(issue.issue.number, "effort", Some(effort));
+
+        let json = serde_json::to_value(entry(pr, &records)).unwrap();
+        assert_eq!(json["fields"]["addressed"]["v"], "partly");
+        assert_eq!(
+            json["fields"]["addressed"]["why"],
+            "Two points have no reply"
+        );
+        let json = serde_json::to_value(issue_entry(issue, &records)).unwrap();
+        assert_eq!(json["fields"]["effort"]["basis"], issue_basis(&issue.issue));
+        let json = serde_json::to_value(entry(&rows[1], &records)).unwrap();
+        assert_eq!(json["fields"], serde_json::json!({}), "none set");
     }
 }

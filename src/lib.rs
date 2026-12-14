@@ -13,6 +13,7 @@ pub mod model;
 pub mod plugins;
 pub mod records;
 pub mod rules;
+pub mod stored;
 pub mod ui;
 pub mod units;
 mod worker;
