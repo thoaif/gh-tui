@@ -2,9 +2,10 @@
 //! how it sorts, what its tiles count and what the badge beside its name counts. The
 //! default views are in `defaults.toml`, built into the binary. `[view.NAME]` in the config
 //! adds a view, or replaces the default view of that name, and
-//! `[repo."OWNER/NAME".view.NAME]` does the same for one repository. Nothing draws views
-//! yet: this module reads them and checks them.
+//! `[repo."OWNER/NAME".view.NAME]` does the same for one repository. The TUI's tabs and
+//! `gh-tui list --view` read them from here.
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -12,7 +13,7 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::config::Config;
-use crate::fields::{Kind, Registry, Type};
+use crate::fields::{Context, Item, Kind, Registry, Type, Value};
 use crate::filter::{self, Query};
 use crate::rules::RepoRules;
 use crate::stored::{self, StoredField};
@@ -79,7 +80,8 @@ pub struct Sort {
 }
 
 impl Sort {
-    fn new(text: &str) -> Self {
+    /// Reads `updated`, or `-updated` for the other way round.
+    pub fn new(text: &str) -> Self {
         let (field, descending) = match text.strip_prefix('-') {
             Some(field) => (field, true),
             None => (text, false),
@@ -91,7 +93,73 @@ impl Sort {
     }
 }
 
+impl Sort {
+    pub fn text(&self) -> String {
+        let minus = if self.descending { "-" } else { "" };
+        format!("{minus}{}", self.field)
+    }
+
+    /// An item with no value comes last, either way. Items with the same value go by
+    /// number.
+    pub fn compare(&self, a: Item, b: Item, registry: &Registry, cx: &Context) -> Ordering {
+        let by_value = match registry.get(&self.field) {
+            Some(field) => match (field.value(a, cx), field.value(b, cx)) {
+                (Some(x), Some(y)) => {
+                    let order = compare_values(&x, &y, &field.ty);
+                    if self.descending {
+                        order.reverse()
+                    } else {
+                        order
+                    }
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            },
+            None => Ordering::Equal,
+        };
+        by_value
+            .then(a.number().cmp(&b.number()))
+            .then((a.kind() == Kind::Issue).cmp(&(b.kind() == Kind::Issue)))
+    }
+}
+
+fn compare_values(a: &Value, b: &Value, ty: &Type) -> Ordering {
+    let lower =
+        |texts: &[String]| -> Vec<String> { texts.iter().map(|t| t.to_lowercase()).collect() };
+    match (a, b) {
+        (Value::Text(x), Value::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
+        (Value::People(x), Value::People(y)) | (Value::Tags(x), Value::Tags(y)) => {
+            lower(x).cmp(&lower(y))
+        }
+        (Value::Select(x), Value::Select(y)) => {
+            let place = |id: &str| match ty {
+                Type::Select(options) => options.iter().position(|option| option.id == id),
+                _ => None,
+            };
+            place(x).cmp(&place(y))
+        }
+        (Value::Number(x), Value::Number(y)) => x.cmp(y),
+        (Value::Time(x), Value::Time(y)) => x.cmp(y),
+        (Value::YesNo(x), Value::YesNo(y)) => x.cmp(y),
+        (Value::Refs(x), Value::Refs(y)) => x.cmp(y),
+        _ => Ordering::Equal,
+    }
+}
+
 impl View {
+    /// The name a tab shows: `my_move` is My move.
+    pub fn title(&self) -> String {
+        let mut chars = self.name.chars();
+        let Some(first) = chars.next() else {
+            return String::new();
+        };
+        first
+            .to_uppercase()
+            .chain(chars.map(|c| if c == '_' { ' ' } else { c }))
+            .collect()
+    }
+
     fn new(name: String, def: Def) -> Self {
         let columns = def
             .columns
@@ -145,7 +213,12 @@ pub fn check(config: &Config) -> Result<()> {
     let repos = std::iter::once(None).chain(config.repo.keys().map(|repo| Some(repo.as_str())));
     for repo in repos {
         let stored = stored_fields(config, repo)?;
-        for entry in merged(config, repo) {
+        let entries = merged(config, repo);
+        if entries.iter().all(|entry| entry.def.hidden) {
+            let place = repo.map_or_else(String::new, |repo| format!(" in {repo}"));
+            bail!("Every view is hidden{place}. Leave one, for gh-tui to open on.");
+        }
+        for entry in entries {
             check_def(&entry.def, &stored).with_context(|| format!("in {}", entry.from))?;
         }
     }
@@ -673,6 +746,13 @@ mod tests {
             "{}",
             error(&skip)
         );
+        let hidden = ["inbox", "list", "mine", "stacks", "issues"]
+            .map(|name| format!("[view.{name}]\nhidden = true\n"))
+            .concat();
+        assert_eq!(
+            error(&config(&hidden)),
+            "Every view is hidden. Leave one, for gh-tui to open on."
+        );
         assert!(toml::from_str::<Config>("[view.x]\nfilters = \"is:pr\"").is_err());
         assert!(toml::from_str::<Config>("[view.x]\nlayout = \"tree\"").is_err());
         assert!(toml::from_str::<Config>("[views]\norder = \"inbox\"").is_err());
@@ -761,6 +841,61 @@ mod tests {
         assert_eq!(chain[0], format!("in config file {}", path.display()));
         assert_eq!(chain[1], "in [view.x]");
         assert!(chain[2].starts_with("filter: efort is not a field."));
+    }
+
+    #[test]
+    fn a_tab_is_named_after_its_view() {
+        let config = config("[view.my_move]\nfilter = \"is:pr\"");
+        let views = views(&config, "acme/rocket");
+        assert_eq!(view(&views, "inbox").title(), "Inbox");
+        assert_eq!(view(&views, "my_move").title(), "My move");
+    }
+
+    #[test]
+    fn a_sort_puts_items_without_a_value_last_either_way() {
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let pages = include_str!("../tests/fixtures/rocket.json");
+        let snapshot = github::parse("acme/rocket", pages, now).unwrap();
+        let rows = rules::rows(&snapshot, &RepoRules::default());
+        let pages = include_str!("../tests/fixtures/issues.json");
+        let issues = github::parse_issues("acme/rocket", pages, now).unwrap();
+        let issues = rules::issue_rows(&issues, now, 30);
+        let records = Records::default();
+        let cx = Context {
+            viewer: &snapshot.viewer,
+            now,
+            records: &records,
+            marks: Vec::new(),
+        };
+        let registry = Registry::new([]);
+        let sorted = |text: &str| -> Vec<u64> {
+            let sort = Sort::new(text);
+            let mut items: Vec<Item> = rows.iter().map(Item::Pr).collect();
+            items.extend(issues.iter().take(3).map(Item::Issue));
+            items.sort_by(|&a, &b| sort.compare(a, b, &registry, &cx));
+            items.into_iter().map(Item::number).collect()
+        };
+        let by_number = sorted("number");
+        assert!(by_number.is_sorted(), "{by_number:?}");
+        assert_eq!(sorted("-number")[0], 114);
+        let updated = sorted("-updated");
+        assert_eq!(updated[0], 109, "15 h ago, the latest");
+        let base = sorted("base");
+        assert_eq!(
+            &base[base.len() - 3..],
+            [63, 72, 78],
+            "issues have no target"
+        );
+        let base = sorted("-base");
+        assert_eq!(&base[base.len() - 3..], [63, 72, 78], "either way");
+        let status = sorted("status");
+        let first = rows.iter().find(|row| row.pr.number == status[0]).unwrap();
+        assert_eq!(
+            first.status,
+            rules::Status::NotReviewed,
+            "the options' order"
+        );
+        assert_eq!(Sort::new("-updated").text(), "-updated");
     }
 
     #[test]

@@ -1,6 +1,6 @@
-//! The popup in which someone picks one of the items a plugin offers. It works like fzf:
-//! what is typed in the bar at the top filters the items, best match first, and the items
-//! a plugin is still loading join the list as they come.
+//! The popup in which someone picks one of the items a plugin offers, or a view, or what to
+//! sort by. It works like fzf: what is typed in the bar at the top filters the items, best
+//! match first, and the items a plugin is still loading join the list as they come.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -50,14 +50,24 @@ struct Match {
     positions: Vec<usize>,
 }
 
-/// A pick a plugin asked for, what is typed and where the selection is.
+/// What the item picked is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Plugin {
+        /// The plugin's place in the app's list of plugins.
+        plugin: usize,
+        /// The pull requests the call that asked was about.
+        numbers: Vec<u64>,
+        /// The action to run with the item picked.
+        action: String,
+    },
+    View,
+    Sort,
+}
+
+/// A pick, what is typed and where the selection is.
 pub(super) struct Picker {
-    /// The plugin's place in the app's list of plugins.
-    pub plugin: usize,
-    /// The pull requests the call that asked was about.
-    pub numbers: Vec<u64>,
-    /// The action to run with the item picked.
-    pub action: String,
+    pub purpose: Purpose,
     title: String,
     /// The items, in groups: the pick's own, then one for each source, in the order the
     /// pick named them. A source's group fills when it has loaded.
@@ -72,7 +82,7 @@ pub(super) struct Picker {
 
 impl Picker {
     /// A picker with the pick's items, waiting for its loads, which `tags` name in order.
-    pub fn new(plugin: usize, numbers: Vec<u64>, pick: Pick, tags: &[u64]) -> Self {
+    pub fn new(purpose: Purpose, pick: Pick, tags: &[u64]) -> Self {
         let sources: Vec<Source> = pick
             .load
             .iter()
@@ -86,9 +96,7 @@ impl Picker {
         let mut groups = vec![pick.items];
         groups.extend(sources.iter().map(|_| Vec::new()));
         let mut picker = Self {
-            plugin,
-            numbers,
-            action: pick.action,
+            purpose,
             title: pick.title,
             groups,
             sources,
@@ -503,7 +511,12 @@ mod tests {
             items: vec![item("ground", "local"), item("rocket", "local")],
             load: vec![load("lab"), load("farm")],
         };
-        Picker::new(0, vec![101], pick, &[7, 8])
+        let purpose = Purpose::Plugin {
+            plugin: 0,
+            numbers: vec![101],
+            action: pick.action.clone(),
+        };
+        Picker::new(purpose, pick, &[7, 8])
     }
 
     fn press(picker: &mut Picker, code: KeyCode) -> Outcome {

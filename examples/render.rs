@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo run --example render -- [--size 132x36] [--light] [--ansi] [--keys "j j Enter"]
-//!     [--plugins tests/fixtures/plugins] [--pictures]
+//!     [--plugins tests/fixtures/plugins] [--pictures] [--config FILE]
 //! ```
 //!
 //! `--keys` takes key names (`j`, `G`, `Enter`, `Esc`, `Tab`, `Down`, `PageDown`, `Ctrl+s`),
@@ -13,7 +13,8 @@
 //! `--plugins` loads the plugins in a folder, and runs them as the frame is drawn.
 //! `--pictures` asks the terminal it runs in how it shows pictures, so that a preview's
 //! pictures are drawn for it, as kitty graphics for example, instead of in half blocks. It
-//! goes with `--ansi`, printed to that same terminal.
+//! goes with `--ansi`, printed to that same terminal. `--config` reads a config file, for its
+//! views.
 
 use std::fmt::Write as _;
 
@@ -40,6 +41,7 @@ fn main() -> anyhow::Result<()> {
     let mut ansi = false;
     let mut plugins = None;
     let mut pictures = false;
+    let mut config_path = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
@@ -54,6 +56,7 @@ fn main() -> anyhow::Result<()> {
             "--keys" => keys = value()?,
             "--plugins" => plugins = Some(std::path::PathBuf::from(value()?)),
             "--pictures" => pictures = true,
+            "--config" => config_path = Some(std::path::PathBuf::from(value()?)),
             other => bail!("unknown argument {other}"),
         }
     }
@@ -150,7 +153,10 @@ fn main() -> anyhow::Result<()> {
 
     let config = Config {
         theme,
-        ..Config::default()
+        ..match &config_path {
+            Some(path) => Config::load(Some(path))?,
+            None => Config::default(),
+        }
     };
     let mut app = App::new("acme/rocket".to_owned(), &config, records_path.clone())?;
     app.set_headless(now);

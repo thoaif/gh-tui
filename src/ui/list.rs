@@ -1,4 +1,5 @@
-//! The list view: a table of the pull requests that pass the filters.
+//! A view's table: the pull requests and issues that pass its filter and the conditions on
+//! top, in its columns.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -6,20 +7,28 @@ use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{Block, BorderType};
 
-use super::{App, View, table};
-use crate::fields::Item;
-use crate::rules::Row;
+use super::{App, table};
 
 impl App {
-    pub(super) fn list(&mut self, frame: &mut Frame, area: Rect, focus: bool) {
+    pub(super) fn table_view(&mut self, frame: &mut Frame, area: Rect, focus: bool) {
         let p = self.palette;
-        let visible: Vec<&Row> = self.rows.iter().filter(|row| self.shown(row)).collect();
-        let in_scope = self.rows.iter().filter(|row| self.in_scope(row)).count();
+        let tab = self.here();
+        let visible = self.passing(self.tab, true);
+        let in_scope = self.passing(self.tab, false).len();
+        let (title, one, open) = match (tab.prs, tab.issues) {
+            (true, false) => ("Pull requests", "pull request", "open pull requests"),
+            (false, true) => ("Issues", "issue", "open issues"),
+            _ => (
+                "Pull requests and issues",
+                "pull request or issue",
+                "open pull requests or issues",
+            ),
+        };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(if focus { p.lavender } else { p.surface1 }))
             .title(Line::styled(
-                " Pull requests ",
+                format!(" {title} "),
                 Style::new().fg(p.text).bold(),
             ))
             .title_top(
@@ -29,10 +38,12 @@ impl App {
         let inner = block.inner(area);
         if visible.is_empty() {
             frame.render_widget(block, area);
-            let message = if self.filtered() {
-                "No pull request matches. Esc clears the filters."
+            let message = if !tab.temps.is_empty() {
+                format!("No {one} matches. Esc clears the filters.")
+            } else if self.items_of(tab).is_empty() {
+                format!("No {open}.")
             } else {
-                "No open pull requests."
+                format!("No {one} passes this view's filter.")
             };
             let at = Rect {
                 y: inner.y + inner.height / 2,
@@ -43,9 +54,8 @@ impl App {
             return;
         }
 
-        let items: Vec<Item> = visible.into_iter().map(Item::Pr).collect();
-        let columns = table::pull_requests(&self.fields);
-        let laid = self.lay_table(&items, &columns, inner.width, self.selected);
-        self.draw_table(frame, area, block, laid, View::List);
+        let columns = table::columns(&tab.view, &self.fields, !tab.issues);
+        let laid = self.lay_table(&visible, &columns, inner.width, tab.selected);
+        self.draw_table(frame, area, block, laid);
     }
 }

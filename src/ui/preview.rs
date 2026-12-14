@@ -32,7 +32,7 @@ use ratatui_gfm::{DynamicImage, Item, Options, Page, Picker, ProtocolType, Sourc
 use super::bars::Hint;
 use super::text::{fit, truncate, wrap};
 use super::theme::{self, Palette};
-use super::{Action, App, Hit, View, ago, day};
+use super::{Action, App, Hit, ItemKind, ago, day};
 use crate::config::Theme;
 use crate::github::{self, PictureLink};
 use crate::model::{
@@ -198,8 +198,11 @@ impl App {
         // Without a worker, as in a headless render, nothing is read in the background;
         // the text comes through `show_thread` or `show_conversation`.
         let headless = self.worker.is_none();
-        let subject = match self.view {
-            View::Issues => {
+        let Some(selected) = self.here().selected else {
+            return;
+        };
+        let subject = match selected.kind {
+            ItemKind::Issue => {
                 let Some(row) = self.selected_issue_row().cloned() else {
                     return;
                 };
@@ -209,7 +212,7 @@ impl App {
                     thread: given.filter(|_| headless).map(Ok),
                 }
             }
-            View::List | View::Stacks => {
+            _ => {
                 let Some(row) = self.selected_row().cloned() else {
                     return;
                 };

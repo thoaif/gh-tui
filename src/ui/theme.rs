@@ -15,7 +15,7 @@ pub const QUIET_GLYPH: &str = "◷";
 /// The pull request status whose color and key an issue status borrows: the color of Not
 /// Reviewed still means nobody has acted, and that of Changes Requested that the other side
 /// has the next move.
-fn same_move(status: IssueStatus) -> Status {
+pub(super) fn same_move(status: IssueStatus) -> Status {
     match status {
         IssueStatus::New => Status::NotReviewed,
         IssueStatus::Assigned => Status::ReviewRequested,

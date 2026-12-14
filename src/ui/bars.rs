@@ -7,70 +7,64 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
 
+use super::tab::Paint;
 use super::text::{self, fit, spans_width, truncate};
-use super::theme::{self, Palette};
-use super::{Action, App, Hit, IssueShow, Moved, Notice, Show, Tone, UNREAD, View, ago};
-use crate::rules::{IssueStatus, Status};
+use super::theme::Palette;
+use super::{Action, App, Hit, Moved, Notice, Tone, UNREAD, ago};
+use crate::fields::Kind;
 
 /// A key, what it does in words, and the action a click on it takes.
 pub(super) type Hint<'a> = (&'a str, &'a str, Option<Action>);
 
-/// How many pull requests or issues in scope have each status, and how many issues are
-/// quiet.
-pub(super) struct Counts {
-    status: [usize; 5],
-    quiet: usize,
-}
+const TILE_KEYS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
 /// One filter tile, or one item of the folded tile line.
 struct Tile {
     action: Action,
     key: &'static str,
-    /// Quiet's clock, and `None` for a status.
     glyph: Option<&'static str>,
-    name: &'static str,
-    short: &'static str,
+    name: String,
+    short: String,
     color: Color,
     count: usize,
+    first: bool,
 }
 
 impl App {
-    pub(super) fn counts(&self) -> Counts {
-        let mut counts = Counts {
-            status: [0; 5],
-            quiet: 0,
-        };
-        if self.view == View::Issues {
-            for row in self
-                .issue_rows
+    /// How many items each tile of the tab counts, among those that pass every condition
+    /// but the tile's.
+    pub(super) fn counts(&self) -> Vec<usize> {
+        let tab = self.here();
+        let items = self.passing(self.tab, false);
+        let records = self.view_records(tab);
+        let cx = self.context(&records);
+        let count = |tile: &super::tab::Tile| {
+            items
                 .iter()
-                .filter(|row| self.issue_in_scope(row))
-            {
-                counts.status[issue_status_index(row.status)] += 1;
-                counts.quiet += usize::from(row.quiet);
-            }
-            return counts;
-        }
-        for row in self.rows.iter().filter(|row| self.in_scope(row)) {
-            counts.status[status_index(row.status)] += 1;
-        }
-        counts
+                .filter(|&&item| tile.query.matches(item, &cx))
+                .count()
+        };
+        tab.tiles.iter().map(count).collect()
     }
 
     /// True when the tile for `action` is the filter in use.
     fn tile_on(&self, action: Action) -> bool {
-        match action {
-            Action::Show(show) => self.show == show,
-            Action::ShowIssues(show) => self.issue_show == show,
-            _ => false,
-        }
+        matches!(action, Action::Tile(place) if self.here().tile() == Some(place))
     }
 
-    /// True when a status filter of the current tab is in use.
     fn status_filtered(&self) -> bool {
-        match self.view {
-            View::Issues => self.issue_show != IssueShow::All,
-            View::List | View::Stacks => self.show != Show::All,
+        self.here().tile().is_some()
+    }
+
+    fn paint(&self, paint: Paint) -> Color {
+        let p = self.palette;
+        match paint {
+            Paint::Status(status) => p.status(status),
+            Paint::Yellow => p.yellow,
+            Paint::Other(place) => {
+                let colors = [p.blue, p.peach, p.mauve, p.green, p.teal, p.pink, p.sky];
+                colors[place % colors.len()]
+            }
         }
     }
 
@@ -82,9 +76,15 @@ impl App {
             Span::raw(" "),
             Span::styled(self.repo.clone(), Style::new().fg(p.text).bold()),
         ];
-        let open = match self.view {
-            View::Issues => self.issues_read.map(|_| self.issue_rows.len()),
-            View::List | View::Stacks => self.fetched_at.map(|_| self.rows.len()),
+        let tab = self.here();
+        let prs = self.fetched_at.filter(|_| tab.prs).map(|_| self.rows.len());
+        let issues = self
+            .issues_read
+            .filter(|_| tab.issues)
+            .map(|_| self.issue_rows.len());
+        let open = match (prs, issues) {
+            (None, None) => None,
+            (prs, issues) => Some(prs.unwrap_or(0) + issues.unwrap_or(0)),
         };
         if let Some(open) = open {
             left.push(Span::styled(format!("  {open} open"), p.subtext0));
@@ -119,32 +119,54 @@ impl App {
         }
     }
 
-    /// The tabs, then filter chips from the right edge. `quiet_chip` is true when the tiles
-    /// leave out Quiet's tile, so on the Issues tab a chip counts it instead.
+    /// The tabs, then filter chips from the right edge. `extra_chips` is true when the
+    /// tiles leave out the extra tiles, such as Quiet's, so a chip counts each instead.
     pub(super) fn tabs_row(
         &mut self,
         frame: &mut Frame,
         area: Rect,
-        quiet_chip: bool,
-        counts: &Counts,
+        extra_chips: bool,
+        counts: &[usize],
     ) {
         let p = self.palette;
         let mut x = area.x + 1;
-        for (i, view) in View::ALL.into_iter().enumerate() {
-            if i > 0 {
+        let (start, end) = self.tabs_shown(area.width.saturating_sub(2) as usize);
+        for at in start..end {
+            if at > start {
                 put(frame, area, x, " │ ", Style::new().fg(p.surface2));
                 x += 3;
             }
-            let style = if self.view == view {
+            let style = if self.tab == at {
                 Style::new().fg(p.lavender).bold().underlined()
             } else {
                 Style::new().fg(p.overlay1)
             };
-            let tab = put(frame, area, x, view.name(), style);
-            self.hit(tab, Hit::Act(Action::View(view)));
-            x += view.name().len() as u16;
+            let name = self.tabs[at].view.title();
+            let mut spans = vec![Span::styled(name, style)];
+            if let Some(badge) = self.badge(at) {
+                spans.push(Span::styled(
+                    format!(" {badge}"),
+                    Style::new().fg(p.blue).bold(),
+                ));
+            }
+            let tab = put_line(frame, area, x, Line::from(spans));
+            self.hit(tab, Hit::Act(Action::View(at)));
+            x += tab.width;
         }
-        let issues = self.view == View::Issues;
+        let hidden = self.tabs.len() - (end - start);
+        if hidden > 0 {
+            put(frame, area, x, " │ ", Style::new().fg(p.surface2));
+            let more = put(
+                frame,
+                area,
+                x + 3,
+                &format!("+{hidden} v"),
+                Style::new().fg(p.overlay1),
+            );
+            self.hit(more, Hit::Act(Action::Views));
+            x = more.right();
+        }
+        let tab = self.here();
 
         // The chips go from the right edge leftwards, the most useful first, as long as
         // there is room.
@@ -155,41 +177,49 @@ impl App {
             )]
         };
         let mut chips: Vec<(&str, Vec<Span<'static>>, Action)> = Vec::new();
-        if quiet_chip && issues {
-            let text = format!("{} {} quiet", theme::QUIET_GLYPH, counts.quiet);
-            let action = Action::ShowIssues(IssueShow::Quiet);
-            let spans = if self.tile_on(action) {
-                pill(text, p.yellow)
-            } else {
-                vec![Span::styled(text, p.yellow)]
-            };
-            chips.push(("6", spans, action));
+        if extra_chips {
+            for (place, tile) in tab.tiles.iter().enumerate().filter(|(_, t)| t.extra) {
+                let glyph = tile
+                    .glyph
+                    .map(|glyph| format!("{glyph} "))
+                    .unwrap_or_default();
+                let text = format!("{glyph}{} {}", counts[place], tile.name.to_lowercase());
+                let action = Action::Tile(place);
+                let color = self.paint(tile.paint);
+                let spans = if self.tile_on(action) {
+                    pill(text, color)
+                } else {
+                    vec![Span::styled(text, color)]
+                };
+                chips.push((TILE_KEYS.get(place).copied().unwrap_or(""), spans, action));
+            }
         }
-        if !self.search.is_empty() && !self.searching {
+        if !tab.search.is_empty() && !self.searching {
             let spans = vec![Span::styled(
-                self.search.clone(),
+                tab.search.clone(),
                 Style::new().fg(p.pink).bold(),
             )];
             chips.push(("/", spans, Action::Search));
         }
-        let mine = if self.mine {
+        let mine = if tab.has(&super::Temp::Mine) {
             pill("mine".to_owned(), p.lavender)
         } else {
             vec![Span::styled("mine", p.overlay1)]
         };
         chips.push(("m", mine, Action::Mine));
-        if issues {
-            let label = match &self.label {
-                Some(label) => pill(label.clone(), p.teal),
-                None => vec![Span::styled("any label", p.overlay1)],
-            };
-            chips.push(("l", label, Action::Label));
-        } else {
-            let target = match &self.target {
-                Some(target) => pill(target.clone(), p.teal),
+        if tab.prs {
+            let target = match tab.target() {
+                Some(target) => pill(target.to_owned(), p.teal),
                 None => vec![Span::styled("any target", p.overlay1)],
             };
             chips.push(("t", target, Action::Target));
+        }
+        if tab.issues {
+            let label = match tab.label() {
+                Some(label) => pill(label.to_owned(), p.teal),
+                None => vec![Span::styled("any label", p.overlay1)],
+            };
+            chips.push(("l", label, Action::Label));
         }
 
         let mut right = area.right().saturating_sub(1);
@@ -211,14 +241,63 @@ impl App {
         }
     }
 
+    /// How many of tab `at`'s items its badge counts, when it has a badge and counts any.
+    fn badge(&self, at: usize) -> Option<usize> {
+        let tab = &self.tabs[at];
+        let (Ok(saved), Some(badge)) = (&tab.saved, &tab.badge) else {
+            return None;
+        };
+        let cx = self.context(&self.records);
+        let count = self
+            .items_of(tab)
+            .into_iter()
+            .filter(|&item| saved.matches(item, &cx) && badge.matches(item, &cx))
+            .count();
+        (count > 0).then_some(count)
+    }
+
+    /// The tabs that fit in `room` columns, with room for how many are left out, as a run
+    /// from the first to before the last. The run holds the current tab.
+    fn tabs_shown(&self, room: usize) -> (usize, usize) {
+        let widths: Vec<usize> = (0..self.tabs.len())
+            .map(|at| {
+                let badge = self.badge(at).map_or(0, |n| n.to_string().len() + 1);
+                text::width(&self.tabs[at].view.title()) + badge
+            })
+            .collect();
+        let fits = |start: usize, end: usize| {
+            let hidden = widths.len() - (end - start);
+            let more = if hidden > 0 {
+                3 + format!("+{hidden} v").len()
+            } else {
+                0
+            };
+            let tabs: usize = widths[start..end].iter().sum();
+            tabs + 3 * (end - start - 1) + more <= room
+        };
+        let mut end = 1;
+        while end < widths.len() && fits(0, end + 1) {
+            end += 1;
+        }
+        if self.tab < end {
+            return (0, end);
+        }
+        let end = self.tab + 1;
+        let mut start = self.tab;
+        while start > 0 && fits(start - 1, end) {
+            start -= 1;
+        }
+        (start, end)
+    }
+
     /// One bar across the screen, split by status: each run of `━` is as wide as the share
     /// of pull requests with that status.
-    pub(super) fn strip(&mut self, frame: &mut Frame, area: Rect, counts: &Counts) {
+    pub(super) fn strip(&mut self, frame: &mut Frame, area: Rect, counts: &[usize]) {
         let p = self.palette;
         let segments: Vec<Tile> = self
             .tile_items(counts, false)
             .into_iter()
-            .filter(|tile| tile.count > 0)
+            .filter(|tile| tile.first && tile.count > 0)
             .collect();
         let inner = area.inner(Margin::new(1, 0));
         let gaps = segments.len().saturating_sub(1);
@@ -240,52 +319,25 @@ impl App {
         }
     }
 
-    /// The tiles of the current tab: one per status, then on the Issues tab Quiet's when
-    /// `with_quiet`.
-    fn tile_items(&self, counts: &Counts, with_quiet: bool) -> Vec<Tile> {
-        let p = self.palette;
-        const KEYS: [&str; 5] = ["1", "2", "3", "4", "5"];
-        let mut tiles: Vec<Tile> = if self.view == View::Issues {
-            IssueStatus::ALL
-                .into_iter()
-                .enumerate()
-                .map(|(i, status)| Tile {
-                    action: Action::ShowIssues(IssueShow::Status(status)),
-                    key: KEYS[i],
-                    glyph: None,
-                    name: status.name(),
-                    short: status.short_name(),
-                    color: p.issue_status(status),
-                    count: counts.status[i],
-                })
-                .collect()
-        } else {
-            Status::ALL
-                .into_iter()
-                .enumerate()
-                .map(|(i, status)| Tile {
-                    action: Action::Show(Show::Status(status)),
-                    key: KEYS[i],
-                    glyph: None,
-                    name: status.name(),
-                    short: status.short_name(),
-                    color: p.status(status),
-                    count: counts.status[i],
-                })
-                .collect()
-        };
-        if with_quiet && self.view == View::Issues {
-            tiles.push(Tile {
-                action: Action::ShowIssues(IssueShow::Quiet),
-                key: "6",
-                glyph: Some(theme::QUIET_GLYPH),
-                name: "Quiet",
-                short: "Quiet",
-                color: p.yellow,
-                count: counts.quiet,
-            });
-        }
-        tiles
+    /// The tiles of the current tab, with the extra ones, such as Quiet's, when
+    /// `with_extra`.
+    fn tile_items(&self, counts: &[usize], with_extra: bool) -> Vec<Tile> {
+        self.here()
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, tile)| with_extra || !tile.extra)
+            .map(|(place, tile)| Tile {
+                action: Action::Tile(place),
+                key: TILE_KEYS.get(place).copied().unwrap_or(""),
+                glyph: tile.glyph,
+                name: tile.name.clone(),
+                short: tile.short.clone(),
+                color: self.paint(tile.paint),
+                count: counts[place],
+                first: tile.first,
+            })
+            .collect()
     }
 
     /// The tiles as bordered boxes: count, key and name, in the tile's color.
@@ -293,7 +345,7 @@ impl App {
         &mut self,
         frame: &mut Frame,
         area: Rect,
-        counts: &Counts,
+        counts: &[usize],
         quiet_tile: bool,
     ) {
         let p = self.palette;
@@ -351,7 +403,13 @@ impl App {
                 ..content
             }
             .intersection(inside);
-            let name = Line::styled(truncate(tile.name, name_area.width as usize), name_style);
+            let room = name_area.width as usize;
+            let name = if text::width(&tile.name) > room && text::width(&tile.short) <= room {
+                &tile.short
+            } else {
+                &tile.name
+            };
+            let name = Line::styled(truncate(name, room), name_style);
             frame.render_widget(name, name_area);
             self.hit(at, Hit::Act(tile.action));
         }
@@ -359,7 +417,7 @@ impl App {
 
     /// The tiles folded into one line: the count and a short name of each, in its color.
     /// What does not fit is cut at the right edge.
-    pub(super) fn tile_line(&mut self, frame: &mut Frame, area: Rect, counts: &Counts) {
+    pub(super) fn tile_line(&mut self, frame: &mut Frame, area: Rect, counts: &[usize]) {
         let p = self.palette;
         let tiles = self.tile_items(counts, true);
         let labels: Vec<String> = tiles
@@ -371,7 +429,8 @@ impl App {
             .collect();
         let room = area.width.saturating_sub(2) as usize;
         let used: usize = labels.iter().map(|l| text::width(l) + 1).sum();
-        let gap = ((room.saturating_sub(used)) / (labels.len() - 1)).clamp(1, 3) as u16;
+        let gaps = labels.len().saturating_sub(1).max(1);
+        let gap = ((room.saturating_sub(used)) / gaps).clamp(1, 3) as u16;
         let mut x = area.x + 1;
         for (tile, label) in tiles.iter().zip(labels) {
             let on = self.tile_on(tile.action);
@@ -419,7 +478,7 @@ impl App {
         }
         if self.searching {
             let room = inner.width.saturating_sub(24) as usize;
-            let shown = truncate(&self.search, room);
+            let shown = truncate(&self.here().search, room);
             let line = Line::from(vec![
                 Span::styled("/", Style::new().fg(p.pink).bold()),
                 Span::styled(shown.clone(), p.text),
@@ -432,7 +491,12 @@ impl App {
                 .iter()
                 .map(|(k, l)| k.len() + l.len() + 3)
                 .sum::<usize>() as u16;
-            if inner.width > width + 4 {
+            if let Some(error) = &self.search_error {
+                let x = cursor + 3;
+                let room = inner.right().saturating_sub(x) as usize;
+                let line = Line::from(Span::styled(truncate(error, room), p.red));
+                put_line(frame, inner, x, line);
+            } else if inner.width > width + 4 {
                 let at = Rect {
                     x: inner.right() - width + 2,
                     width: width - 2,
@@ -443,7 +507,8 @@ impl App {
             return;
         }
         let detail = self.detail_open && self.selected_number().is_some();
-        let issues = self.view == View::Issues;
+        let tab = self.here();
+        let selected = tab.selected.map(|id| id.kind);
         // What `u` would make the selected item.
         let unread = self
             .selected_number()
@@ -455,12 +520,23 @@ impl App {
             .plugin_keys
             .iter()
             .enumerate()
-            .filter(|_| !issues)
+            .filter(|_| tab.prs)
             .map(|(i, (index, key))| {
                 let name = self.plugins[*index].plugin.name.clone();
                 (key.key.to_string(), name, Action::Plugin(i))
             })
             .collect();
+        // The tab that Tab goes to, in lower case.
+        let next = self.tabs[(self.tab + 1) % self.tabs.len()]
+            .view
+            .title()
+            .to_lowercase();
+        let tile_keys = format!("1-{}", tab.tiles.len().min(TILE_KEYS.len()));
+        let tile_field = tab
+            .tiles
+            .first()
+            .map(|tile| tile.field.to_lowercase())
+            .unwrap_or_default();
         let (hints, tail): (Vec<Hint>, Vec<Hint>) = if self.picker.is_some() {
             (
                 vec![
@@ -486,54 +562,42 @@ impl App {
         } else if let Some(hints) = self.preview_hints() {
             (hints, Vec::new())
         } else {
-            // The tab that Tab goes to, in lower case.
-            let next = match self.view.step(1) {
-                View::List => "list",
-                View::Stacks => "stacks",
-                View::Issues => "issues",
-            };
             let enter = (
                 "enter",
                 if detail { "close" } else { "details" },
                 Some(Action::ToggleDetail),
             );
-            let mut hints: Vec<Hint> = if issues {
-                vec![
-                    ("j/k", "move", None),
-                    enter,
-                    ("p", "preview", Some(Action::Preview)),
-                    ("n", "note", Some(Action::Note)),
-                    ("a", "assign", Some(Action::Assign)),
-                    ("u", mark, Some(Action::ToggleRead)),
-                    ("/", "search", Some(Action::Search)),
-                    ("1-6", "status", None),
-                    ("l", "label", Some(Action::Label)),
-                    ("m", "mine", Some(Action::Mine)),
-                    ("tab", next, Some(Action::StepView(1))),
-                    ("f", "fix", Some(Action::GoToFix)),
-                    ("o", "open", Some(Action::Open)),
-                    ("y", "copy link", Some(Action::Copy)),
-                    ("r", "reload", Some(Action::Refresh)),
-                ]
-            } else {
-                vec![
-                    ("j/k", "move", None),
-                    enter,
-                    ("p", "preview", Some(Action::Preview)),
-                    ("n", "note", Some(Action::Note)),
-                    ("a", "assign", Some(Action::Assign)),
-                    ("u", mark, Some(Action::ToggleRead)),
-                    ("/", "search", Some(Action::Search)),
-                    ("1-5", "status", None),
-                    ("t", "target", Some(Action::Target)),
-                    ("m", "mine", Some(Action::Mine)),
-                    ("tab", next, Some(Action::StepView(1))),
-                    ("i", "issue", Some(Action::GoToIssue)),
-                    ("o", "open", Some(Action::Open)),
-                    ("y", "copy link", Some(Action::Copy)),
-                    ("r", "reload", Some(Action::Refresh)),
-                ]
-            };
+            let mut hints: Vec<Hint> = vec![
+                ("j/k", "move", None),
+                enter,
+                ("p", "preview", Some(Action::Preview)),
+                ("n", "note", Some(Action::Note)),
+                ("a", "assign", Some(Action::Assign)),
+                ("u", mark, Some(Action::ToggleRead)),
+                ("/", "search", Some(Action::Search)),
+            ];
+            if !tab.tiles.is_empty() {
+                hints.push((tile_keys.as_str(), tile_field.as_str(), None));
+            }
+            if tab.prs {
+                hints.push(("t", "target", Some(Action::Target)));
+            }
+            if tab.issues {
+                hints.push(("l", "label", Some(Action::Label)));
+            }
+            hints.push(("m", "mine", Some(Action::Mine)));
+            hints.push(("tab", next.as_str(), Some(Action::StepView(1))));
+            if tab.prs && (selected == Some(Kind::Pr) || !tab.issues) {
+                hints.push(("i", "issue", Some(Action::GoToIssue)));
+            }
+            if tab.issues && (selected == Some(Kind::Issue) || !tab.prs) {
+                hints.push(("f", "fix", Some(Action::GoToFix)));
+            }
+            hints.extend([
+                ("o", "open", Some(Action::Open)),
+                ("y", "copy link", Some(Action::Copy)),
+                ("r", "reload", Some(Action::Refresh)),
+            ]);
             let after_note = hints
                 .iter()
                 .position(|h| h.0 == "n")
@@ -587,67 +651,8 @@ impl App {
 
     pub(super) fn help(&mut self, frame: &mut Frame, area: Rect) {
         let p = self.palette;
-        const KEYS: [(&str, &str); 21] = [
-            ("j k ↑ ↓", "Move the selection"),
-            ("g G", "First and last"),
-            ("enter", "Open or close details"),
-            ("tab", "List, Stacks or Issues"),
-            ("esc", "Close; then clear search, filters"),
-            ("PgUp PgDn", "Scroll details"),
-            ("1 to 5", "Show one status"),
-            ("0", "Show all"),
-            ("m", "Only pull requests involving you"),
-            ("t", "Next target branch"),
-            ("/", "Search title, author or number"),
-            ("p", "Preview the pull request, rendered"),
-            ("o", "Open in the browser"),
-            ("y", "Copy the link"),
-            ("n", "Note"),
-            ("a", "Assign yourself, after a yes"),
-            ("u", "Mark read, or unread again"),
-            ("i", "Go to the issue it will close"),
-            ("r", "Read GitHub again"),
-            ("?", "This list"),
-            ("q", "Quit"),
-        ];
-        const ISSUE_KEYS: [(&str, &str); 22] = [
-            ("j k ↑ ↓", "Move the selection"),
-            ("g G", "First and last"),
-            ("enter", "Open or close details"),
-            ("tab", "List, Stacks or Issues"),
-            ("esc", "Close; then clear search, filters"),
-            ("PgUp PgDn", "Scroll details"),
-            ("1 to 5", "Show one status"),
-            ("6", "Show quiet issues"),
-            ("0", "Show all"),
-            ("m", "Only issues involving you"),
-            ("l", "Next label, most used first"),
-            ("/", "Search, labels included"),
-            ("p", "Preview the issue, rendered"),
-            ("n", "Note"),
-            ("o", "Open in the browser"),
-            ("y", "Copy the link"),
-            ("a", "Assign yourself, after a yes"),
-            ("u", "Mark read, or unread again"),
-            ("f", "Go to the pull request fixing it"),
-            ("r", "Read GitHub again"),
-            ("?", "This list"),
-            ("q", "Quit"),
-        ];
-        let issues = self.view == View::Issues;
-        // Plugins act on pull requests, so their keys are listed on those tabs only.
-        let plugin_keys: Vec<(String, String)> = self
-            .plugin_keys
-            .iter()
-            .filter(|_| !issues)
-            .map(|(_, key)| (key.key.to_string(), key.help.clone()))
-            .collect();
-        let builtin: &[(&str, &str)] = if issues { &ISSUE_KEYS } else { &KEYS };
-        let keys: Vec<(&str, &str)> = builtin
-            .iter()
-            .copied()
-            .chain(plugin_keys.iter().map(|(k, h)| (k.as_str(), h.as_str())))
-            .collect();
+        let keys = self.help_keys();
+        let keys: Vec<(&str, &str)> = keys.iter().map(|(k, h)| (k.as_str(), h.as_str())).collect();
         let two = area.width >= 96;
         let per = if two {
             keys.len().div_ceil(2)
@@ -683,6 +688,97 @@ impl App {
             ]);
             frame.render_widget(line, cell);
         }
+    }
+}
+
+impl App {
+    fn help_keys(&self) -> Vec<(String, String)> {
+        let tab = self.here();
+        let things = match (tab.prs, tab.issues) {
+            (true, false) => "pull requests",
+            (false, true) => "issues",
+            _ => "items",
+        };
+        let one = match (tab.prs, tab.issues) {
+            (true, false) => "the pull request",
+            (false, true) => "the issue",
+            _ => "it",
+        };
+        let mut keys: Vec<(String, String)> = [
+            ("j k ↑ ↓", "Move the selection"),
+            ("g G", "First and last"),
+            ("enter", "Open or close details"),
+            ("tab", "The next view"),
+            ("v", "Pick a view"),
+            ("s", "Sort by a column"),
+            ("esc", "Close; then clear search, filters"),
+            ("PgUp PgDn", "Scroll details"),
+        ]
+        .map(|(k, h)| (k.to_owned(), h.to_owned()))
+        .into();
+        let first = tab
+            .tiles
+            .iter()
+            .filter(|tile| tile.first && !tile.extra)
+            .count();
+        if first > 0 {
+            let field = tab.tiles[0].field.to_lowercase();
+            let range = if first == 1 {
+                "1".to_owned()
+            } else {
+                format!("1 to {first}")
+            };
+            keys.push((range, format!("Show one {field}")));
+        }
+        for (place, tile) in tab
+            .tiles
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(9 - first.min(9))
+        {
+            let name = tile.name.to_lowercase();
+            keys.push(((place + 1).to_string(), format!("Show {name} {things}")));
+        }
+        keys.push(("0".into(), "Show all".into()));
+        keys.push(("m".into(), format!("Only {things} involving you")));
+        if tab.prs {
+            keys.push(("t".into(), "Next target branch".into()));
+        }
+        if tab.issues {
+            keys.push(("l".into(), "Next label, most used first".into()));
+        }
+        keys.push(("/".into(), "Search, or a filter: label:bug".into()));
+        keys.push(("p".into(), format!("Preview {one}, rendered")));
+        for (k, h) in [
+            ("o", "Open in the browser"),
+            ("y", "Copy the link"),
+            ("n", "Note"),
+            ("a", "Assign yourself, after a yes"),
+            ("u", "Mark read, or unread again"),
+        ] {
+            keys.push((k.into(), h.into()));
+        }
+        if tab.prs {
+            keys.push(("i".into(), "Go to the issue it will close".into()));
+        }
+        if tab.issues {
+            keys.push(("f".into(), "Go to the pull request fixing it".into()));
+        }
+        for (k, h) in [
+            ("r", "Read GitHub again"),
+            ("?", "This list"),
+            ("q", "Quit"),
+        ] {
+            keys.push((k.into(), h.into()));
+        }
+        // Plugins act on pull requests, so their keys are listed where those show.
+        if tab.prs {
+            for (_, key) in &self.plugin_keys {
+                keys.push((key.key.to_string(), key.help.clone()));
+            }
+        }
+        keys
     }
 }
 
@@ -805,20 +901,6 @@ fn shares(counts: &[usize], total: usize) -> Vec<usize> {
         widths[i] -= 1;
     }
     widths
-}
-
-fn status_index(status: Status) -> usize {
-    Status::ALL
-        .iter()
-        .position(|&other| other == status)
-        .unwrap_or(0)
-}
-
-fn issue_status_index(status: IssueStatus) -> usize {
-    IssueStatus::ALL
-        .iter()
-        .position(|&other| other == status)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

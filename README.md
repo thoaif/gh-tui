@@ -49,9 +49,13 @@ Without `-R` it shows the repository the current folder's `origin` remote points
 with `q`.
 
 `gh-tui list` prints the same pull requests as text or JSON, and `gh-tui list --issues`
-the issues. `gh-tui list --filter QUERY` prints those that pass a [filter](#filters).
+the issues. `gh-tui list --filter QUERY` prints those that pass a [filter](#filters), and
+`gh-tui list --view NAME` those a [view](#views) shows, in its order.
 
 ## What it shows
+
+Each tab is a [view](#views). gh-tui opens on the first: **Inbox**, what changed since you
+last read it. **Mine** is what is yours in this repository. The other three are below.
 
 **List** is a table of the open pull requests that are not drafts. Above it, a strip splits
 them by status, and the tiles count each status and filter the table. On a narrow terminal
@@ -68,9 +72,10 @@ panel sits beside the list; on a narrower terminal it covers the list.
 
 **Issues** is a table of the open issues, with its own tiles: whose move each issue waits
 for, the pull request that will close it (its number in the color of that pull request's
-status), its labels and your note. The issues are read the first time the tab opens, then with every
-read. The details give the evidence for the status: who spoke last, and when, and how many
-comments came from the team and how many from others.
+status), its labels and your note. The issues are read the first time a view that can show
+them opens, then with every read. The Inbox can, so gh-tui reads them at start. The details
+give the evidence for the status: who spoke last, and when, and how many comments came from
+the team and how many from others.
 
 ![The Issues tab: status tiles, the table of open issues with the pull request that will fix each, and the details of #81](docs/screenshots/issues.png)
 
@@ -210,28 +215,32 @@ says how long the value lasts: `change` (the default), `push`, `never` or a date
 network.
 
 The values are kept in the records file under `fields`, with who set them, when, the basis
-and the reason, and `list --json` prints them. No column or filter shows them yet. A TUI that
-is open reads a new value within a few seconds. [docs/fields.md](docs/fields.md) lists every
-field, the built-in ones too, and the types a field of your own can have.
+and the reason, and `list --json` prints them. A [view](#views) can show them as columns,
+filter by them and sort by them. A TUI that is open reads a new value within a few seconds.
+[docs/fields.md](docs/fields.md) lists every field, the built-in ones too, and the types a
+field of your own can have.
 
 ## Unread
 
 Every change of status makes a pull request or an issue unread, so you can see at a glance
 what moved since you last looked. An unread one has a blue `●` in a cell of its own at the
-left of its row, in List, Stacks and Issues.
+left of its row, in every view. The Inbox lists them, with the status each had when you
+last read it, the latest change first, and its tab says how many there are.
 
 - A change counts even if it changes back before you look. Every change on GitHub counts,
   yours included. A status you set in gh-tui, by assigning yourself to an issue with `a`,
   is read at once.
 - A new pull request or issue is unread. While the inbox has no pull request yet, as on the
   first run, a read of GitHub reads them all, so nothing starts unread. The same goes for
-  issues, which are first read when the Issues tab opens.
+  issues.
 - Opening the details or the preview reads the item it shows, once each time they open on
   it. `u` marks the selected one read, or unread again, and that sticks while the details
   stay open on it.
+- In the Inbox, a row you read stays, without its dot, until you leave the view, so the
+  list does not move under you.
 - After a read of GitHub that changed a status, the bottom row says so for 10 seconds or
   until you press a key: `● #105 Changes Requested → Author Responded`, or
-  `● 3 status changes` followed by each one. gh-tui stays on the tab you are in.
+  `● 3 status changes` followed by each one. gh-tui stays on the view you are in.
 
 `gh-tui list` reads GitHub too, and marks what changed in the same way, so a script sees
 what the TUI sees. A TUI that is open still tells of a change that `list` saw first.
@@ -267,7 +276,7 @@ A pull request or an issue that closes leaves the map.
 ## Units of work
 
 gh-tui is starting to treat an issue and the open pull requests that will close it as one
-unit of work. No tab shows units yet. A pull request joins an issue through GitHub's
+unit of work. No view shows units yet. A pull request joins an issue through GitHub's
 closing references: `Closes #95` in its description, or the link in GitHub's sidebar. An
 issue with two pull requests is one unit, and so is a pull request with the two issues it
 closes, under the first of them. Drafts count, and so do pull requests into the branches
@@ -358,17 +367,16 @@ Error: status has no option reviewd. Its options are not_reviewed, review_reques
 A view is what a tab shows: which pull requests and issues, which columns, in which order,
 and what the tiles count. Five ship with gh-tui, in
 [`src/defaults.toml`](src/defaults.toml), and your config can change them, hide them and
-add more. The TUI does not draw views yet: it still shows List, Stacks and Issues as it
-did. gh-tui checks the views when it loads the config, and a later version makes them its
-tabs.
+add more. The tabs are the views, in order, and gh-tui opens on the first. When they do not
+all fit, the tab bar ends with how many are left out, and `v` picks any view.
 
 | View | Filter | What it shows |
 |---|---|---|
-| Inbox | `is:unread` | What changed since you read it, the latest change first, with the status it had |
-| List | `is:pr` | The List tab |
+| Inbox | `is:unread` | What changed since you read it, the latest change first, with the status it had. Its tab says how many are unread. |
+| List | `is:pr` | The open pull requests |
 | Mine | `involves:@me` | What is yours in this repository, the latest update first |
-| Stacks | `is:pr` | The Stacks tab |
-| Issues | `is:issue` | The Issues tab |
+| Stacks | `is:pr` | The pull requests based on each other's branches, as trees |
+| Issues | `is:issue` | The open issues |
 
 ```toml
 [view.waiting]
@@ -402,7 +410,22 @@ hidden = false
 - A field that does not exist, in `filter`, `columns`, `sort`, `tiles` or `badge`, stops
   gh-tui with the list of the fields, and a filter that does not parse with a pointer to
   the problem. A plugin's field, `plugin.NAME`, is not checked, because plugins load after
-  the config.
+  the config. A view whose filter names a plugin that is not there says so in place of its
+  list. Hiding every view is an error too.
+
+The keys and the tiles add conditions on top of a view's filter, for as long as you want
+them: a tile, `m`, `t`, `l` and `/`, which takes a filter as well as plain words. `Esc`
+clears them, and never the view's own filter. A tile counts what passes the filter and
+every condition but the tile's own. In a view of pull requests and issues, an issue status
+shares the tile of the pull request status for the same move: New with Not Reviewed,
+Assigned with Review Requested, Answered with Changes Requested, Needs Reply with Author
+Responded, and Fix Open with Reviewed. Each view keeps its own conditions, selection,
+scroll and sort, and `s` sorts it by any of its columns, either way.
+
+```
+gh-tui list --view mine
+gh-tui list --view issues --filter "label:bug" --json
+```
 
 [`docs/examples/config.toml`](docs/examples/config.toml) has more examples.
 
@@ -442,14 +465,15 @@ A plugin runs as you. Read one before you install it.
 | `n` | Write a note (`Ctrl+S` saves it, `Esc` drops it) |
 | `a` | Assign yourself on GitHub, after you say yes (`y` or `Enter` assigns, `n` or `Esc` does not) |
 | `u` | Mark the pull request or issue read, or unread again |
-| `1` to `5` | Show one status |
-| `6` | Show the quiet issues (issues) |
+| `1` to `9` | Show one tile: a status, or Quiet in Issues |
 | `0` | Show all |
 | `m` | Only the pull requests or issues that involve you |
-| `t` | Next target branch (pull requests) |
-| `l` | Next label, most used first (issues) |
-| `/` | Search title, author or number as you type, and labels on Issues (`Enter` keeps it, `Esc` clears it) |
-| `Tab` | List, Stacks and Issues in turn (`Shift+Tab` goes back) |
+| `t` | Next target branch (views with pull requests) |
+| `l` | Next label, most used first (views with issues) |
+| `/` | Search as you type: plain words look in the title, author, number and labels, and a filter such as `label:bug -status:new` works too (`Enter` keeps it, `Esc` clears it) |
+| `Tab` | The next view (`Shift+Tab` goes back) |
+| `v` | Pick a view |
+| `s` | Sort the view by one of its columns |
 | `i` | Go to the issue the pull request will close |
 | `f` | Go to the pull request that will close the issue |
 | `p` | Preview the pull request or issue, rendered (`j` `k` `Space` `PgUp` `PgDn` `g` `G` scroll, `z` unfolds a pull request's resolved threads and bots' comments, `t` light or dark, `n` note, `u` read or unread, `o` open, `y` copy the link, `Esc` closes) |
@@ -459,7 +483,8 @@ A plugin runs as you. Read one before you install it.
 
 A plugin's keys come after `n` in the key bar, under the plugin's name, and in the `?`
 list. A plugin cannot take one of the keys above that works on pull requests. Plugins act on
-pull requests, so their keys do nothing on the Issues tab, where `f` and `l` are gh-tui's.
+pull requests, so their keys do nothing in a view of issues only, where `f` and `l` are
+gh-tui's, or while an issue is selected.
 
 `Ctrl+Enter` saves a note too in terminals with the kitty keyboard protocol, such as kitty,
 WezTerm, foot and Ghostty. Elsewhere a terminal sends it as a plain `Enter`.
@@ -546,8 +571,8 @@ type = "number"
 ```
 
 One read of a repository with 60 open pull requests costs about 60 of GitHub's 5,000 API
-points an hour. Once the Issues tab has opened, each read costs about 3 more per 50 open
-issues, and opening a preview about 1.
+points an hour. Once a view that can show issues has opened, each read costs about 3 more
+per 50 open issues, and opening a preview about 1. The Inbox and Mine can show issues.
 
 ## Limitations
 
@@ -586,15 +611,18 @@ status and one stack, `tests/fixtures/issues.json` one with an issue for every i
 `tests/ui.rs` drives the TUI with keys and clicks through ratatui's `TestBackend` and reads
 the screen it draws. The `render` example draws it the same way and prints the frame, as
 text or, with `--ansi`, in color for a terminal. Its records file has notes, and an inbox
-from which #105, #113 and issue #97 come out unread:
+from which #105, #113 and issue #97 come out unread. It opens on the Inbox, and `v` with
+`text:NAME` and `Enter` picks another view. `--config FILE` reads a config file, for its
+views:
 
 ```
-cargo run --example render -- --keys "j j Enter"
-cargo run --example render -- --size 80x24 --ansi --keys "Tab"
-cargo run --example render -- --light --ansi --keys "n text:Fixed. Ctrl+s"
-cargo run --example render -- --plugins tests/fixtures/plugins --keys "Enter"
-cargo run --example render -- --size 132x50 --keys "Tab Tab j j j j j p"
-cargo run --example render -- --size 132x50 --keys "j j j p z"
+cargo run --example render -- --keys "Enter"
+cargo run --example render -- --keys "v text:list Enter g j j Enter"
+cargo run --example render -- --size 80x24 --ansi --keys "v text:stacks Enter"
+cargo run --example render -- --light --ansi --keys "Tab n text:Fixed. Ctrl+s"
+cargo run --example render -- --plugins tests/fixtures/plugins --keys "Tab Enter"
+cargo run --example render -- --size 132x50 --keys "v text:issues Enter j j j j j p"
+cargo run --example render -- --size 132x50 --keys "Tab g j j j p z"
 ```
 
 The README's screenshots are such frames printed with `--ansi` in kitty, JetBrains Mono at
@@ -602,7 +630,7 @@ The README's screenshots are such frames printed with `--ansi` in kitty, JetBrai
 as kitty graphics rather than in half blocks:
 
 ```
-cargo run --example render -- --ansi --pictures --size 132x48 --keys "Tab Tab j j j j j p"
+cargo run --example render -- --ansi --pictures --size 132x48 --keys "v text:issues Enter j j j j j p"
 ```
 
 `tests/fixtures/plugins/fake` is a plugin in `sh` for the tests, with no dependencies.

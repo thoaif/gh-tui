@@ -7,6 +7,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, HighlightSpacing, List, ListItem};
 
+use super::tab::Id;
 use super::table::unread_dot;
 use super::text::{fit, spans_width, width};
 use super::{App, GUTTER, Hit, ago};
@@ -47,7 +48,12 @@ impl StackLine {
 /// The lines of the stacks view as the filters leave it. A stack shows when any of its
 /// pull requests passes the filters.
 pub(super) fn lines(app: &App) -> Vec<StackLine> {
-    let shown = |number: u64| app.row(number).is_some_and(|row| app.shown(row));
+    let listed: Vec<u64> = app
+        .passing(app.tab, true)
+        .iter()
+        .map(|item| item.number())
+        .collect();
+    let shown = |number: u64| listed.contains(&number);
     let mut lines = Vec::new();
     for stack in &app.stacks {
         let mut trees = Vec::new();
@@ -188,7 +194,7 @@ impl App {
                             return ListItem::new(Line::default());
                         };
                         let dim = |color| if *faint { p.overlay0 } else { color };
-                        let selected = self.selected == Some(*number) && !faint;
+                        let selected = self.here().selected == Some(Id::pr(*number)) && !faint;
                         let mut right = Vec::new();
                         let status = if full_status {
                             format!("{:<17}  ", row.status.name())
@@ -238,19 +244,21 @@ impl App {
                 ListItem::new(Line::from(spans))
             })
             .collect();
+        let chosen = self.here().selected.map(|id| id.number);
         let selected = lines
             .iter()
-            .position(|line| line.selectable().is_some() && line.selectable() == self.selected);
-        self.list.select(selected);
+            .position(|line| line.selectable().is_some() && line.selectable() == chosen);
+        let state = &mut self.tabs[self.tab].list;
+        state.select(selected);
         let list = List::new(items)
             .block(block)
             .highlight_symbol(Line::from(Span::styled(GUTTER, p.lavender)))
             .highlight_spacing(HighlightSpacing::Always)
             .highlight_style(Style::new().bg(p.surface0))
             .scroll_padding(1);
-        frame.render_stateful_widget(list, area, &mut self.list);
+        frame.render_stateful_widget(list, area, state);
 
-        let offset = self.list.offset();
+        let offset = state.offset();
         for (i, line) in lines
             .iter()
             .enumerate()
