@@ -1,6 +1,7 @@
 //! The filter language: a query string, close to GitHub's search syntax, read into a tree
-//! of conditions. What a condition means depends on the type of its field, so the
-//! evaluator, which reads the fields, decides that. This module only reads the text.
+//! of conditions. This module only reads the text: the evaluator looks up each field and
+//! decides what a condition means from the field's type. See
+//! `docs/adr/0004-filter-parser-leaves-meaning-to-evaluator.md` for why.
 //!
 //! ```text
 //! is:pr -status:reviewed author:@me updated:<7d label:bug,ui no:assignees "login fails"
@@ -29,7 +30,6 @@ use jiff::SignedDuration;
 
 use crate::fields::Kind;
 
-/// A query, read into a tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Filter {
     /// Each one holds: the terms of a query, which spaces split. An empty query is an
@@ -42,7 +42,6 @@ pub enum Filter {
     Cond(Cond),
 }
 
-/// One condition, and where it is in the query.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cond {
     /// The condition as written, without a `-` in front. Each value of `label:bug,ui` is
@@ -53,7 +52,6 @@ pub struct Cond {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Test {
-    /// `is:pr`, `is:issue` or `is:unit`.
     Kind(Kind),
     /// `is:unread` is true, and `is:read` false.
     Unread(bool),
@@ -61,7 +59,6 @@ pub enum Test {
     Yes(Key),
     /// `has:FIELD`: the field has a value. `no:FIELD` is a `Not` around it.
     Has(Key),
-    /// `FIELD:VALUE`, with an operator or none.
     Field(Key, Operand),
     /// A plain word, or words in quotes without the quotes.
     Word(String),
@@ -74,7 +71,6 @@ pub struct Key {
     pub span: Range<usize>,
 }
 
-/// One value of a condition, with the operator in front of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Operand {
     pub op: Op,
@@ -114,7 +110,6 @@ impl Op {
 }
 
 impl Operand {
-    /// The value is `@me`, out of quotes.
     pub fn is_me(&self) -> bool {
         !self.quoted && self.text.eq_ignore_ascii_case("@me")
     }
@@ -156,7 +151,6 @@ impl Operand {
     }
 }
 
-/// A problem with a query, and where it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     /// Byte offsets into the query.
@@ -214,20 +208,17 @@ impl Parser<'_> {
         }
     }
 
-    /// The span of the character at `at`.
     fn char_at(&self, at: usize) -> Range<usize> {
         let length = self.query[at..].chars().next().map_or(0, char::len_utf8);
         at..at + length
     }
 
-    /// Where the next character that `stop` matches is, or the end of the query.
     fn find(&self, stop: impl Fn(char) -> bool) -> usize {
         self.query[self.at..]
             .find(stop)
             .map_or(self.query.len(), |i| self.at + i)
     }
 
-    /// A condition or a word, with a `-` in front or none.
     fn term(&mut self) -> Result<Filter, Error> {
         if self.peek() != Some('-') {
             return self.atom();
@@ -277,7 +268,6 @@ impl Parser<'_> {
         }
     }
 
-    /// A condition, `NAME:VALUE`, whose colon is at `colon`.
     fn condition(&mut self, colon: usize) -> Result<Filter, Error> {
         let start = self.at;
         let name = &self.query[start..colon];
@@ -327,8 +317,7 @@ impl Parser<'_> {
         })
     }
 
-    /// One value of the condition on `key`, with its operator. `first` is false for a
-    /// value after a comma.
+    /// `first` is false for a value after a comma.
     fn operand(&mut self, key: &Key, first: bool) -> Result<Operand, Error> {
         let query = self.query;
         let start = self.at;
@@ -416,7 +405,6 @@ fn cond(span: Range<usize>, test: Test) -> Filter {
     Filter::Cond(Cond { span, test })
 }
 
-/// What `is:` asks for.
 fn is(operand: Operand) -> Result<Test, Error> {
     let key = field_name(operand, "is")?;
     Ok(match key.name.to_ascii_lowercase().as_str() {
@@ -429,7 +417,6 @@ fn is(operand: Operand) -> Result<Test, Error> {
     })
 }
 
-/// The name after `is:`, `has:` or `no:`. `word` says which of them.
 fn field_name(operand: Operand, word: &str) -> Result<Key, Error> {
     let example = if word == "is" {
         "is:pr".to_owned()
@@ -453,8 +440,7 @@ fn field_name(operand: Operand, word: &str) -> Result<Key, Error> {
     })
 }
 
-/// A field name starts with a letter, and holds letters, digits, `_`, `-` and `.`, as a
-/// plugin's field does: `plugin.ci-status`.
+/// Dots and dashes are allowed for plugin fields, such as `plugin.ci-status`.
 fn is_name(text: &str) -> bool {
     let mut chars = text.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic())
@@ -538,7 +524,6 @@ mod tests {
         out
     }
 
-    /// The text the error points at, and its message.
     fn fails(query: &str) -> (&str, String) {
         match parse(query) {
             Ok(filter) => panic!("{query} gave {filter:?}"),

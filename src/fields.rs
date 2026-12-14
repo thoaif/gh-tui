@@ -11,10 +11,8 @@ use crate::plugins::Shown;
 use crate::records::{Records, Standing};
 use crate::rules::{IssueRow, IssueStatus, Row, Status};
 
-/// The key of a plugin's field is this and the plugin's name, as in `plugin.ci`.
 const PLUGIN: &str = "plugin.";
 
-/// The kinds of item, which `is:pr`, `is:issue` and `is:unit` ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Pr,
@@ -23,12 +21,9 @@ pub enum Kind {
     Unit,
 }
 
-/// One row of a table.
 #[derive(Clone, Copy, Debug)]
 pub enum Item<'a> {
-    /// An open pull request.
     Pr(&'a Row),
-    /// An open issue.
     Issue(&'a IssueRow),
 }
 
@@ -64,7 +59,6 @@ impl<'a> Item<'a> {
     }
 }
 
-/// What a field holds for one item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     Text(String),
@@ -82,7 +76,6 @@ pub enum Value {
 }
 
 impl Value {
-    /// Empty text and empty lists hold nothing.
     fn is_empty(&self) -> bool {
         match self {
             Self::Text(text) | Self::Select(text) => text.is_empty(),
@@ -99,7 +92,6 @@ impl Value {
 pub enum Type {
     Text,
     People,
-    /// One of a list of options, such as a status.
     Select(Vec<Choice>),
     Tags,
     /// A whole number from `min` to `max`, held as a [`Value::Number`].
@@ -110,7 +102,6 @@ pub enum Type {
     Number,
     Time,
     YesNo,
-    /// Other pull requests or issues, by number, such as the ones that fix an issue.
     Refs,
 }
 
@@ -131,7 +122,6 @@ impl Type {
     }
 }
 
-/// One option of a select field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
     /// What a filter writes, such as `changes_requested`.
@@ -147,18 +137,15 @@ pub struct Context<'a> {
     pub viewer: &'a str,
     /// The time that ages, and times such as `<7d`, count back from.
     pub now: Timestamp,
-    /// The notes.
     pub records: &'a Records,
     /// What each plugin shows for each pull request, by plugin name.
     pub marks: Vec<(&'a str, &'a BTreeMap<u64, Shown>)>,
 }
 
-/// A field: a key, a name, a type, and how to get its value from an item.
 #[derive(Clone, Debug)]
 pub struct Field {
     /// What filters, columns and sort keys call it, such as `reviewed_by`.
     pub key: String,
-    /// Other keys that name it.
     pub aliases: &'static [&'static str],
     /// The heading of its column, such as `Reviewed by`.
     pub name: String,
@@ -170,9 +157,7 @@ pub struct Field {
 
 #[derive(Clone, Debug)]
 enum Source {
-    /// Read from the item, and from the context for what the row does not hold.
     Builtin(fn(Item, &Context) -> Option<Value>),
-    /// The mark that the plugin of this name shows.
     Mark(String),
 }
 
@@ -187,7 +172,6 @@ impl Field {
         (!value.is_empty()).then_some(value)
     }
 
-    /// The name of the plugin whose marks it holds.
     pub fn plugin(&self) -> Option<&str> {
         match &self.source {
             Source::Mark(plugin) => Some(plugin),
@@ -195,7 +179,6 @@ impl Field {
         }
     }
 
-    /// `key` is its key or one of its aliases, ignoring case.
     fn is_named(&self, key: &str) -> bool {
         self.key.eq_ignore_ascii_case(key)
             || self
@@ -210,7 +193,6 @@ impl Field {
     }
 }
 
-/// The fields gh-tui knows.
 #[derive(Clone, Debug)]
 pub struct Registry {
     fields: Vec<Field>,
@@ -376,7 +358,6 @@ fn builtin() -> Vec<Field> {
     ]
 }
 
-/// The note on `item`, and whether it is stale.
 fn standing<'c>(item: Item, cx: &Context<'c>) -> Option<Standing<'c>> {
     match item {
         Item::Pr(row) => cx.records.standing(&row.pr),
@@ -384,14 +365,12 @@ fn standing<'c>(item: Item, cx: &Context<'c>) -> Option<Standing<'c>> {
     }
 }
 
-/// The mark `plugin` shows for `item`.
 fn mark(plugin: &str, item: Item, cx: &Context) -> Option<Value> {
     let (_, shown) = cx.marks.iter().find(|(name, _)| *name == plugin)?;
     let mark = shown.get(&item.pr()?.pr.number)?.mark?;
     Some(Value::Text(mark.to_string()))
 }
 
-/// The statuses of pull requests, then those of issues.
 fn statuses() -> Vec<Choice> {
     let prs = Status::ALL.map(|status| (status_id(status), status.name()));
     let issues = IssueStatus::ALL.map(|status| (issue_status_id(status), status.name()));
