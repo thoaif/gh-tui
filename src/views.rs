@@ -12,6 +12,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
+use crate::computed::Computed;
 use crate::config::Config;
 use crate::fields::{Context, Item, Kind, Registry, Type, Value};
 use crate::filter::{self, Query};
@@ -209,13 +210,15 @@ pub fn check(config: &Config) -> Result<()> {
     let repos = std::iter::once(None).chain(config.repo.keys().map(|repo| Some(repo.as_str())));
     for repo in repos {
         let stored = stored_fields(config, repo)?;
+        let computed = Computed::new(config, repo);
         let entries = merged(config, repo);
         if entries.iter().all(|entry| entry.def.hidden) {
             let place = repo.map_or_else(String::new, |repo| format!(" in {repo}"));
             bail!("Every view is hidden{place}. Leave one, for gh-tui to open on.");
         }
         for entry in entries {
-            check_def(&entry.def, &stored).with_context(|| format!("in {}", entry.from))?;
+            check_def(&entry.def, &stored, &computed)
+                .with_context(|| format!("in {}", entry.from))?;
         }
     }
     Ok(())
@@ -226,11 +229,7 @@ pub fn check(config: &Config) -> Result<()> {
 fn stored_fields(config: &Config, repo: Option<&str>) -> Result<Vec<StoredField>> {
     match repo {
         Some(repo) => stored::fields(config, repo),
-        None => config
-            .field
-            .iter()
-            .map(|(key, table)| table.stored(key).map_err(|e| anyhow!("field `{key}`: {e}")))
-            .collect(),
+        None => stored::defined(config.field.clone()),
     }
 }
 
@@ -303,6 +302,9 @@ fn shows_prs(filter: &str) -> bool {
 #[serde(deny_unknown_fields)]
 struct Defaults {
     view: Defs,
+    /// The fields gh-tui ships, which `stored` and `computed` read.
+    #[serde(rename = "field")]
+    _field: serde::de::IgnoredAny,
 }
 
 fn defaults() -> Defs {
@@ -311,8 +313,10 @@ fn defaults() -> Defs {
         .view
 }
 
-fn check_def(def: &Def, stored: &[StoredField]) -> Result<()> {
-    let registry = registry(def).with_stored(stored);
+fn check_def(def: &Def, stored: &[StoredField], computed: &Computed) -> Result<()> {
+    let registry = registry(def)
+        .with_stored(stored)
+        .with_computed(computed.fields());
     let query = |what: &str, text: &str| {
         Query::new(text, &registry).map_err(|e| anyhow!("{what}: {}", e.show(text)))
     };
@@ -359,7 +363,7 @@ fn registry(def: &Def) -> Registry {
     keys.extend(def.sort.as_deref().map(|sort| Sort::new(sort).field));
     for text in std::iter::once(&def.filter).chain(&def.badge) {
         if let Ok(filter) = filter::parse(text) {
-            keys.extend(filter.keys().into_iter().map(|key| key.name.clone()));
+            keys.extend(filter.keys().into_iter().map(filter::Key::field));
         }
     }
     let mut plugins: Vec<&str> = Vec::new();
@@ -510,7 +514,7 @@ mod tests {
         let prs = rules::rows(&snapshot, &everything);
         let pages = include_str!("../tests/fixtures/issues.json");
         let issues = github::parse_issues("acme/rocket", pages, now).unwrap();
-        let issues = rules::issue_rows(&issues, now, 30);
+        let issues = rules::issue_rows(&issues, &everything, now, 30);
         let views = views(config, "acme/rocket");
         let query = Query::new(&view(&views, name).filter, &Registry::new([])).unwrap();
         let records = Records::default();
@@ -855,7 +859,7 @@ mod tests {
         let rows = rules::rows(&snapshot, &RepoRules::default());
         let pages = include_str!("../tests/fixtures/issues.json");
         let issues = github::parse_issues("acme/rocket", pages, now).unwrap();
-        let issues = rules::issue_rows(&issues, now, 30);
+        let issues = rules::issue_rows(&issues, &RepoRules::default(), now, 30);
         let records = Records::default();
         let cx = Context {
             viewer: &snapshot.viewer,

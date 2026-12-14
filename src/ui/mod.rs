@@ -309,7 +309,10 @@ impl App {
     /// An app for `repo` that keeps its records in the file `records_path`.
     pub fn new(repo: String, config: &Config, records_path: PathBuf) -> Result<Self> {
         let stored = stored::fields(config, &repo)?;
-        let fields = Registry::new([]).with_stored(&stored);
+        let rules = config.rules(&repo);
+        let fields = Registry::new([])
+            .with_stored(&stored)
+            .with_computed(rules.computed.fields());
         let mut views = views::views(config, &repo);
         if views.is_empty() {
             views = views::views(&Config::default(), &repo);
@@ -319,7 +322,7 @@ impl App {
             .map(|view| Tab::new(view, &fields))
             .collect();
         Ok(Self {
-            rules: config.rules(&repo),
+            rules,
             theme: config.theme,
             palette: Palette::new(config.theme, theme::truecolor()),
             refresh_every: (config.refresh_minutes > 0)
@@ -437,7 +440,7 @@ impl App {
             .iter()
             .map(|row| (row.issue.number, row.status))
             .collect();
-        self.issue_rows = rules::issue_rows(&issues, self.now(), self.quiet_days);
+        self.issue_rows = rules::issue_rows(&issues, &self.rules, self.now(), self.quiet_days);
         let current: Vec<(u64, IssueStatus)> = self
             .issue_rows
             .iter()
@@ -615,7 +618,8 @@ impl App {
                 .iter()
                 .map(|installed| (installed.plugin.name.as_str(), installed.plugin.heading)),
         )
-        .with_stored(&self.stored);
+        .with_stored(&self.stored)
+        .with_computed(self.rules.computed.fields());
         for tab in &mut self.tabs {
             tab.compile(&self.fields);
         }
@@ -945,8 +949,9 @@ impl App {
         let mut counts: Vec<(&String, usize)> = Vec::new();
         let items = self.in_view();
         let labels = items.iter().flat_map(|item| match item {
-            Item::Pr(row) => &row.pr.labels,
-            Item::Issue(row) => &row.issue.labels,
+            Item::Pr(row) => row.pr.labels.as_slice(),
+            Item::Issue(row) => row.issue.labels.as_slice(),
+            Item::Unit(_) | Item::Merged(_) => &[],
         });
         for label in labels {
             match counts.iter_mut().find(|(other, _)| *other == label) {
@@ -1235,6 +1240,7 @@ impl App {
         let url = match item {
             Item::Pr(row) => &row.pr.url,
             Item::Issue(row) => &row.issue.url,
+            Item::Unit(_) | Item::Merged(_) => return None,
         };
         Some((item.number(), url.clone()))
     }
@@ -1275,6 +1281,7 @@ impl App {
         let (number, assignees, issue) = match item {
             Item::Issue(row) => (row.issue.number, &row.issue.assignees, true),
             Item::Pr(row) => (row.pr.number, &row.pr.assignees, false),
+            Item::Unit(_) | Item::Merged(_) => return,
         };
         if assignees.contains(&self.viewer) {
             self.toast(format!("You are already assigned to #{number}"), Tone::Info);
@@ -1309,7 +1316,8 @@ impl App {
                     let mut issue = self.issue_rows[index].issue.clone();
                     issue.assignees = assignees;
                     let before = self.issue_rows[index].status;
-                    self.issue_rows[index] = rules::issue_row(&issue, self.now(), self.quiet_days);
+                    self.issue_rows[index] =
+                        rules::issue_row(&issue, &self.rules, self.now(), self.quiet_days);
                     let status = self.issue_rows[index].status;
                     if status != before {
                         let now = self.now();
@@ -1590,6 +1598,7 @@ impl App {
         let (number, issue, basis) = match item {
             Item::Issue(row) => (row.issue.number, true, issue_basis(&row.issue)),
             Item::Pr(row) => (row.pr.number, false, basis(&row.pr)),
+            Item::Unit(_) | Item::Merged(_) => return,
         };
         let note = self.records.records.get(&number);
         let note = note.map(|record| record.note.clone()).unwrap_or_default();
@@ -1981,11 +1990,18 @@ impl App {
         let has_tiles = !self.here().tiles.is_empty();
         let tiles = area.width >= TILES_FROM;
         let quiet_tile = area.width >= QUIET_TILE_FROM;
-        // GitHub's error, or else what is wrong with the plugins.
+        let problems: Vec<&str> = self
+            .rules
+            .computed
+            .problems()
+            .iter()
+            .map(|problem| problem.text.as_str())
+            .chain(self.problems.iter().map(String::as_str))
+            .collect();
         let problem = self
             .error
             .clone()
-            .or_else(|| (!self.problems.is_empty()).then(|| self.problems.join("; ")));
+            .or_else(|| (!problems.is_empty()).then(|| problems.join("; ")));
         let [title, tabs, error, strip, tile_row, main, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),

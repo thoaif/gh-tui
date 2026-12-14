@@ -38,6 +38,14 @@ filter = "is:pr effort:>=4"
 columns = ["number", "title", "effort", "status", "updated"]
 sort = "-effort"
 
+# A status rule of your own, among the shipped ones: failing checks keep a pull request in
+# Changes Requested after the author responds. It goes just before the first shipped rule
+# that gives author_responded. `gh-tui explain NUMBER` shows where it sits.
+[[field.status.extra]]
+before = "author_responded"
+when = "is:pr decision:changes_requested responded:yes checks:failing"
+then = "changes_requested"
+
 # A select field of your own, and tiles that count its options.
 [field.area]
 options = ["ui", "core", "docs"]

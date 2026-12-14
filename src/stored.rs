@@ -1,6 +1,7 @@
 //! Fields of your own. `[field.KEY]` in the config defines one, and `gh-tui set` keeps its
 //! value on a pull request or an issue in the records file. The registry reads them like any
-//! other field, through [`crate::fields::Registry::with_stored`].
+//! other field, through [`crate::fields::Registry::with_stored`]. A `[field.KEY]` with rules
+//! is worked out by them instead: see [`crate::computed`].
 //! docs/adr/0008b-values-of-your-own-are-read-through-the-config.md says why they are
 //! kept as they are.
 
@@ -15,11 +16,14 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
+use crate::computed::{self, Extra, Rule};
 use crate::config::Config;
 use crate::fields::{Choice, Kind, Registry, Type, Value};
 use crate::records::{FieldValue, is_issue_basis};
 
 const COMPUTED: [&str; 1] = ["status"];
+
+const RESERVED: [&str; 4] = ["pr", "issue", "merged", "all"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -34,6 +38,8 @@ pub struct FieldConfig {
     pub min: Option<i64>,
     pub max: Option<i64>,
     pub until: Option<Until>,
+    pub rules: Option<Vec<Rule>>,
+    pub extra: Vec<Extra>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -44,7 +50,7 @@ pub enum On {
 }
 
 impl On {
-    fn kind(self) -> Kind {
+    pub(crate) fn kind(self) -> Kind {
         match self {
             Self::Pr => Kind::Pr,
             Self::Issue => Kind::Issue,
@@ -73,6 +79,10 @@ pub struct OptionConfig {
     pub name: Option<String>,
     /// A color of the theme's palette, such as `green`.
     pub color: Option<String>,
+    /// The number key of its tile.
+    pub key: Option<u8>,
+    /// The option whose tile it shares in a view of pull requests and issues.
+    pub same_as: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -115,6 +125,10 @@ impl<'de> Deserialize<'de> for OptionConfig {
             name: Option<String>,
             #[serde(default)]
             color: Option<String>,
+            #[serde(default)]
+            key: Option<u8>,
+            #[serde(default)]
+            same_as: Option<String>,
         }
 
         struct Either;
@@ -134,9 +148,20 @@ impl<'de> Deserialize<'de> for OptionConfig {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<OptionConfig, A::Error> {
-                let Table { id, name, color } =
-                    Table::deserialize(MapAccessDeserializer::new(map))?;
-                Ok(OptionConfig { id, name, color })
+                let Table {
+                    id,
+                    name,
+                    color,
+                    key,
+                    same_as,
+                } = Table::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(OptionConfig {
+                    id,
+                    name,
+                    color,
+                    key,
+                    same_as,
+                })
             }
         }
 
@@ -193,18 +218,13 @@ impl Until {
 }
 
 impl FieldConfig {
+    pub fn is_computed(&self, key: &str) -> bool {
+        self.rules.is_some() || !self.extra.is_empty() || computed::ships(key)
+    }
+
     pub fn stored(&self, key: &str) -> Result<StoredField, String> {
         check_key(key)?;
-        let options = self
-            .options
-            .iter()
-            .map(OptionConfig::choice)
-            .collect::<Result<Vec<_>, _>>()?;
-        for (at, option) in options.iter().enumerate() {
-            if options[..at].iter().any(|earlier| earlier.id == option.id) {
-                return Err(format!("the option `{}` is there twice", option.id));
-            }
-        }
+        let options = choices(&self.options)?;
         let ty = match (self.ty, options.is_empty()) {
             (Some(ty), _) => ty,
             (None, false) => TypeName::Select,
@@ -257,6 +277,32 @@ impl FieldConfig {
     }
 }
 
+pub(crate) fn choices(options: &[OptionConfig]) -> Result<Vec<Choice>, String> {
+    let choices = options
+        .iter()
+        .map(OptionConfig::choice)
+        .collect::<Result<Vec<_>, _>>()?;
+    for (at, option) in options.iter().enumerate() {
+        let id = &option.id;
+        if options[..at].iter().any(|earlier| earlier.id == *id) {
+            return Err(format!("the option `{id}` is there twice"));
+        }
+        if let Some(same) = &option.same_as
+            && (same == id || !options.iter().any(|other| other.id == *same))
+        {
+            return Err(format!(
+                "the option `{id}` is the same as `{same}`, which is not another of its options"
+            ));
+        }
+        if option.key.is_some_and(|key| !(1..=9).contains(&key)) {
+            return Err(format!(
+                "the option `{id}` needs a `key` from 1 to 9, a number key"
+            ));
+        }
+    }
+    Ok(choices)
+}
+
 impl OptionConfig {
     fn choice(&self) -> Result<Choice, String> {
         let id = &self.id;
@@ -271,7 +317,7 @@ impl OptionConfig {
     }
 }
 
-fn words(key: &str, heading: bool) -> String {
+pub(crate) fn words(key: &str, heading: bool) -> String {
     let words = key.replace('_', " ");
     let mut chars = words.chars();
     match chars.next() {
@@ -280,7 +326,7 @@ fn words(key: &str, heading: bool) -> String {
     }
 }
 
-fn check_key(key: &str) -> Result<(), String> {
+pub(crate) fn check_key(key: &str) -> Result<(), String> {
     let fits = key.starts_with(|c: char| c.is_ascii_lowercase())
         && key
             .chars()
@@ -288,6 +334,11 @@ fn check_key(key: &str) -> Result<(), String> {
     if !fits {
         return Err(format!(
             "`{key}` is not a field key: use a-z, 0-9 and _, starting with a letter"
+        ));
+    }
+    if RESERVED.contains(&key) {
+        return Err(format!(
+            "a filter reads `{key}` as a part of a unit or as all:, so yours needs another key"
         ));
     }
     if Registry::new([]).get(key).is_some() {
@@ -303,18 +354,35 @@ pub fn tables<'de, D: Deserializer<'de>>(
 ) -> Result<BTreeMap<String, FieldConfig>, D::Error> {
     let tables = BTreeMap::<String, FieldConfig>::deserialize(deserializer)?;
     for (key, table) in &tables {
-        table
-            .stored(key)
-            .map_err(|e| de::Error::custom(format!("field `{key}`: {e}")))?;
+        let checked = if table.is_computed(key) {
+            computed::check(key, table)
+        } else {
+            table.stored(key).map(drop)
+        };
+        checked.map_err(|e| de::Error::custom(format!("field `{key}`: {e}")))?;
     }
     Ok(tables)
 }
 
 pub fn fields(config: &Config, repo: &str) -> Result<Vec<StoredField>> {
     let mut tables = config.field.clone();
-    tables.extend(config.rules(repo).field);
-    tables
-        .iter()
+    if let Some((_, rules)) = config.written(repo) {
+        tables.extend(rules.field.clone());
+    }
+    defined(tables)
+}
+
+pub fn defined(tables: BTreeMap<String, FieldConfig>) -> Result<Vec<StoredField>> {
+    #[derive(Deserialize)]
+    struct Defaults {
+        field: BTreeMap<String, FieldConfig>,
+    }
+    let mut all = toml::from_str::<Defaults>(include_str!("defaults.toml"))
+        .expect("the tests load defaults.toml")
+        .field;
+    all.extend(tables);
+    all.iter()
+        .filter(|(key, table)| !table.is_computed(key))
         .map(|(key, table)| table.stored(key).map_err(|e| anyhow!("field `{key}`: {e}")))
         .collect()
 }
@@ -636,6 +704,26 @@ mod tests {
     }
 
     #[test]
+    fn gh_tui_ships_started_and_a_field_of_yours_replaces_it() {
+        let shipped = super::fields(&Config::default(), "a/b").unwrap();
+        assert_eq!(shipped.len(), 1);
+        let started = &shipped[0];
+        assert_eq!(
+            (
+                started.key.as_str(),
+                &started.ty,
+                started.only,
+                started.until
+            ),
+            ("started", &Type::YesNo, Some(Kind::Issue), Until::Never)
+        );
+        let config = config("[field.started]\ntype = \"text\"").unwrap();
+        let yours = super::fields(&config, "a/b").unwrap();
+        assert_eq!((yours.len(), &yours[0].ty), (1, &Type::Text));
+        assert_eq!(yours[0].only, None, "nothing of the shipped one stays");
+    }
+
+    #[test]
     fn a_field_the_config_gets_wrong_is_an_error_that_says_what() {
         let cases = [
             (
@@ -675,9 +763,23 @@ mod tests {
             ),
             (
                 "[field.status]\noptions = [\"a\"]",
-                "gh-tui has a field `status` already",
+                "`options`: gh-tui knows only the status options it ships for now, so \
+                 [field.status] takes only `rules` and `extra`",
             ),
             ("[field.label]\ntype = \"tags\"", "a field `label` already"),
+            (
+                "[field.x]\noptions = [{ id = \"a\", same_as = \"b\" }]",
+                "`a` is the same as `b`, which is not another of its options",
+            ),
+            (
+                "[field.x]\noptions = [{ id = \"a\", key = 10 }]",
+                "the option `a` needs a `key` from 1 to 9",
+            ),
+            (
+                "[field.merged]\ntype = \"yes/no\"",
+                "a filter reads `merged` as a part of a unit",
+            ),
+            ("[field.all]\ntype = \"text\"", "reads `all` as a part"),
             (
                 "[field.x]\ntype = \"text\"\nuntil = \"rules\"",
                 "`rules` needs a field",
@@ -700,7 +802,11 @@ mod tests {
             ),
             (
                 "[field.x]\ntype = \"text\"\nrules = []",
-                "unknown field `rules`",
+                "`type` is for a field you set, and rules work out this one",
+            ),
+            (
+                "[field.x]\nrules = [{ when = \"is:pr\" }]",
+                "missing field `then`",
             ),
             (
                 "[field.x]\noptions = [{ id = \"a\", colour = \"red\" }]",

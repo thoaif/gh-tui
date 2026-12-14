@@ -1273,6 +1273,40 @@ fn an_issue_that_changed_is_unread_on_the_issues_tab() {
     assert_eq!(screen.unread(), [78], "a read of pull requests keeps it");
 }
 
+#[test]
+fn a_broken_status_rule_shows_in_the_error_row_and_the_shipped_rules_decide() {
+    let config = |when: &str| -> Config {
+        let text = format!(
+            "[[field.status.extra]]\nbefore = \"review_requested\"\nwhen = \"{when}\"\n\
+             then = \"changes_requested\""
+        );
+        toml::from_str(&text).unwrap()
+    };
+    let status_of_102 = |screen: &Screen| -> String {
+        let lines = screen.lines();
+        let row = lines
+            .iter()
+            .find(|line| line.contains("102  Retry"))
+            .unwrap();
+        row.split("backoff").nth(1).unwrap().trim().to_owned()
+    };
+    let works = Screen::with_config("rule-works", 132, 36, &config("is:pr label:telemetry"));
+    assert!(status_of_102(&works).starts_with("Changes Requested"));
+    assert!(works.lines()[2].starts_with(" ━"), "no error row");
+
+    let broken = config("is:pr label:telemetry efort:>3");
+    let broken = Screen::with_config("rule-broken", 132, 36, &broken);
+    assert!(
+        broken.lines()[2].starts_with(
+            " status uses the shipped rules. Extra rule 1 of [field.status]: efort is not a \
+             field."
+        ),
+        "{}",
+        broken.text()
+    );
+    assert!(status_of_102(&broken).starts_with("Review Requested"));
+}
+
 fn tab_bar(screen: &Screen) -> String {
     screen.lines()[1]
         .split("  ")
@@ -1415,6 +1449,35 @@ fn a_view_can_show_a_field_of_your_own() {
         "{}",
         screen.text()
     );
+}
+
+#[test]
+fn a_view_can_show_a_field_of_your_own_that_rules_work_out() {
+    let config = config(
+        r#"
+        [field.move]
+        on = "pr"
+        options = ["author", "reviewers"]
+        rules = [
+          { when = "status:changes_requested", then = "author" },
+          { when = "status:review_requested,author_responded", then = "reviewers" },
+        ]
+
+        [view.moves]
+        filter = "is:pr move:author"
+        columns = ["number", "title", "move"]
+        "#,
+    );
+    let mut screen = Screen::with_config("views-computed", 132, 36, &config);
+    screen.open("moves");
+    assert_eq!(
+        headings(&screen),
+        ["#", "Title", "Move"],
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("author"), "{}", screen.text());
+    assert!(!screen.has("reviewers"), "{}", screen.text());
 }
 
 #[test]
