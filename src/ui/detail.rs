@@ -1,5 +1,4 @@
-//! The detail panel: everything about the selected pull request, and what someone found by
-//! reading it.
+//! The detail panel: everything about the selected pull request, and your note on it.
 
 use ratatui::Frame;
 use ratatui::layout::{Margin, Rect};
@@ -233,19 +232,12 @@ impl App {
 
         lines.push(Line::default());
         lines.push(Line::from(vec![
-            Span::styled("Reading ", Style::new().fg(p.text).bold()),
-            Span::styled("─".repeat(width.saturating_sub(8)), p.surface1),
+            Span::styled("Notes ", Style::new().fg(p.text).bold()),
+            Span::styled("─".repeat(width.saturating_sub(6)), p.surface1),
         ]));
         match self.records.standing(pr) {
             Some(standing) => {
                 let record = standing.record();
-                match record.verdict {
-                    Some(verdict) => lines.push(Line::styled(
-                        capitalised(verdict.words()),
-                        Style::new().fg(p.verdict(verdict)).bold(),
-                    )),
-                    None => lines.push(Line::styled("No verdict", p.subtext0)),
-                }
                 if !record.note.is_empty() {
                     para(&mut lines, &record.note, Style::new().fg(p.text));
                 }
@@ -257,11 +249,6 @@ impl App {
                     let warning = "Stale: written before the latest push, review or comment.";
                     para(&mut lines, warning, Style::new().fg(p.yellow));
                 }
-            }
-            None if self.records.needs_reading(row) => {
-                let why = "This status comes from a rule that cannot read the review. Read \
-                           it, then record what is still outstanding.";
-                para(&mut lines, why, Style::new().fg(p.subtext0));
             }
             None => lines.push(Line::styled("No note yet.", p.overlay1)),
         }
@@ -304,12 +291,12 @@ fn threads(row: &Row) -> String {
     )
 }
 
-/// The facts the status rests on, and what the rule cannot know.
+/// The facts the status rests on.
 fn evidence(row: &Row) -> Vec<String> {
     let mut lines = Vec::new();
     let asked_matters = matches!(
         row.status,
-        Status::ChangesRequested | Status::ReviewAddressed
+        Status::ChangesRequested | Status::AuthorResponded
     );
     if let Some(asked) = row.changes_asked.as_ref().filter(|_| asked_matters) {
         let did = |done: bool, verb: &str| {
@@ -327,27 +314,8 @@ fn evidence(row: &Row) -> Vec<String> {
             did(asked.replied, "replied"),
         ));
     }
-    match row.status {
-        Status::ReviewAddressed => lines.push(
-            "The rule cannot tell a reply that fixes the points from one that disagrees."
-                .to_owned(),
-        ),
-        Status::Reviewed if row.is_approximate() => lines.push(
-            "A comment review has no verdict of its own, so it can still raise a blocker."
-                .to_owned(),
-        ),
-        Status::ReviewRequested => {
-            lines.push(format!("Waiting on {}.", row.pr.requested.join(" and ")));
-        }
-        _ => {}
+    if row.status == Status::ReviewRequested {
+        lines.push(format!("Waiting on {}.", row.pr.requested.join(" and ")));
     }
     lines
-}
-
-fn capitalised(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
 }

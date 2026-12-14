@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use gh_tui::config::{self, Config};
 use gh_tui::github;
-use gh_tui::records::{self, ISSUE_BASIS, Record, Records, Verdict, basis, issue_basis};
+use gh_tui::records::{self, Record, Records, Standing, basis, issue_basis};
 use gh_tui::rules::{self, IssueRow, Row};
 
 #[derive(Parser)]
@@ -31,32 +31,26 @@ enum Cmd {
         /// Print JSON, with the basis token that `note` takes.
         #[arg(long)]
         json: bool,
-        /// Only the pull requests whose review someone still has to read.
-        #[arg(long, conflicts_with = "issues")]
-        needs_reading: bool,
         /// The open issues instead of the pull requests.
         #[arg(long)]
         issues: bool,
     },
-    /// Record what you found by reading a pull request's review, or a note on an issue.
-    /// Replaces the record it had. Does not use the network.
+    /// Write a note on a pull request or an issue. Replaces the note it had. Does not use
+    /// the network.
     Note {
         /// The pull request's or the issue's number.
         pr: u64,
         /// The basis `list --json` or `list --issues --json` gave when you read it.
         #[arg(long, value_name = "TOKEN", required_unless_present = "clear")]
         basis: Option<String>,
-        /// What is still outstanding on a pull request. An issue has no verdict.
-        #[arg(long)]
-        verdict: Option<Verdict>,
         /// A note of a sentence or two.
-        #[arg(long)]
+        #[arg(long, required_unless_present = "clear")]
         text: Option<String>,
-        /// Who read it. The default is $USER.
+        /// Who wrote it. The default is $USER.
         #[arg(long, value_name = "NAME")]
         by: Option<String>,
-        /// Remove the record.
-        #[arg(long, conflicts_with_all = ["basis", "verdict", "text", "by"])]
+        /// Remove the note.
+        #[arg(long, conflicts_with_all = ["basis", "text", "by"])]
         clear: bool,
     },
     /// Print, set or clear what a plugin keeps about a pull request. Does not use the
@@ -81,22 +75,17 @@ fn main() -> Result<()> {
     let repo = config::repo(cli.repo.as_deref())?;
     match cli.command {
         None => gh_tui::ui::run(repo, &Config::load(cli.config.as_deref())?),
-        Some(Cmd::List {
-            json,
-            needs_reading,
-            issues,
-        }) => {
+        Some(Cmd::List { json, issues }) => {
             let config = Config::load(cli.config.as_deref())?;
             if issues {
                 list_issues(&repo, &config, json)
             } else {
-                list(&repo, &config, json, needs_reading)
+                list(&repo, &config, json)
             }
         }
         Some(Cmd::Note {
             pr,
             basis,
-            verdict,
             text,
             by,
             clear,
@@ -109,19 +98,12 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             let basis = basis.expect("clap requires it without --clear");
-            if basis.starts_with(ISSUE_BASIS) {
-                if verdict.is_some() {
-                    bail!("an issue has no verdict: give --text alone");
-                }
-                if text.is_none() {
-                    bail!("give --text");
-                }
-            } else if verdict.is_none() && text.is_none() {
-                bail!("give --verdict, --text or both");
+            let note = text.expect("clap requires it without --clear");
+            if note.trim().is_empty() {
+                bail!("--text is empty: give a note, or --clear to remove one");
             }
             let record = Record {
-                note: text.unwrap_or_default(),
-                verdict,
+                note,
                 by: by
                     .or_else(|| std::env::var("USER").ok())
                     .unwrap_or_else(|| "unknown".to_owned()),
@@ -160,13 +142,10 @@ fn main() -> Result<()> {
     }
 }
 
-fn list(repo: &str, config: &Config, json: bool, needs_reading: bool) -> Result<()> {
+fn list(repo: &str, config: &Config, json: bool) -> Result<()> {
     let snapshot = github::fetch(repo)?;
     let records = Records::load(&records::path(repo)?)?;
-    let mut rows = rules::rows(&snapshot, &config.rules(repo));
-    if needs_reading {
-        rows.retain(|row| records.needs_reading(row));
-    }
+    let rows = rules::rows(&snapshot, &config.rules(repo));
     if json {
         let listing = Listing {
             repo,
@@ -177,17 +156,11 @@ fn list(repo: &str, config: &Config, json: bool, needs_reading: bool) -> Result<
         return Ok(());
     }
     for row in &rows {
-        let reading = match records.standing(&row.pr) {
-            _ if records.needs_reading(row) => "needs reading",
-            Some(standing) if standing.is_stale() => "stale record",
-            Some(standing) => standing.record().verdict.map_or("noted", Verdict::words),
-            None => "",
-        };
         println!(
-            "#{:<5} {:<18} {:<20} {:<24} {}",
+            "#{:<5} {:<18} {:<6} {:<24} {}",
             row.pr.number,
             row.status.name(),
-            reading,
+            notes(records.standing(&row.pr)),
             printable(&row.pr.base),
             printable(&row.pr.title)
         );
@@ -213,22 +186,25 @@ fn list_issues(repo: &str, config: &Config, json: bool) -> Result<()> {
         return Ok(());
     }
     for row in &rows {
-        let note = match records.issue_standing(&row.issue) {
-            Some(standing) if standing.is_stale() => "stale note",
-            Some(_) => "noted",
-            None => "",
-        };
         println!(
-            "#{:<5} {:<12} {:<6} {:<10} {}",
+            "#{:<5} {:<12} {:<6} {:<6} {}",
             row.issue.number,
             row.status.name(),
             if row.quiet { "quiet" } else { "" },
-            note,
+            notes(records.issue_standing(&row.issue)),
             printable(&row.issue.title)
         );
     }
     eprintln!("{} issues in {repo}", rows.len());
     Ok(())
+}
+
+fn notes(standing: Option<Standing>) -> &'static str {
+    match standing {
+        Some(Standing::Current(_)) => "noted",
+        Some(Standing::Stale(_)) => "stale",
+        None => "",
+    }
 }
 
 /// Drops control characters, so that a title from GitHub cannot send escape sequences to
@@ -262,7 +238,6 @@ struct Entry<'a> {
     checks: Option<&'static str>,
     threads: ThreadCounts,
     changes_asked: Option<ChangesAsked<'a>>,
-    needs_reading: bool,
     /// Pass this to `note --basis` after reading the pull request in this state.
     basis: String,
     record: Option<RecordOut<'a>>,
@@ -387,7 +362,6 @@ fn entry<'a>(row: &'a Row, records: &'a Records) -> Entry<'a> {
             pushed_since: asked.pushed,
             replied_since: asked.replied,
         }),
-        needs_reading: records.needs_reading(row),
         basis: basis(pr),
         record: records.standing(pr).map(|standing| RecordOut {
             record: standing.record(),

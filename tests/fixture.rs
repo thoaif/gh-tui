@@ -2,7 +2,7 @@
 //! make of it.
 
 use gh_tui::github;
-use gh_tui::records::{Records, basis};
+use gh_tui::records::basis;
 use gh_tui::rules::{RepoRules, Status, rows, stacks};
 
 fn snapshot() -> gh_tui::model::Snapshot {
@@ -39,7 +39,7 @@ fn every_status_comes_out_of_the_fixture() {
             (101, Status::NotReviewed),
             (102, Status::ReviewRequested),
             (103, Status::ChangesRequested),
-            (104, Status::ReviewAddressed),
+            (104, Status::AuthorResponded),
             (105, Status::ChangesRequested),
             (106, Status::Reviewed),
             (107, Status::Reviewed),
@@ -49,16 +49,8 @@ fn every_status_comes_out_of_the_fixture() {
             // 111 is a draft.
             (112, Status::Reviewed),
             (113, Status::NotReviewed),
-            (114, Status::ReviewAddressed),
+            (114, Status::AuthorResponded),
         ]
-    );
-    let needs_reading = rows
-        .iter()
-        .filter(|row| Records::default().needs_reading(row));
-    assert_eq!(
-        needs_reading.map(|row| row.pr.number).collect::<Vec<_>>(),
-        [104, 106, 112, 114],
-        "107 is approved, which is a verdict already"
     );
     assert_eq!(
         basis(&rows[0].pr),

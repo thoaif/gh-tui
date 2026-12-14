@@ -105,8 +105,8 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const TOAST: Duration = Duration::from_millis(2800);
 /// Below this many columns, the five status tiles fold into one line.
 const TILES_FROM: u16 = 106;
-/// From this many columns, Needs reading gets a tile of its own.
-const READING_TILE_FROM: u16 = 127;
+/// From this many columns, Quiet gets a tile of its own on the Issues tab.
+const QUIET_TILE_FROM: u16 = 127;
 /// From this many columns, the details sit beside the list instead of over it.
 const SIDE_DETAIL_FROM: u16 = 110;
 
@@ -142,7 +142,6 @@ impl View {
 enum Show {
     All,
     Status(Status),
-    NeedsReading,
 }
 
 /// Which issues the tiles select.
@@ -668,7 +667,6 @@ impl App {
             && match self.show {
                 Show::All => true,
                 Show::Status(status) => row.status == status,
-                Show::NeedsReading => self.records.needs_reading(row),
             }
     }
 
@@ -810,8 +808,7 @@ impl App {
     }
 
     /// When a filter has taken the selected pull request or issue out of the list, selects
-    /// the next one that is still there. Recording a verdict under "Needs reading" so
-    /// moves on to the next pull request to read. With nothing selected, selects the first.
+    /// the next one that is still there. With nothing selected, selects the first.
     fn keep_selection_listed(&mut self) {
         if self.editor.is_some() {
             return;
@@ -1297,32 +1294,23 @@ impl App {
     }
 
     fn open_editor(&mut self) {
-        let editor = match self.view {
+        let (number, issue, basis) = match self.view {
             View::Issues => {
                 let Some(row) = self.selected_issue_row() else {
                     return;
                 };
-                let record = self.records.records.get(&row.issue.number);
-                Editor::for_issue(
-                    row.issue.number,
-                    issue_basis(&row.issue),
-                    record.map(|record| record.note.clone()).unwrap_or_default(),
-                )
+                (row.issue.number, true, issue_basis(&row.issue))
             }
             View::List | View::Stacks => {
                 let Some(row) = self.selected_row() else {
                     return;
                 };
-                let record = self.records.records.get(&row.pr.number);
-                Editor::new(
-                    row.pr.number,
-                    basis(&row.pr),
-                    record.and_then(|record| record.verdict),
-                    record.map(|record| record.note.clone()).unwrap_or_default(),
-                )
+                (row.pr.number, false, basis(&row.pr))
             }
         };
-        self.editor = Some(editor);
+        let note = self.records.records.get(&number);
+        let note = note.map(|record| record.note.clone()).unwrap_or_default();
+        self.editor = Some(Editor::new(number, issue, basis, note));
         self.detail_open = true;
     }
 
@@ -1349,13 +1337,12 @@ impl App {
         }
     }
 
-    /// Writes the editor's record. A record with no note and no verdict is removed.
     fn save_editor(&mut self) {
         let Some(editor) = self.editor.take() else {
             return;
         };
         let note = editor.note.text().trim().to_owned();
-        let removed = note.is_empty() && editor.verdict.is_none();
+        let removed = note.is_empty();
         let by = if self.viewer.is_empty() {
             std::env::var("USER").unwrap_or_else(|_| "unknown".to_owned())
         } else {
@@ -1369,7 +1356,6 @@ impl App {
                     editor.number,
                     Record {
                         note,
-                        verdict: editor.verdict,
                         by,
                         at: self.now.unwrap_or_else(Timestamp::now),
                         basis: editor.basis,
@@ -1591,7 +1577,6 @@ impl App {
                 Action::Show(Show::Status(Status::ALL[c as usize - '1' as usize]))
             }
             KeyCode::Char('6') if issues => Action::ShowIssues(IssueShow::Quiet),
-            KeyCode::Char('6') => Action::Show(Show::NeedsReading),
             KeyCode::Char('0') => Action::ShowAll,
             KeyCode::Char('m') => Action::Mine,
             KeyCode::Char('t') if !issues => Action::Target,
@@ -1710,7 +1695,7 @@ impl App {
 
         let counts = self.counts();
         let tiles = area.width >= TILES_FROM;
-        let reading_tile = area.width >= READING_TILE_FROM;
+        let quiet_tile = area.width >= QUIET_TILE_FROM;
         // GitHub's error, or else what is wrong with the plugins.
         let problem = self
             .error
@@ -1727,7 +1712,7 @@ impl App {
         ])
         .areas(area);
         self.title_bar(frame, title);
-        self.tabs_row(frame, tabs, tiles && !reading_tile, &counts);
+        self.tabs_row(frame, tabs, tiles && !quiet_tile, &counts);
         if let Some(message) = &problem {
             let line = Line::styled(
                 truncate(message, (error.width as usize).saturating_sub(2)),
@@ -1737,7 +1722,7 @@ impl App {
         }
         self.strip(frame, strip, &counts);
         if tiles {
-            self.tiles(frame, tile_row, &counts, reading_tile);
+            self.tiles(frame, tile_row, &counts, quiet_tile);
         } else {
             self.tile_line(frame, tile_row, &counts);
         }

@@ -1,4 +1,4 @@
-//! The popup for writing a note and a verdict on a pull request, or a note on an issue.
+//! The popup for writing a note on a pull request or an issue.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -10,37 +10,11 @@ use ratatui::widgets::{Block, BorderType, Clear};
 use super::text::{self, truncate, wrap_ranges};
 use super::theme::Palette;
 use super::{centered, day};
-use crate::records::Verdict;
 use crate::rules::{IssueRow, Row};
-
-/// The choices in the order they are shown and cycled through.
-const CHOICES: [Option<Verdict>; 4] = [
-    None,
-    Some(Verdict::Nothing),
-    Some(Verdict::Something),
-    Some(Verdict::Blocking),
-];
-
-fn label(choice: Option<Verdict>) -> &'static str {
-    match choice {
-        None => "No verdict",
-        Some(Verdict::Nothing) => "Nothing",
-        Some(Verdict::Something) => "Some",
-        Some(Verdict::Blocking) => "Blocking",
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Field {
-    Verdict,
-    Note,
-}
 
 /// A part of the popup a click acts on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Hit {
-    Verdict(Option<Verdict>),
-    Note,
     Save,
     Drop,
 }
@@ -53,40 +27,22 @@ pub(super) enum Outcome {
     Drop,
 }
 
-/// A record being written.
 pub(super) struct Editor {
     pub number: u64,
-    /// The note is on an issue, which has no verdict.
     pub issue: bool,
     /// The state of the pull request or issue when the editor was opened, which is the
     /// state the reader is looking at.
     pub basis: String,
-    pub verdict: Option<Verdict>,
     pub note: TextInput,
-    pub field: Field,
 }
 
 impl Editor {
-    pub fn new(number: u64, basis: String, verdict: Option<Verdict>, note: String) -> Self {
+    pub fn new(number: u64, issue: bool, basis: String, note: String) -> Self {
         Self {
             number,
-            issue: false,
+            issue,
             basis,
-            verdict,
             note: TextInput::new(note),
-            field: Field::Verdict,
-        }
-    }
-
-    /// An editor for a note on an issue: no verdict, so the note has the keys.
-    pub fn for_issue(number: u64, basis: String, note: String) -> Self {
-        Self {
-            number,
-            issue: true,
-            basis,
-            verdict: None,
-            note: TextInput::new(note),
-            field: Field::Note,
         }
     }
 
@@ -96,53 +52,26 @@ impl Editor {
             KeyCode::Esc => return Outcome::Drop,
             KeyCode::Char('s') if ctrl => return Outcome::Save,
             KeyCode::Enter if ctrl => return Outcome::Save,
-            KeyCode::Tab | KeyCode::BackTab if self.issue => {}
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.field = match self.field {
-                    Field::Verdict => Field::Note,
-                    Field::Note => Field::Verdict,
-                };
-            }
-            _ => match self.field {
-                Field::Verdict => match key.code {
-                    KeyCode::Left | KeyCode::Char('h') => self.cycle(CHOICES.len() - 1),
-                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => self.cycle(1),
-                    KeyCode::Enter | KeyCode::Down => self.field = Field::Note,
-                    _ => {}
-                },
-                Field::Note => self.note.key(key),
-            },
+            _ => self.note.key(key),
         }
         Outcome::Continue
     }
 
     pub fn click(&mut self, hit: Hit) -> Outcome {
         match hit {
-            Hit::Verdict(choice) => {
-                self.verdict = choice;
-                self.field = Field::Verdict;
-            }
-            Hit::Note => self.field = Field::Note,
-            Hit::Save => return Outcome::Save,
-            Hit::Drop => return Outcome::Drop,
+            Hit::Save => Outcome::Save,
+            Hit::Drop => Outcome::Drop,
         }
-        Outcome::Continue
     }
 
     pub fn paste(&mut self, text: &str) {
-        self.field = Field::Note;
         self.note
             .insert_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
     }
 
-    fn cycle(&mut self, by: usize) {
-        let at = CHOICES.iter().position(|c| *c == self.verdict).unwrap_or(0);
-        self.verdict = CHOICES[(at + by) % CHOICES.len()];
-    }
-
     /// Draws the popup in the middle of `area` and returns what clicks on it do. `title`
-    /// is the issue's, shown above an issue's note, and `about` says what a note written
-    /// now reads.
+    /// is the pull request's or the issue's, shown above the note, and `about` says what a
+    /// note written now reads.
     pub fn render(
         &self,
         frame: &mut Frame,
@@ -152,11 +81,10 @@ impl Editor {
         about: Vec<Span<'static>>,
         hits: &mut Vec<(Rect, Hit)>,
     ) {
-        let height = if self.issue { 13 } else { 16 };
         let at = centered(
             area,
             68.min(area.width.saturating_sub(4)),
-            height.min(area.height),
+            13.min(area.height),
         );
         frame.render_widget(Clear, at);
         let heading = if self.issue {
@@ -172,11 +100,9 @@ impl Editor {
             .style(Style::new().bg(p.base));
         let inner = block.inner(at).inner(Margin::new(1, 0));
         frame.render_widget(block, at);
-        let [_, question, choices, _, note, basis, _, actions] = Layout::vertical([
+        let [_, title_row, note, basis, _, actions] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
-            Constraint::Length(u16::from(!self.issue)),
-            Constraint::Length(u16::from(!self.issue)),
             Constraint::Min(3),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -184,71 +110,25 @@ impl Editor {
         ])
         .areas(inner);
 
-        let placeholder = if self.issue {
-            let title = truncate(title, question.width as usize);
-            frame.render_widget(Line::styled(title, p.subtext1), question);
-            "What to remember about it, in a sentence or two"
-        } else {
-            frame.render_widget(
-                Line::styled("What is still outstanding?", p.subtext1),
-                question,
-            );
-            "What you found, in a sentence or two"
-        };
-        let on_verdict = self.field == Field::Verdict && !self.issue;
-        if on_verdict {
-            let row = Rect {
-                x: at.x + 1,
-                width: at.width.saturating_sub(2),
-                ..choices
-            };
-            frame.render_widget(Block::new().style(Style::new().bg(p.surface0)), row);
-        }
-        let mut x = choices.x;
-        for choice in CHOICES.iter().copied().filter(|_| !self.issue) {
-            let chosen = self.verdict == choice;
-            let mark = if chosen { "(•) " } else { "( ) " };
-            let text = format!("{mark}{}", label(choice));
-            let width = text::width(&text) as u16;
-            if x + width > choices.right() {
-                break;
-            }
-            let style = if chosen {
-                let color = choice.map_or(p.subtext0, |v| p.verdict(v));
-                Style::new().fg(color).bold()
-            } else {
-                Style::new().fg(p.overlay1)
-            };
-            let cell = Rect {
-                x,
-                width,
-                ..choices
-            };
-            frame.render_widget(Line::styled(text, style), cell);
-            hits.push((cell, Hit::Verdict(choice)));
-            x += width + 3;
-        }
+        let title = truncate(title, title_row.width as usize);
+        frame.render_widget(Line::styled(title, p.subtext1), title_row);
 
-        let on_note = self.field == Field::Note;
         let note_block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(if on_note { p.lavender } else { p.surface1 }))
-            .title(Line::styled(
-                " Note ",
-                Style::new().fg(if on_note { p.lavender } else { p.subtext1 }),
-            ));
+            .border_style(Style::new().fg(p.lavender))
+            .title(Line::styled(" Note ", Style::new().fg(p.lavender)));
         let text_area = note_block.inner(note).inner(Margin::new(1, 0));
         frame.render_widget(note_block, note);
-        hits.push((note, Hit::Note));
         let content = self.note.text();
         if content.is_empty() {
             frame.render_widget(
-                Line::styled(placeholder, Style::new().fg(p.overlay0).italic()),
+                Line::styled(
+                    "What to remember about it, in a sentence or two",
+                    Style::new().fg(p.overlay0).italic(),
+                ),
                 text_area,
             );
-            if on_note {
-                frame.set_cursor_position((text_area.x, text_area.y));
-            }
+            frame.set_cursor_position((text_area.x, text_area.y));
         } else {
             let lines = wrap_ranges(content, text_area.width as usize);
             let (line, column) = self.note.cursor_at(&lines);
@@ -262,33 +142,20 @@ impl Editor {
                 };
                 frame.render_widget(Line::styled(content[range.clone()].to_owned(), p.text), at);
             }
-            if on_note {
-                let x = (text_area.x + column as u16).min(text_area.right());
-                frame.set_cursor_position((x, text_area.y + (line - first) as u16));
-            }
+            let x = (text_area.x + column as u16).min(text_area.right());
+            frame.set_cursor_position((x, text_area.y + (line - first) as u16));
         }
 
         frame.render_widget(Line::from(text::fit(about, basis.width as usize)), basis);
 
-        let keys: &[(&str, &str, Option<Hit>)] = if self.issue {
-            &[
-                ("ctrl+s", "save", Some(Hit::Save)),
-                ("esc", "drop", Some(Hit::Drop)),
-            ]
-        } else {
-            &[
-                ("tab", "switch", None),
-                ("ctrl+s", "save", Some(Hit::Save)),
-                ("esc", "drop", Some(Hit::Drop)),
-            ]
-        };
+        let keys = [("ctrl+s", "save", Hit::Save), ("esc", "drop", Hit::Drop)];
         let width: u16 = keys
             .iter()
             .map(|(k, l, _)| (k.len() + 1 + l.len() + 3) as u16)
             .sum::<u16>()
             - 3;
         let mut x = actions.right().saturating_sub(width);
-        for &(key, name, hit) in keys {
+        for (key, name, hit) in keys {
             let line = Line::from(vec![
                 Span::styled(key, Style::new().fg(p.lavender).bold()),
                 Span::styled(format!(" {name}"), p.overlay1),
@@ -300,9 +167,7 @@ impl Editor {
             }
             .intersection(actions);
             frame.render_widget(line, cell);
-            if let Some(hit) = hit {
-                hits.push((cell, hit));
-            }
+            hits.push((cell, hit));
             x = cell.right() + 3;
         }
     }
@@ -476,14 +341,12 @@ mod tests {
     }
 
     #[test]
-    fn the_verdict_cycles_both_ways_and_escape_drops() {
-        let mut editor = Editor::new(1, "basis".to_owned(), None, String::new());
+    fn keys_go_to_the_note_and_escape_drops() {
+        let mut editor = Editor::new(1, false, "basis".to_owned(), String::new());
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        editor.key(key(KeyCode::Right));
-        assert_eq!(editor.verdict, Some(Verdict::Nothing));
-        editor.key(key(KeyCode::Left));
-        editor.key(key(KeyCode::Left));
-        assert_eq!(editor.verdict, Some(Verdict::Blocking));
+        assert_eq!(editor.key(key(KeyCode::Char('l'))), Outcome::Continue);
+        editor.key(key(KeyCode::Tab));
+        assert_eq!(editor.note.text(), "l", "tab does nothing");
         assert_eq!(editor.key(key(KeyCode::Esc)), Outcome::Drop);
         let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
         assert_eq!(editor.key(save), Outcome::Save);

@@ -679,8 +679,7 @@ impl App {
             .filter(|issue| issue.issue.fixes.contains(&number))
             .map(|issue| issue.issue.number)
             .collect();
-        let needs_reading = self.records.needs_reading(row);
-        let mut items = pull_header(pen, row, talk, &closes, needs_reading);
+        let mut items = pull_header(pen, row, talk, &closes);
         add_post(
             &mut items,
             jobs,
@@ -835,14 +834,8 @@ fn folded(pen: &Pen, by: &IssueComment, doing: Option<&str>, hint: &str) -> Item
 }
 
 /// The lines above a pull request's description: its title; who opened it, its branches
-/// and its size; its status, checks, the issues it closes and whether it needs reading.
-fn pull_header(
-    pen: &Pen,
-    row: &Row,
-    talk: &Conversation,
-    closes: &[u64],
-    needs_reading: bool,
-) -> Vec<Item> {
+/// and its size; its status, checks and the issues it closes.
+fn pull_header(pen: &Pen, row: &Row, talk: &Conversation, closes: &[u64]) -> Vec<Item> {
     let (p, width, pr) = (&pen.p, pen.width(), &row.pr);
     let mut lines: Vec<Line<'static>> = wrap(&pr.title, width)
         .into_iter()
@@ -907,12 +900,6 @@ fn pull_header(
             p.overlay1,
         ));
     }
-    if needs_reading {
-        status.push(Span::styled(
-            format!("   {} needs reading", theme::READING_GLYPH),
-            p.yellow,
-        ));
-    }
     lines.push(Line::from(fit(status, width)));
     lines.push(Line::styled("━".repeat(width), p.surface1));
     lines.push(Line::default());
@@ -937,7 +924,8 @@ fn commits_line(pen: &Pen, run: &[Commit]) -> Item {
     Item::Line(Line::from(fit(line, pen.width())))
 }
 
-/// Adds a review: who gave it with what verdict, its text, and the threads it started.
+/// Adds a review: who gave it, approving or asking for changes, its text, and the threads
+/// it started.
 /// A bot's review folds to one line unless `unfolded`.
 fn add_review(
     items: &mut Vec<Item>,
@@ -1075,26 +1063,20 @@ fn add_thread(
     items.push(Item::Line(Line::styled(format!(" └{bottom}"), p.surface2)));
 }
 
-/// Adds a note on the pull request: who wrote it when, its verdict and its text, and
-/// whether anything came after what it read.
+/// Adds a note on the pull request: who wrote it when, its text, and whether anything came
+/// after what it read.
 fn add_note(items: &mut Vec<Item>, pen: &Pen, record: &Record, stale: bool) {
     let (p, width) = (&pen.p, pen.width());
     let color = if stale { p.yellow } else { p.subtext0 };
     let mark = || Span::styled("▌ ", color);
-    let mut head = vec![
+    let head = vec![
         mark(),
         Span::styled(
             format!("Note by {}, {}", record.by, day(record.at)),
             Style::new().fg(color).bold(),
         ),
+        Span::raw(" "),
     ];
-    if let Some(verdict) = record.verdict {
-        head.push(Span::styled(
-            format!(" · {}", verdict.words()),
-            p.verdict(verdict),
-        ));
-    }
-    head.push(Span::raw(" "));
     items.push(Item::Line(Line::from(rule(head, width, color))));
     for line in wrap(&record.note, width.saturating_sub(2)) {
         let text = Span::styled(line, Style::new().fg(p.subtext0).italic());
@@ -1547,7 +1529,6 @@ mod tests {
     fn note(basis: &str) -> Record {
         Record {
             note: String::new(),
-            verdict: None,
             by: "ann".to_owned(),
             at: "2026-12-04T00:00:00Z".parse().unwrap(),
             basis: basis.to_owned(),

@@ -61,8 +61,8 @@ tree, then the ones with nothing stacked on them. A pull request the filters lea
 drawn faint there, so a chain stays whole.
 
 Selecting a pull request opens a panel with the facts its status rests on, its reviews,
-review threads, checks and place in its stack, and the note someone wrote about it. From
-110 columns the panel sits beside the list; on a narrower terminal it covers the list.
+review threads, checks and place in its stack, and your note on it. From 110 columns the
+panel sits beside the list; on a narrower terminal it covers the list.
 
 ![Stacks: a chain of three pull requests on main drawn as a tree, then the ones with nothing stacked on them](docs/screenshots/stacks.png)
 
@@ -80,14 +80,14 @@ The first rule that matches gives the status:
 
 | Status | Glyph | Rule |
 |---|---|---|
-| Review Addressed | `◆` | GitHub's review decision is "changes requested", and since the last request for changes the author has both pushed a commit and replied. |
+| Author Responded | `◆` | GitHub's review decision is "changes requested", and since the last request for changes the author has both pushed a commit and replied. Nothing has said yet whether that deals with the request. |
 | Changes Requested | `▲` | GitHub's review decision is "changes requested", and the author has not done both. |
 | Review Requested | `●` | A review is requested and still open. |
 | Reviewed | `✓` | Someone other than the author has a standing review. |
 | Not Reviewed | `○` | None of the above. |
 
 Each status has its own color and its own glyph, and its name is always printed. The colors
-alone do not hold up for color-blind readers. Needs reading is `◐`.
+alone do not hold up for color-blind readers.
 
 An issue status borrows the glyph, color and number key of the pull request status that
 means the same move, so `○` still means nobody has acted and `▲` that the other side has
@@ -116,10 +116,10 @@ the session, and `preview_theme` sets where it starts.
 `p` on a pull request, in List or Stacks, opens it the same way: its description, its
 branches and size, then its conversation in GitHub's order.
 
-- A review shows its verdict and text, and under it each thread it started: the file and
-  line, the last lines of the diff the thread is on, then the comments. A suggested change
-  shows the line it replaces in red and the suggestion in green. A thread on code that has
-  changed since says `outdated`.
+- A review shows whether it approved, asked for changes or commented, its text, and under
+  it each thread it started: the file and line, the last lines of the diff the thread is
+  on, then the comments. A suggested change shows the line it replaces in red and the
+  suggestion in green. A thread on code that has changed since says `outdated`.
 - Resolved threads and what bots wrote, such as coverage reports, fold to one line each. `z`
   unfolds them all, and folds them again.
 - Each run of commits is one line: who pushed how many, and the newest one.
@@ -141,7 +141,7 @@ branches and size, then its conversation in GitHub's order.
   mermaid.js 12, the version GitHub runs. No Node or browser is needed.
 - The Markdown renderer is its own crate, [`crates/ratatui-gfm`](crates/ratatui-gfm).
 
-### What the rules cannot know
+### Facts, rules and notes
 
 gh-tui keeps three kinds of content apart:
 
@@ -149,39 +149,35 @@ gh-tui keeps three kinds of content apart:
 |---|---|---|
 | Facts | title, reviews, requested reviewers, head commit, threads | GitHub (`src/github.rs`) |
 | Derived | the statuses, the stacks, the counts | pure rules (`src/rules.rs`) |
-| Read | a note, and a verdict on what is still outstanding | a person or an agent (`src/records.rs`) |
+| Notes | what you want to remember about a pull request or an issue | you, or a script (`src/records.rs`) |
 
-Two statuses rest on a rule that stands in for a judgment. Review Addressed cannot tell a
-reply that fixes the points from one that disagrees. Reviewed says nothing about what a
-comment review asks for, because a comment review carries no verdict. Pull requests with
-one of these and no verdict yet are counted under **Needs reading**. An approval is the
-reviewer's own verdict, so an approved pull request does not need reading.
+Every status says what happened on GitHub, and no rule stands in for a judgment. Author
+Responded says that the author pushed and replied after the last request for changes.
+Whether that deals with the request takes reading the review, and the status does not
+claim it.
 
-## Notes and verdicts
+## Notes
 
-Press `n` on a pull request to write a note and a verdict: what is still outstanding is
-`none`, `some` or `blocking`.
+Press `n` on a pull request or an issue to write a note of a sentence or two. The Notes
+column says `noted`, or `stale` once the pull request or issue has moved on since, and on a
+wide terminal the start of the note follows. The details show all of it, under Notes.
 
-![Writing a note on #104, with the verdict Nothing picked](docs/screenshots/note.png)
+![Writing a note on #104](docs/screenshots/note.png)
 
-The same record can be written from the command line, so an agent or a script can do the
-reading:
+A note can be written from the command line too, so a script can write one:
 
 ```
-gh-tui list --json --needs-reading
-gh-tui note 123 --basis TOKEN --verdict some --text "Two of three threads are fixed." --by NAME
+gh-tui list --json
+gh-tui note 123 --basis TOKEN --text "Two of three threads are fixed." --by NAME
 gh-tui note 123 --clear
 ```
 
 `TOKEN` is the `basis` that `list --json` printed for the pull request. It names the commit
-and the latest review or comment that were read. When the pull request moves on, the record
-is shown as stale and the pull request needs reading again. A record is never dropped by
-itself. [docs/reading-prs.md](docs/reading-prs.md) is the procedure for an agent.
+and the latest review or comment that were read. When the pull request moves on, the note
+is shown as stale. A note is never dropped by itself.
 
-A note on an issue has no verdict, since none, some and blocking are about a review. `n`
-writes one on the Issues tab or in the preview, and a new comment makes it stale. From the
-command line, `list --issues --json` gives each issue's basis, and `note` takes `--text`
-alone for an issue:
+On an issue, `n` works on the Issues tab or in the preview, and a new comment makes the
+note stale. `list --issues --json` gives each issue's basis:
 
 ```
 gh-tui list --issues --json
@@ -190,7 +186,7 @@ gh-tui note 88 --basis TOKEN --text "Waiting on #108."
 
 Records are kept in `~/.local/share/gh-tui/OWNER/NAME.json`. GitHub numbers issues and pull
 requests from one sequence, so a number never names both. A TUI that is open shows a
-record written from the command line within a few seconds.
+note written from the command line within a few seconds.
 
 ## Plugins
 
@@ -225,10 +221,10 @@ A plugin runs as you. Read one before you install it.
 | `Esc` | Close what is open, then clear the search, then the filters |
 | `o` | Open the pull request or issue in the browser |
 | `y` | Copy its link, with OSC 52 |
-| `n` | Write a note and a verdict (`←` `→` pick the verdict, `Tab` goes to the note, `Ctrl+S` saves, `Esc` drops it) |
+| `n` | Write a note (`Ctrl+S` saves it, `Esc` drops it) |
 | `a` | Assign yourself on GitHub, after you say yes (`y` or `Enter` assigns, `n` or `Esc` does not) |
 | `1` to `5` | Show one status |
-| `6` | Show what needs reading; on Issues, the quiet issues |
+| `6` | Show the quiet issues (issues) |
 | `0` | Show all |
 | `m` | Only the pull requests or issues that involve you |
 | `t` | Next target branch (pull requests) |
@@ -325,7 +321,7 @@ text or, with `--ansi`, in color for a terminal:
 ```
 cargo run --example render -- --keys "j j Enter"
 cargo run --example render -- --size 80x24 --ansi --keys "Tab"
-cargo run --example render -- --light --ansi --keys "n Right Tab text:Fixed. Ctrl+s"
+cargo run --example render -- --light --ansi --keys "n text:Fixed. Ctrl+s"
 cargo run --example render -- --plugins tests/fixtures/plugins --keys "Enter"
 cargo run --example render -- --size 132x50 --keys "Tab Tab j j j j j p"
 cargo run --example render -- --size 132x50 --keys "j j j p z"

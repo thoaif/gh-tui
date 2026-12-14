@@ -11,9 +11,9 @@ use ratatui::widgets::{
 };
 
 use super::detail::PanelAction;
+use super::list::{NOTES, notes_spans, widen_notes};
 use super::text::{fit, pad, spans_width, width, wrap};
 use super::{Action, App, Hit, ago, theme};
-use crate::records::Standing;
 use crate::rules::{IssueRow, IssueStatus};
 
 /// Columns between two columns.
@@ -32,7 +32,7 @@ enum Column {
     Status,
     Fix,
     Labels,
-    Note,
+    Notes,
     Author,
     Assignees,
     Comments,
@@ -46,7 +46,7 @@ impl Column {
         Self::Status,
         Self::Fix,
         Self::Labels,
-        Self::Note,
+        Self::Notes,
         Self::Author,
         Self::Assignees,
         Self::Comments,
@@ -60,7 +60,7 @@ impl Column {
             Self::Status => "Status",
             Self::Fix => "Fix",
             Self::Labels => "Labels",
-            Self::Note => "Note",
+            Self::Notes => "Notes",
             Self::Author => "Author",
             Self::Assignees => "Assignees",
             Self::Comments => "Comments",
@@ -75,8 +75,8 @@ impl Column {
 }
 
 /// The columns that fit in `room` columns, with their widths. Number, title, status and
-/// age always show. Fix, labels, note and author join while the title keeps 24 columns;
-/// assignees and comments need 40 for it.
+/// age always show. Fix, labels, notes and author join while the title keeps 24 columns;
+/// assignees, comments and the start of the note need 40 for it.
 fn columns(rows: &[&IssueRow], room: usize) -> Vec<(Column, usize)> {
     let widest = |of: &dyn Fn(&IssueRow) -> usize, least: usize, most: usize| {
         rows.iter()
@@ -98,7 +98,7 @@ fn columns(rows: &[&IssueRow], room: usize) -> Vec<(Column, usize)> {
     for (column, size, title_keeps) in [
         (Column::Fix, fix, 24),
         (Column::Labels, 14, 24),
-        (Column::Note, 6, 24),
+        (Column::Notes, NOTES, 24),
         (Column::Author, author, 24),
         (Column::Assignees, assignees, 40),
         (Column::Comments, 8, 40),
@@ -108,6 +108,7 @@ fn columns(rows: &[&IssueRow], room: usize) -> Vec<(Column, usize)> {
             used += size + SPACING;
         }
     }
+    used += widen_notes(&mut picked, Column::Notes, room.saturating_sub(used));
     picked.push((Column::Title, room.saturating_sub(used).max(8)));
     Column::ORDER
         .into_iter()
@@ -186,7 +187,7 @@ impl App {
             .map(|row| {
                 let selected = self.selected_issue == Some(row.issue.number);
                 TableRow::new(columns.iter().map(|&(column, size)| {
-                    let spans = self.issue_cell(row, column, selected, now);
+                    let spans = self.issue_cell(row, (column, size), selected, now);
                     let spans = if column.right() {
                         let used = spans_width(&spans).min(size);
                         let mut padded = vec![Span::raw(" ".repeat(size - used))];
@@ -255,11 +256,10 @@ impl App {
         }
     }
 
-    /// What one cell of the issue table shows.
     fn issue_cell(
         &self,
         row: &IssueRow,
-        column: Column,
+        (column, size): (Column, usize),
         selected: bool,
         now: jiff::Timestamp,
     ) -> Vec<Span<'static>> {
@@ -277,11 +277,7 @@ impl App {
             }
             Column::Fix => self.fix_spans(row),
             Column::Labels => vec![Span::styled(issue.labels.join(", "), p.subtext0)],
-            Column::Note => match self.records.issue_standing(issue) {
-                Some(Standing::Current(_)) => vec![Span::styled("noted", p.subtext0)],
-                Some(Standing::Stale(_)) => vec![Span::styled("stale", p.yellow)],
-                None => Vec::new(),
-            },
+            Column::Notes => notes_spans(self.records.issue_standing(issue), size, &p),
             Column::Author => vec![Span::styled(
                 issue.author.clone(),
                 self.login_color(&issue.author),
@@ -488,7 +484,7 @@ impl App {
         }
 
         lines.push(Line::default());
-        lines.push(heading("Note", width, &p));
+        lines.push(heading("Notes", width, &p));
         match self.records.issue_standing(issue) {
             Some(standing) => {
                 let record = standing.record();

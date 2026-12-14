@@ -27,7 +27,7 @@ pub enum Status {
     NotReviewed,
     ReviewRequested,
     ChangesRequested,
-    ReviewAddressed,
+    AuthorResponded,
     Reviewed,
 }
 
@@ -36,7 +36,7 @@ impl Status {
         Self::NotReviewed,
         Self::ReviewRequested,
         Self::ChangesRequested,
-        Self::ReviewAddressed,
+        Self::AuthorResponded,
         Self::Reviewed,
     ];
 
@@ -45,7 +45,7 @@ impl Status {
             Self::NotReviewed => "Not Reviewed",
             Self::ReviewRequested => "Review Requested",
             Self::ChangesRequested => "Changes Requested",
-            Self::ReviewAddressed => "Review Addressed",
+            Self::AuthorResponded => "Author Responded",
             Self::Reviewed => "Reviewed",
         }
     }
@@ -57,8 +57,9 @@ impl Status {
             Self::ChangesRequested => {
                 "A reviewer asked for changes. No answer from the author yet."
             }
-            Self::ReviewAddressed => {
-                "The author answered the requested changes. Not re-reviewed yet."
+            Self::AuthorResponded => {
+                "The author pushed and replied since the last request for changes. Nothing has \
+                 said yet whether that deals with it."
             }
             Self::Reviewed => "Reviewed, with no changes requested and no review open.",
         }
@@ -86,23 +87,6 @@ pub struct Row {
     pub changes_asked: Option<ChangesAsked>,
     /// The open pull request whose branch this one is based on.
     pub depends_on: Option<u64>,
-}
-
-impl Row {
-    /// True when the status rests on a rule that stands in for a judgment, so someone
-    /// should read the review: whether a reply addresses the request, and what a comment
-    /// review, which carries no verdict, asks for. An approval is the reviewer's own
-    /// verdict.
-    pub fn is_approximate(&self) -> bool {
-        match self.status {
-            Status::ReviewAddressed => true,
-            Status::Reviewed => self
-                .standing
-                .iter()
-                .any(|(_, state)| *state == ReviewState::Commented),
-            Status::NotReviewed | Status::ReviewRequested | Status::ChangesRequested => false,
-        }
-    }
 }
 
 /// The listed pull requests of `snapshot`, ordered by number.
@@ -143,7 +127,7 @@ fn row(pr: &Pr, rules: &RepoRules, depends_on: Option<u64>) -> Row {
 
     let status = if pr.decision == Some(Decision::ChangesRequested) {
         match &changes_asked {
-            Some(asked) if asked.pushed && asked.replied => Status::ReviewAddressed,
+            Some(asked) if asked.pushed && asked.replied => Status::AuthorResponded,
             _ => Status::ChangesRequested,
         }
     } else if !pr.requested.is_empty() {
@@ -448,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn changes_requested_turns_addressed_only_after_a_push_and_a_reply() {
+    fn the_author_has_responded_only_after_a_push_and_a_reply() {
         let mut pr = pr(1);
         pr.decision = Some(Decision::ChangesRequested);
         pr.reviews = vec![review("ann", ReviewState::ChangesRequested, 3)];
@@ -475,7 +459,7 @@ mod tests {
         pr.reviews.push(review("author", ReviewState::Commented, 4));
         assert_eq!(
             status(&pr),
-            Status::ReviewAddressed,
+            Status::AuthorResponded,
             "a thread answer is a reply"
         );
 
@@ -493,7 +477,6 @@ mod tests {
         ];
         let row = row(&pr, &RepoRules::default(), None);
         assert_eq!(row.standing, [("ann".to_owned(), ReviewState::Approved)]);
-        assert!(!row.is_approximate(), "the comment no longer stands");
     }
 
     #[test]

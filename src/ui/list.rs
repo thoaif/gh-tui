@@ -10,6 +10,7 @@ use ratatui::widgets::{
 };
 
 use super::text::{fit, pad, spans_width, width};
+use super::theme::Palette;
 use super::{App, Hit, ago, theme};
 use crate::model::ReviewState;
 use crate::records::Standing;
@@ -19,37 +20,39 @@ use crate::rules::Row;
 const SPACING: usize = 2;
 /// The columns of the selection mark.
 const MARK: usize = 2;
+/// The width of the Notes column when it says only `noted` or `stale`.
+pub(super) const NOTES: usize = 5;
+/// The width of the Notes column when the start of the note follows.
+pub(super) const NOTES_WIDE: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Column {
     Number,
     Title,
     Status,
-    Reading,
+    Notes,
     Author,
     Target,
     ReviewedBy,
     Requested,
     Assignees,
     Updated,
-    Note,
     /// A plugin's column of marks, by the plugin's place in [`App::plugins`].
     Plugin(usize),
 }
 
 impl Column {
-    const ORDER: [Self; 11] = [
+    const ORDER: [Self; 10] = [
         Self::Number,
         Self::Title,
         Self::Status,
-        Self::Reading,
+        Self::Notes,
         Self::Author,
         Self::Target,
         Self::ReviewedBy,
         Self::Requested,
         Self::Assignees,
         Self::Updated,
-        Self::Note,
     ];
 
     fn heading(self) -> &'static str {
@@ -57,14 +60,13 @@ impl Column {
             Self::Number => "#",
             Self::Title => "Title",
             Self::Status => "Status",
-            Self::Reading => "Reading",
+            Self::Notes => "Notes",
             Self::Author => "Author",
             Self::Target => "Target",
             Self::ReviewedBy => "Reviewed by",
             Self::Requested => "Requested",
             Self::Assignees => "Assignees",
             Self::Updated => "Updated",
-            Self::Note => "Note",
             Self::Plugin(_) => "",
         }
     }
@@ -73,7 +75,7 @@ impl Column {
 /// The columns that fit in `room` columns, with their widths. Number, title, status and
 /// age always show, and so do the `plugins` one-character columns, after the number. The
 /// others join, most useful first, while the title keeps 24 columns, and 40 for the
-/// people and the note.
+/// people and the start of the note.
 fn columns(rows: &[&Row], room: usize, plugins: usize) -> Vec<(Column, usize)> {
     let widest = |of: &dyn Fn(&Row) -> usize, least: usize, most: usize| {
         rows.iter()
@@ -92,19 +94,19 @@ fn columns(rows: &[&Row], room: usize, plugins: usize) -> Vec<(Column, usize)> {
     ];
     let mut used = number + 19 + 7 + 3 * SPACING + plugins * (1 + SPACING);
     for (column, size, title_keeps) in [
-        (Column::Reading, 13, 24),
+        (Column::Notes, NOTES, 24),
         (Column::Target, target, 24),
         (Column::Author, author, 24),
         (Column::ReviewedBy, 18, 40),
         (Column::Requested, 16, 40),
         (Column::Assignees, 12, 40),
-        (Column::Note, 32, 40),
     ] {
         if room.saturating_sub(used + size + SPACING) >= title_keeps {
             picked.push((column, size));
             used += size + SPACING;
         }
     }
+    used += widen_notes(&mut picked, Column::Notes, room.saturating_sub(used));
     picked.push((Column::Title, room.saturating_sub(used).max(8)));
     let mut ordered = Vec::new();
     for column in Column::ORDER {
@@ -169,7 +171,7 @@ impl App {
             .map(|row| {
                 let selected = self.selected == Some(row.pr.number);
                 TableRow::new(columns.iter().map(|&(column, size)| {
-                    let spans = self.cell(row, column, selected, now);
+                    let spans = self.cell(row, (column, size), selected, now);
                     let spans = if column == Column::Updated {
                         let used = spans_width(&spans).min(size);
                         let mut padded = vec![Span::raw(" ".repeat(size - used))];
@@ -229,11 +231,10 @@ impl App {
         }
     }
 
-    /// What one cell of the table shows.
     fn cell(
         &self,
         row: &Row,
-        column: Column,
+        (column, size): (Column, usize),
         selected: bool,
         now: jiff::Timestamp,
     ) -> Vec<Span<'static>> {
@@ -250,27 +251,7 @@ impl App {
                 ),
                 Span::styled(row.status.name(), p.status(row.status)),
             ],
-            Column::Reading => {
-                if self.records.needs_reading(row) {
-                    return vec![Span::styled(
-                        "needs reading",
-                        Style::new().fg(p.yellow).bold(),
-                    )];
-                }
-                match self.records.standing(pr) {
-                    Some(Standing::Current(record)) => match record.verdict {
-                        Some(verdict) => vec![Span::styled(verdict.name(), p.verdict(verdict))],
-                        None => vec![Span::styled("noted", p.subtext0)],
-                    },
-                    Some(Standing::Stale(_)) => {
-                        vec![Span::styled(
-                            "stale note",
-                            Style::new().fg(p.overlay0).italic(),
-                        )]
-                    }
-                    None => Vec::new(),
-                }
-            }
+            Column::Notes => notes_spans(self.records.standing(pr), size, &p),
             Column::Author => {
                 let color = if pr.author == self.viewer {
                     p.lavender
@@ -312,18 +293,6 @@ impl App {
                 },
                 None => Vec::new(),
             },
-            Column::Note => match self.records.standing(pr) {
-                Some(standing) => {
-                    let color = if standing.is_stale() {
-                        p.overlay0
-                    } else {
-                        p.subtext0
-                    };
-                    let note = standing.record().note.replace('\n', " ");
-                    vec![Span::styled(note, Style::new().fg(color).italic())]
-                }
-                None => Vec::new(),
-            },
         }
     }
 
@@ -358,6 +327,46 @@ impl App {
     }
 }
 
+/// Widens the `notes` column among `picked` so that the start of the note shows, when
+/// `left` columns are free and the title keeps 40 of them. Gives the columns it took.
+pub(super) fn widen_notes<C: PartialEq>(picked: &mut [(C, usize)], notes: C, left: usize) -> usize {
+    let more = NOTES_WIDE - NOTES;
+    match picked.iter_mut().find(|(column, _)| *column == notes) {
+        Some((_, size)) if left.saturating_sub(more) >= 40 => {
+            *size = NOTES_WIDE;
+            more
+        }
+        _ => 0,
+    }
+}
+
+pub(super) fn notes_spans(
+    standing: Option<Standing>,
+    size: usize,
+    p: &Palette,
+) -> Vec<Span<'static>> {
+    let Some(standing) = standing else {
+        return Vec::new();
+    };
+    let (word, color, text) = match standing {
+        Standing::Current(_) => ("noted", p.subtext0, p.subtext0),
+        Standing::Stale(_) => ("stale", p.yellow, p.overlay0),
+    };
+    let mut spans = vec![Span::styled(word, color)];
+    let note = standing
+        .record()
+        .note
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    if size > NOTES && !note.is_empty() {
+        spans.push(Span::styled(
+            format!(" {}", note.join(" ")),
+            Style::new().fg(text).italic(),
+        ));
+    }
+    spans
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,7 +374,9 @@ mod tests {
     #[test]
     fn the_title_gives_up_optional_columns_first() {
         let wide = columns(&[], 200, 0);
-        assert!(wide.iter().any(|(c, _)| *c == Column::Note));
+        assert!(wide.contains(&(Column::Notes, NOTES_WIDE)), "{wide:?}");
+        let middle = columns(&[], 132, 0);
+        assert!(middle.contains(&(Column::Notes, NOTES)), "{middle:?}");
         let narrow = columns(&[], 60, 0);
         let names: Vec<Column> = narrow.iter().map(|(c, _)| *c).collect();
         assert_eq!(
