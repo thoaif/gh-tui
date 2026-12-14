@@ -27,6 +27,9 @@
        "baseRefName": "main",
        "headRefName": "feature/101",
        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa65",
+       "closingIssuesReferences": {
+        "nodes": []
+       },
        "reviewDecision": null,
        "labels": {
         "nodes": []
@@ -73,6 +76,17 @@
        "baseRefName": "main",
        "headRefName": "feature/102",
        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa66",
+       "closingIssuesReferences": {
+        "nodes": [
+         {
+          "number": 95,
+          "title": "Telemetry uploads fail on flaky links",
+          "repository": {
+           "nameWithOwner": "acme/rocket"
+          }
+         }
+        ]
+       },
        "reviewDecision": null,
        "labels": {
         "nodes": [
@@ -134,6 +148,9 @@
        "baseRefName": "main",
        "headRefName": "feature/103",
        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa67",
+       "closingIssuesReferences": {
+        "nodes": []
+       },
        "reviewDecision": "CHANGES_REQUESTED",
        "labels": {
         "nodes": []
@@ -237,6 +254,9 @@
        "baseRefName": "main",
        "headRefName": "feature/104",
        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa68",
+       "closingIssuesReferences": {
+        "nodes": []
+       },
        "reviewDecision": "CHANGES_REQUESTED",
        "labels": {
         "nodes": []
@@ -343,6 +363,17 @@
        "baseRefName": "main",
        "headRefName": "feature/105",
        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa69",
+       "closingIssuesReferences": {
+        "nodes": [
+         {
+          "number": 12,
+          "title": "Share the handshake code",
+          "repository": {
+           "nameWithOwner": "acme/ground"
+          }
+         }
+        ]
+       },
        "reviewDecision": "CHANGES_REQUESTED",
        "labels": {
         "nodes": []
@@ -397,6 +428,9 @@
        "baseRefName": "main",
        "headRefName": "feature/106",
        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6a",
+       "closingIssuesReferences": {
+        "nodes": []
+       },
        "reviewDecision": null,
        "labels": {
         "nodes": []
@@ -468,6 +502,9 @@
        "baseRefName": "main",
        "headRefName": "fusion/stage-1",
        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6b",
+       "closingIssuesReferences": {
+        "nodes": []
+       },
        "reviewDecision": "APPROVED",
        "labels": {
         "nodes": []
@@ -522,6 +559,17 @@
        "baseRefName": "fusion/stage-1",
        "headRefName": "fusion/stage-2",
        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6c",
+       "closingIssuesReferences": {
+        "nodes": [
+         {
+          "number": 88,
+          "title": "IMU drift grows after 20 minutes of flight",
+          "repository": {
+           "nameWithOwner": "acme/rocket"
+          }
+         }
+        ]
+       },
        "reviewDecision": null,
        "labels": {
         "nodes": []
@@ -588,6 +636,9 @@
        "baseRefName": "fusion/stage-2",
        "headRefName": "fusion/stage-3",
        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6d",
+       "closingIssuesReferences": {
+        "nodes": []
+       },
        "reviewDecision": null,
        "labels": {
         "nodes": []
@@ -640,6 +691,9 @@
        "baseRefName": "fusion/stage-1",
        "headRefName": "fusion/timings",
        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6e",
+       "closingIssuesReferences": {
+        "nodes": []
+       },
        "reviewDecision": null,
        "labels": {
         "nodes": []
@@ -686,6 +740,9 @@
        "baseRefName": "main",
        "headRefName": "feature/111",
        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6f",
+       "closingIssuesReferences": {
+        "nodes": []
+       },
        "reviewDecision": null,
        "labels": {
         "nodes": []
@@ -732,6 +789,9 @@
        "baseRefName": "release/1.x",
        "headRefName": "feature/112",
        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa70",
+       "closingIssuesReferences": {
+        "nodes": []
+       },
        "reviewDecision": null,
        "labels": {
         "nodes": []
@@ -799,6 +859,17 @@
        "baseRefName": "main",
        "headRefName": "fusion/stage-1",
        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa71",
+       "closingIssuesReferences": {
+        "nodes": [
+         {
+          "number": 111,
+          "title": "Typo in the readme: \"thurster\"",
+          "repository": {
+           "nameWithOwner": "acme/rocket"
+          }
+         }
+        ]
+       },
        "reviewDecision": null,
        "labels": {
         "nodes": []
@@ -851,6 +922,17 @@
        "baseRefName": "main",
        "headRefName": "feature/114",
        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa72",
+       "closingIssuesReferences": {
+        "nodes": [
+         {
+          "number": 93,
+          "title": "Gimbal overshoots on cold starts",
+          "repository": {
+           "nameWithOwner": "acme/rocket"
+          }
+         }
+        ]
+       },
        "reviewDecision": "CHANGES_REQUESTED",
        "labels": {
         "nodes": []

@@ -27,6 +27,15 @@ fn both_pages_are_read() {
         (3, 1, 3)
     );
     assert!(snapshot.prs[12].comments[0].is_bot);
+    let retry = &snapshot.prs[1].closes;
+    assert_eq!(
+        (retry[0].number, retry[0].title.as_str()),
+        (95, "Telemetry uploads fail on flaky links")
+    );
+    assert!(
+        snapshot.prs[4].closes.is_empty(),
+        "an issue in another repository is left out"
+    );
 }
 
 #[test]

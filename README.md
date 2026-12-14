@@ -195,7 +195,9 @@ unit of work. No tab shows units yet. A pull request joins an issue through GitH
 closing references: `Closes #95` in its description, or the link in GitHub's sidebar. An
 issue with two pull requests is one unit, and so is a pull request with the two issues it
 closes, under the first of them. Drafts count, and so do pull requests into the branches
-`skip_bases` leaves out.
+`skip_bases` leaves out. When one pull request merges and GitHub closes the issue, the
+unit keeps the issue while another of its pull requests is open, or for `keep_done` after
+the merge.
 
 A pull request that only mentions an issue can be linked to it by hand:
 
@@ -207,7 +209,8 @@ gh-tui link 104 --remove      # remove every link of #104
 ```
 
 Links are kept in the records file, beside the notes. `link` does not use the network, so
-it does not check the numbers: a link to an issue that is not open does nothing.
+it does not check the numbers, and a link to a number that names no issue does nothing. A
+linked issue that closes stays in the unit while its pull request is open or merged lately.
 
 In a stack of pull requests, often only one of them says `Closes`. With
 `join_stacks = true` in `[units]`, the rest of the stack joins that one's unit. A stack

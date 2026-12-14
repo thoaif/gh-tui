@@ -395,6 +395,7 @@ mod tests {
             checks: None,
             comments: Vec::new(),
             threads: Threads::default(),
+            closes: Vec::new(),
         }
     }
 

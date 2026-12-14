@@ -2,15 +2,17 @@
 //! can show them as one line. A unit can also be an issue with no pull request yet, or a
 //! pull request that closes no issue. GitHub's closing references make the units, with the
 //! links set by hand (`gh-tui link`) and, with `join_stacks`, the rest of a stack. A unit
+//! keeps an issue that closed while one of its pull requests is open or merged lately. It
 //! holds the numbers of its parts, which the snapshot, the issues and the merged pull
-//! requests give the rest of. Every function here is pure.
+//! requests give the rest of, and the titles of its closed issues. Every function here is
+//! pure.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jiff::{SignedDuration, Span, SpanRelativeTo, Timestamp};
 use serde::{Deserialize, Deserializer};
 
-use crate::model::{Issue, MergedPr, Pr};
+use crate::model::{Issue, IssueRef, MergedPr, Pr};
 
 /// The `[units]` part of the config.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -62,9 +64,11 @@ fn length<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SignedDuration, 
 /// An issue together with the pull requests that close it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unit {
-    /// Its issues, by number. The first one titles the unit. An issue that is not open
-    /// comes from a merged pull request's closing references, which give its title.
+    /// Its open issues, by number.
     pub issues: Vec<u64>,
+    /// Its closed issues, by number, with their titles. A unit keeps an issue after it
+    /// closes while one of its pull requests is open or merged lately.
+    pub closed_issues: Vec<IssueRef>,
     /// Its open pull requests, drafts included, by number.
     pub prs: Vec<u64>,
     /// Its pull requests merged within `keep_done`, by number.
@@ -72,39 +76,48 @@ pub struct Unit {
 }
 
 impl Unit {
-    /// The number its data is saved under: its first issue's, or its pull request's when it
-    /// has no issue. A unit with no issue has one pull request.
+    /// The number its data is saved under: its first issue's, open or closed, which also
+    /// titles it, or its pull request's when it has no issue. A unit with no issue has one
+    /// pull request.
     pub fn key(&self) -> u64 {
-        let first = self.issues.first().or(self.prs.first());
-        *first
-            .or(self.merged.first())
+        let open = self.issues.first().copied();
+        let closed = self.closed_issues.first().map(|issue| issue.number);
+        let issue = open.into_iter().chain(closed).min();
+        issue
+            .or(self.prs.first().copied())
+            .or(self.merged.first().copied())
             .expect("a unit has at least one part")
     }
 
     /// The numbers of all its parts.
     pub fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
-        self.issues
-            .iter()
-            .chain(&self.prs)
-            .chain(&self.merged)
-            .copied()
+        let closed = self.closed_issues.iter().map(|issue| issue.number);
+        let pulls = self.prs.iter().chain(&self.merged).copied();
+        self.issues.iter().copied().chain(closed).chain(pulls)
     }
 }
 
 /// Groups the open pull requests `prs`, drafts included, the open `issues` and the pull
-/// requests `merged` lately into units, ordered by key. An issue is joined to the pull
-/// requests its closing references (`Issue::fixes`) and `links` name, and a merged pull
-/// request to the issues it closes. Whatever is joined is one unit: an issue with two pull
-/// requests, or a pull request with the two issues it closes. A link counts while its pull
-/// request is open or merged lately, and its issue is open or named by a merged one.
+/// requests `merged` lately into units, ordered by key. A pull request is joined to the
+/// issues its closing references name (`Pr::closes`, `MergedPr::closes` and
+/// `Issue::fixes`) and to the issues `links` name. Whatever is joined is one unit: an issue
+/// with two pull requests, or a pull request with the two issues it closes. An issue that
+/// is not in `issues` counts as closed, so read the open issues first.
+///
+/// A link counts while its pull request is open or merged lately, and its issue is open,
+/// named by a closing reference, or in `linked`: the issues [`links_to_read`] asks for,
+/// read with [`crate::github::fetch_issue_refs`]. A link to a number that names no issue
+/// does nothing.
 pub fn units(
     prs: &[Pr],
     issues: &[Issue],
     merged: &[MergedPr],
     links: &BTreeMap<u64, BTreeSet<u64>>,
+    linked: &[IssueRef],
     join_stacks: bool,
 ) -> Vec<Unit> {
     let open: HashSet<u64> = prs.iter().map(|pr| pr.number).collect();
+    let open_issues: HashSet<u64> = issues.iter().map(|issue| issue.number).collect();
     // A pull request merged between two reads can be in both. The open one counts until
     // the next read.
     let merged: Vec<&MergedPr> = merged
@@ -120,21 +133,36 @@ pub fn units(
             None
         }
     };
+    // The title of every issue a closing reference or `linked` names, which may be closed.
+    let mut titles: HashMap<u64, &str> = HashMap::new();
+    let named = prs.iter().flat_map(|pr| &pr.closes);
+    let named = named.chain(merged.iter().flat_map(|pr| &pr.closes));
+    for issue in named.chain(linked) {
+        titles.entry(issue.number).or_insert(&issue.title);
+    }
 
     let mut parts: BTreeSet<Part> = BTreeSet::new();
     parts.extend(prs.iter().map(|pr| Part::Pr(pr.number)));
+    parts.extend(merged.iter().map(|pr| Part::Merged(pr.number)));
     parts.extend(issues.iter().map(|issue| Part::Issue(issue.number)));
     let mut groups = Groups::default();
-    for pr in &merged {
-        parts.insert(Part::Merged(pr.number));
+    let mut join = |pr: Part, issue: u64| {
+        parts.insert(Part::Issue(issue));
+        groups.join(pr, Part::Issue(issue));
+    };
+    for pr in prs {
         for issue in &pr.closes {
-            parts.insert(Part::Issue(issue.number));
-            groups.join(Part::Merged(pr.number), Part::Issue(issue.number));
+            join(Part::Pr(pr.number), issue.number);
+        }
+    }
+    for pr in &merged {
+        for issue in &pr.closes {
+            join(Part::Merged(pr.number), issue.number);
         }
     }
     for issue in issues {
         for pr in issue.fixes.iter().filter_map(|number| pr_part(*number)) {
-            groups.join(Part::Issue(issue.number), pr);
+            join(pr, issue.number);
         }
     }
     for (pr, linked) in links {
@@ -142,8 +170,8 @@ pub fn units(
             continue;
         };
         for issue in linked {
-            if parts.contains(&Part::Issue(*issue)) {
-                groups.join(pr, Part::Issue(*issue));
+            if open_issues.contains(issue) || titles.contains_key(issue) {
+                join(pr, *issue);
             }
         }
     }
@@ -161,11 +189,17 @@ pub fn units(
     for part in parts {
         let unit = units.entry(groups.find(part)).or_insert_with(|| Unit {
             issues: Vec::new(),
+            closed_issues: Vec::new(),
             prs: Vec::new(),
             merged: Vec::new(),
         });
         match part {
-            Part::Issue(number) => unit.issues.push(number),
+            Part::Issue(number) if open_issues.contains(&number) => unit.issues.push(number),
+            // Every closed issue came from a closing reference or `linked`, with its title.
+            Part::Issue(number) => unit.closed_issues.push(IssueRef {
+                number,
+                title: titles[&number].to_owned(),
+            }),
             Part::Pr(number) => unit.prs.push(number),
             Part::Merged(number) => unit.merged.push(number),
         }
@@ -173,6 +207,38 @@ pub fn units(
     let mut units: Vec<Unit> = units.into_values().collect();
     units.sort_by_key(Unit::key);
     units
+}
+
+/// The issues that `links` name and [`units`] has no title for, to read with
+/// [`crate::github::fetch_issue_refs`] and pass to it as `linked`. They are neither open
+/// nor named by a closing reference: issues that closed after they were linked, or numbers
+/// that name no issue. Only the links of pull requests that are open or merged lately
+/// count, and a number that names one of those pull requests is left out. Empty when there
+/// is nothing to read.
+pub fn links_to_read(
+    prs: &[Pr],
+    issues: &[Issue],
+    merged: &[MergedPr],
+    links: &BTreeMap<u64, BTreeSet<u64>>,
+) -> Vec<u64> {
+    let pulls: HashSet<u64> = prs
+        .iter()
+        .map(|pr| pr.number)
+        .chain(merged.iter().map(|pr| pr.number))
+        .collect();
+    let named = prs.iter().flat_map(|pr| &pr.closes);
+    let named = named.chain(merged.iter().flat_map(|pr| &pr.closes));
+    let mut known: HashSet<u64> = issues.iter().map(|issue| issue.number).collect();
+    known.extend(named.map(|issue| issue.number));
+    known.extend(&pulls);
+    let wanted: BTreeSet<u64> = links
+        .iter()
+        .filter(|(pr, _)| pulls.contains(pr))
+        .flat_map(|(_, linked)| linked)
+        .filter(|issue| !known.contains(issue))
+        .copied()
+        .collect();
+    wanted.into_iter().collect()
 }
 
 /// Joins each pull request that is in no unit with an issue to the unit of its stack, when
@@ -316,6 +382,14 @@ mod tests {
             checks: None,
             comments: Vec::new(),
             threads: Threads::default(),
+            closes: Vec::new(),
+        }
+    }
+
+    fn closing(number: u64, closes: &[u64]) -> Pr {
+        Pr {
+            closes: refs(closes),
+            ..pr(number)
         }
     }
 
@@ -356,26 +430,39 @@ mod tests {
             base: "main".into(),
             head: format!("branch-{number}"),
             is_fork: false,
-            closes: closes
-                .iter()
-                .map(|number| IssueRef {
-                    number: *number,
-                    title: format!("Issue {number}"),
-                })
-                .collect(),
+            closes: refs(closes),
         }
+    }
+
+    fn refs(numbers: &[u64]) -> Vec<IssueRef> {
+        numbers
+            .iter()
+            .map(|number| IssueRef {
+                number: *number,
+                title: format!("Issue {number}"),
+            })
+            .collect()
     }
 
     fn unit(issues: &[u64], prs: &[u64], merged: &[u64]) -> Unit {
         Unit {
             issues: issues.to_vec(),
+            closed_issues: Vec::new(),
             prs: prs.to_vec(),
             merged: merged.to_vec(),
         }
     }
 
+    /// A unit whose issues are closed.
+    fn done(closed: &[u64], prs: &[u64], merged: &[u64]) -> Unit {
+        Unit {
+            closed_issues: refs(closed),
+            ..unit(&[], prs, merged)
+        }
+    }
+
     fn group(prs: &[Pr], issues: &[Issue], join_stacks: bool) -> Vec<Unit> {
-        units(prs, issues, &[], &BTreeMap::new(), join_stacks)
+        units(prs, issues, &[], &BTreeMap::new(), &[], join_stacks)
     }
 
     #[test]
@@ -421,6 +508,7 @@ mod tests {
             &[issue(95, &[]), issue(96, &[])],
             &[],
             &links,
+            &[],
             false,
         );
         assert_eq!(
@@ -441,17 +529,42 @@ mod tests {
             &[issue(95, &[104])],
             &[merged(90, &[86]), merged(91, &[95]), merged(92, &[])],
             &BTreeMap::new(),
+            &[],
             false,
         );
         assert_eq!(
             units,
             [
-                unit(&[86], &[], &[90]),
+                done(&[86], &[], &[90]),
                 unit(&[], &[], &[92]),
                 unit(&[95], &[104], &[91]),
             ],
-            "by key"
+            "by key, with #95 still open"
         );
+        assert_eq!(units[0].closed_issues[0].title, "Issue 86");
+    }
+
+    #[test]
+    fn an_open_pull_request_keeps_the_issue_another_one_closed() {
+        // #104 and #105 both say "Closes #95".
+        let before = group(
+            &[closing(104, &[95]), closing(105, &[95])],
+            &[issue(95, &[104, 105])],
+            false,
+        );
+        assert_eq!(before, [unit(&[95], &[104, 105], &[])]);
+        // #104 merged, and GitHub closed #95.
+        let after = units(
+            &[closing(105, &[95])],
+            &[],
+            &[merged(104, &[95])],
+            &BTreeMap::new(),
+            &[],
+            false,
+        );
+        assert_eq!(after, [done(&[95], &[105], &[104])]);
+        assert_eq!(after[0].key(), 95);
+        assert_eq!(moves([95], &after), [], "the key stays");
     }
 
     #[test]
@@ -507,19 +620,55 @@ mod tests {
     }
 
     #[test]
-    fn a_merged_pull_request_joins_the_stack_it_merged_into() {
-        let timings = MergedPr {
+    fn a_merge_into_a_stack_leaves_the_issue_open_and_joins_the_stack() {
+        // #108 said "Closes #88" and merged into #107's branch, not the default one, so
+        // #88 is still open. A merged pull request is not among an issue's `fixes`.
+        let stage_2 = MergedPr {
             base: "branch-107".into(),
-            ..merged(98, &[])
+            ..merged(108, &[88])
         };
-        let units = units(
-            &[pr(107)],
-            &[issue(88, &[107])],
-            &[timings],
-            &BTreeMap::new(),
-            true,
+        let group = |join_stacks| {
+            let merged = [stage_2.clone()];
+            units(
+                &[pr(107)],
+                &[issue(88, &[])],
+                &merged,
+                &BTreeMap::new(),
+                &[],
+                join_stacks,
+            )
+        };
+        assert_eq!(
+            group(false),
+            [unit(&[88], &[], &[108]), unit(&[], &[107], &[])]
         );
-        assert_eq!(units, [unit(&[88], &[107], &[98])]);
+        assert_eq!(group(true), [unit(&[88], &[107], &[108])]);
+    }
+
+    #[test]
+    fn a_link_keeps_an_issue_that_closed() {
+        // #95 closed after it was linked. #120 names nothing, and #104 is a pull request.
+        let links = BTreeMap::from([
+            (110, BTreeSet::from([95, 104, 120])),
+            (130, BTreeSet::from([96])),
+        ]);
+        let prs = [pr(104), pr(110)];
+        assert_eq!(
+            links_to_read(&prs, &[], &[], &links),
+            [95, 120],
+            "#130 is not open"
+        );
+        let units = |linked: &[IssueRef]| super::units(&prs, &[], &[], &links, linked, false);
+        assert_eq!(
+            units(&[]),
+            [unit(&[], &[104], &[]), unit(&[], &[110], &[])],
+            "nothing is known of #95 yet"
+        );
+        // What `fetch_issue_refs` gives for 95 and 120.
+        assert_eq!(
+            units(&refs(&[95])),
+            [done(&[95], &[110], &[]), unit(&[], &[104], &[])]
+        );
     }
 
     #[test]

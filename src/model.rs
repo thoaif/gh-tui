@@ -43,6 +43,9 @@ pub struct Pr {
     /// The latest comments on the pull request itself, oldest first.
     pub comments: Vec<Comment>,
     pub threads: Threads,
+    /// The issues of this repository its closing references name, open or closed. GitHub
+    /// closes the open ones when it merges into the default branch.
+    pub closes: Vec<IssueRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,11 +194,11 @@ pub struct MergedPr {
     pub head: String,
     /// The head branch is in a fork, so its name says nothing about branches here.
     pub is_fork: bool,
-    /// The issues of this repository it closes by its closing references.
+    /// The issues of this repository its closing references name.
     pub closes: Vec<IssueRef>,
 }
 
-/// An issue a pull request names, which may be closed.
+/// An issue that a pull request or a link names, which may be closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssueRef {
     pub number: u64,
