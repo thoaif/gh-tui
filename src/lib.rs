@@ -5,6 +5,7 @@
 //! a person or an agent found by reading. [`plugins`] runs the programs that add keys and
 //! marks. [`ui`] is the only module that draws.
 
+pub mod computed;
 pub mod config;
 pub mod fields;
 pub mod filter;

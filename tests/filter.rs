@@ -6,7 +6,7 @@ use gh_tui::filter::Query;
 use gh_tui::github;
 use gh_tui::model::{Issues, Snapshot};
 use gh_tui::records::Records;
-use gh_tui::rules::{self, IssueRow, Row};
+use gh_tui::rules::{self, IssueRow, RepoRules, Row};
 use gh_tui::ui::App;
 use jiff::Timestamp;
 use ratatui::Terminal;
@@ -108,7 +108,7 @@ impl Drop for Screen {
 fn listed(query: &str) -> Vec<u64> {
     let snapshot = pulls();
     let prs: Vec<Row> = rules::rows(&snapshot, &Config::default().rules("acme/rocket"));
-    let issues: Vec<IssueRow> = rules::issue_rows(&issues(), now(), 30);
+    let issues: Vec<IssueRow> = rules::issue_rows(&issues(), &RepoRules::default(), now(), 30);
     let query = Query::new(query, &Registry::new([])).unwrap_or_else(|e| panic!("{e}"));
     let records = Records::default();
     let cx = Context {

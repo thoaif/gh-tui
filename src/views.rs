@@ -11,6 +11,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
+use crate::computed::Computed;
 use crate::config::Config;
 use crate::fields::{Kind, Registry, Type};
 use crate::filter::{self, Query};
@@ -145,8 +146,10 @@ pub fn check(config: &Config) -> Result<()> {
     let repos = std::iter::once(None).chain(config.repo.keys().map(|repo| Some(repo.as_str())));
     for repo in repos {
         let stored = stored_fields(config, repo)?;
+        let computed = Computed::new(config, repo);
         for entry in merged(config, repo) {
-            check_def(&entry.def, &stored).with_context(|| format!("in {}", entry.from))?;
+            check_def(&entry.def, &stored, &computed)
+                .with_context(|| format!("in {}", entry.from))?;
         }
     }
     Ok(())
@@ -230,9 +233,9 @@ fn shows_prs(filter: &str) -> bool {
 #[serde(deny_unknown_fields)]
 struct Defaults {
     view: Defs,
-    /// The fields gh-tui ships, which [`stored::fields`] reads.
+    /// The fields gh-tui ships, which `stored` and `computed` read.
     #[serde(rename = "field")]
-    _fields: serde::de::IgnoredAny,
+    _field: serde::de::IgnoredAny,
 }
 
 fn defaults() -> Defs {
@@ -241,8 +244,10 @@ fn defaults() -> Defs {
         .view
 }
 
-fn check_def(def: &Def, stored: &[StoredField]) -> Result<()> {
-    let registry = registry(def).with_stored(stored);
+fn check_def(def: &Def, stored: &[StoredField], computed: &Computed) -> Result<()> {
+    let registry = registry(def)
+        .with_stored(stored)
+        .with_computed(computed.fields());
     let query = |what: &str, text: &str| {
         Query::new(text, &registry).map_err(|e| anyhow!("{what}: {}", e.show(text)))
     };
@@ -440,7 +445,7 @@ mod tests {
         let prs = rules::rows(&snapshot, &everything);
         let pages = include_str!("../tests/fixtures/issues.json");
         let issues = github::parse_issues("acme/rocket", pages, now).unwrap();
-        let issues = rules::issue_rows(&issues, now, 30);
+        let issues = rules::issue_rows(&issues, &everything, now, 30);
         let views = views(config, "acme/rocket");
         let query = Query::new(&view(&views, name).filter, &Registry::new([])).unwrap();
         let records = Records::default();

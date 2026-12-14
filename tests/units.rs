@@ -74,7 +74,7 @@ impl Fixtures {
         Self {
             units,
             prs: units::rows(&snapshot, &RepoRules::default()),
-            issues: rules::issue_rows(&issues, now(), 30),
+            issues: rules::issue_rows(&issues, &RepoRules::default(), now(), 30),
             merged: all_merged,
             viewer: snapshot.viewer,
             registry: Registry::new([]).with_stored(&stored),

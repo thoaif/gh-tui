@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
+use crate::computed::Computed;
 use crate::rules::RepoRules;
 use crate::stored::{self, FieldConfig};
 use crate::units::UnitSettings;
@@ -128,13 +129,21 @@ impl Config {
         }
     }
 
-    /// The rules for `repo`. GitHub names ignore letter case.
     pub fn rules(&self, repo: &str) -> RepoRules {
+        let mut rules = self
+            .written(repo)
+            .map(|(_, rules)| rules.clone())
+            .unwrap_or_default();
+        rules.computed = Computed::new(self, Some(repo));
+        rules
+    }
+
+    /// GitHub names ignore letter case.
+    pub fn written(&self, repo: &str) -> Option<(&str, &RepoRules)> {
         self.repo
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(repo))
-            .map(|(_, rules)| rules.clone())
-            .unwrap_or_default()
+            .map(|(name, rules)| (name.as_str(), rules))
     }
 }
 

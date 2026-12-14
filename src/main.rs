@@ -11,7 +11,7 @@ use gh_tui::fields::{self, Context, Item, Registry};
 use gh_tui::filter::Query;
 use gh_tui::github;
 use gh_tui::records::{self, FieldValue, Kind, Record, Records, Standing, basis, issue_basis};
-use gh_tui::rules::{self, IssueRow, IssueStatus, Row, Status};
+use gh_tui::rules::{self, IssueRow, IssueStatus, RepoRules, Row, Status};
 use gh_tui::stored::{self, Setting};
 use gh_tui::units::{self, Parts};
 
@@ -120,6 +120,15 @@ enum Cmd {
         /// Mark it unread again.
         #[arg(long, group = "state")]
         unread: bool,
+    },
+    /// Say why a pull request or an issue has its status: each rule in order, whether it
+    /// matches, and the first condition of each that fails.
+    Explain {
+        /// The pull request's or the issue's number.
+        number: u64,
+        /// Explain another field worked out by rules.
+        #[arg(long, value_name = "KEY", default_value = "status")]
+        field: String,
     },
     /// Link a pull request by hand to an issue it works on but does not close, so that
     /// they are one unit of work. Does not use the network.
@@ -248,6 +257,10 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some(Cmd::Explain { number, field }) => {
+            let config = Config::load(cli.config.as_deref())?;
+            explain(&repo, &config, number, &field)
+        }
         Some(Cmd::Link { pr, issue, remove }) => {
             let path = records::path(&repo)?;
             if remove {
@@ -302,12 +315,17 @@ fn reads(issues: bool, query: Option<&Query>) -> Reads {
 
 /// The fields a filter of `list` can read: the built-in ones and the repository's own.
 /// `list` runs no plugins.
-fn registry(config: &Config, repo: &str) -> Result<Registry> {
-    Ok(Registry::new([]).with_stored(&stored::fields(config, repo)?))
+fn registry(config: &Config, rules: &RepoRules, repo: &str) -> Result<Registry> {
+    let registry = Registry::new([]).with_stored(&stored::fields(config, repo)?);
+    Ok(registry.with_computed(rules.computed.fields()))
 }
 
 fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
-    let registry = registry(config, repo)?;
+    let rules = config.rules(repo);
+    for problem in rules.computed.problems() {
+        eprintln!("{problem}");
+    }
+    let registry = registry(config, &rules, repo)?;
     let query = listed
         .filter
         .map(|text| Query::new(text, &registry).map_err(|e| anyhow!("{}", e.show(text))))
@@ -329,7 +347,7 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
     let mut prs = None;
     if read_prs {
         let snapshot = github::fetch(repo)?;
-        let rows = rules::rows(&snapshot, &config.rules(repo));
+        let rows = rules::rows(&snapshot, &rules);
         let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
         let statuses: Vec<(u64, &str)> = rows
             .iter()
@@ -349,7 +367,7 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
             bail!("{repo} has issues turned off on GitHub");
         }
         if read.enabled {
-            let rows = rules::issue_rows(&read, Timestamp::now(), config.quiet_days);
+            let rows = rules::issue_rows(&read, &rules, Timestamp::now(), config.quiet_days);
             let open: Vec<u64> = rows.iter().map(|row| row.issue.number).collect();
             let statuses: Vec<(u64, &str)> = rows
                 .iter()
@@ -425,6 +443,45 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
     Ok(())
 }
 
+fn explain(repo: &str, config: &Config, number: u64, key: &str) -> Result<()> {
+    let rules = config.rules(repo);
+    if rules.computed.get(key).is_none() {
+        let keys: Vec<&str> = rules
+            .computed
+            .fields()
+            .iter()
+            .map(|field| field.key.as_str())
+            .collect();
+        bail!(
+            "`{key}` is not worked out by rules. The fields that are: {}",
+            keys.join(", ")
+        );
+    }
+    let snapshot = github::fetch(repo)?;
+    let every = RepoRules {
+        include_drafts: true,
+        skip_bases: Vec::new(),
+        ..rules.clone()
+    };
+    let rows = rules::rows(&snapshot, &every);
+    let explained = match rows.iter().find(|row| row.pr.number == number) {
+        Some(row) => rules
+            .computed
+            .explain(key, Item::Pr(row), snapshot.fetched_at),
+        None => {
+            let issues = github::fetch_issues(repo)?;
+            let now = Timestamp::now();
+            let rows = rules::issue_rows(&issues, &rules, now, config.quiet_days);
+            let Some(row) = rows.iter().find(|row| row.issue.number == number) else {
+                bail!("#{number} is not an open pull request or issue in {repo}");
+            };
+            rules.computed.explain(key, Item::Issue(row), now)
+        }
+    };
+    print!("{}", explained.unwrap_or_default());
+    Ok(())
+}
+
 fn list_units(repo: &str, config: &Config, query: Option<&Query>) -> Result<()> {
     let snapshot = github::fetch(repo)?;
     let issues = github::fetch_issues(repo)?;
@@ -445,8 +502,9 @@ fn list_units(repo: &str, config: &Config, query: Option<&Query>) -> Result<()> 
         &linked,
         join_stacks,
     );
-    let prs = units::rows(&snapshot, &config.rules(repo));
-    let issue_rows = rules::issue_rows(&issues, Timestamp::now(), config.quiet_days);
+    let rules = config.rules(repo);
+    let prs = units::rows(&snapshot, &rules);
+    let issue_rows = rules::issue_rows(&issues, &rules, Timestamp::now(), config.quiet_days);
     let cx = Context {
         viewer: &snapshot.viewer,
         now: Timestamp::now(),
@@ -767,7 +825,7 @@ mod tests {
             records: &records,
             marks: Vec::new(),
         };
-        let rocket = registry(&config, "acme/rocket").unwrap();
+        let rocket = registry(&config, &config.rules("acme/rocket"), "acme/rocket").unwrap();
         let query = Query::new("is:pr effort:>=3", &rocket).unwrap();
         let passing: Vec<u64> = rows
             .iter()
@@ -776,7 +834,7 @@ mod tests {
             .collect();
         assert_eq!(passing, [101, 103]);
         assert!(Query::new("area:ui", &rocket).is_ok());
-        let other = registry(&config, "acme/other").unwrap();
+        let other = registry(&config, &config.rules("acme/other"), "acme/other").unwrap();
         let error = Query::new("area:ui", &other).unwrap_err();
         assert!(error.message.starts_with("area is not a field."), "{error}");
     }
@@ -817,7 +875,7 @@ mod tests {
         let rows = rules::rows(&snapshot, &Default::default());
         let pages = include_str!("../tests/fixtures/issues.json");
         let issues = github::parse_issues("acme/rocket", pages, now).unwrap();
-        let issue_rows = rules::issue_rows(&issues, now, 30);
+        let issue_rows = rules::issue_rows(&issues, &RepoRules::default(), now, 30);
         let mut records = Records::default();
         let value = |v: &str, basis: String| FieldValue {
             v: v.into(),
