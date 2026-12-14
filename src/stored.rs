@@ -21,6 +21,9 @@ use crate::records::{FieldValue, is_issue_basis};
 
 const COMPUTED: [&str; 1] = ["status"];
 
+/// Words a filter reads before a field's key: `has:pr`, `pr.draft`, `all:pr.draft:no`.
+const RESERVED: [&str; 4] = ["pr", "issue", "merged", "all"];
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FieldConfig {
@@ -290,6 +293,11 @@ fn check_key(key: &str) -> Result<(), String> {
             "`{key}` is not a field key: use a-z, 0-9 and _, starting with a letter"
         ));
     }
+    if RESERVED.contains(&key) {
+        return Err(format!(
+            "a filter reads `{key}` as a part of a unit or as all:, so yours needs another key"
+        ));
+    }
     if Registry::new([]).get(key).is_some() {
         return Err(format!(
             "gh-tui has a field `{key}` already, so yours needs another key"
@@ -313,8 +321,21 @@ pub fn tables<'de, D: Deserializer<'de>>(
 pub fn fields(config: &Config, repo: &str) -> Result<Vec<StoredField>> {
     let mut tables = config.field.clone();
     tables.extend(config.rules(repo).field);
-    tables
-        .iter()
+    defined(tables)
+}
+
+/// The fields `tables` define, and the ones gh-tui ships in `defaults.toml` whose keys
+/// they leave out.
+pub fn defined(tables: BTreeMap<String, FieldConfig>) -> Result<Vec<StoredField>> {
+    #[derive(Deserialize)]
+    struct Defaults {
+        field: BTreeMap<String, FieldConfig>,
+    }
+    let mut all = toml::from_str::<Defaults>(include_str!("defaults.toml"))
+        .expect("the tests load defaults.toml")
+        .field;
+    all.extend(tables);
+    all.iter()
         .map(|(key, table)| table.stored(key).map_err(|e| anyhow!("field `{key}`: {e}")))
         .collect()
 }
@@ -636,6 +657,26 @@ mod tests {
     }
 
     #[test]
+    fn gh_tui_ships_started_and_a_field_of_yours_replaces_it() {
+        let shipped = super::fields(&Config::default(), "a/b").unwrap();
+        assert_eq!(shipped.len(), 1);
+        let started = &shipped[0];
+        assert_eq!(
+            (
+                started.key.as_str(),
+                &started.ty,
+                started.only,
+                started.until
+            ),
+            ("started", &Type::YesNo, Some(Kind::Issue), Until::Never)
+        );
+        let config = config("[field.started]\ntype = \"text\"").unwrap();
+        let yours = super::fields(&config, "a/b").unwrap();
+        assert_eq!((yours.len(), &yours[0].ty), (1, &Type::Text));
+        assert_eq!(yours[0].only, None, "nothing of the shipped one stays");
+    }
+
+    #[test]
     fn a_field_the_config_gets_wrong_is_an_error_that_says_what() {
         let cases = [
             (
@@ -678,6 +719,11 @@ mod tests {
                 "gh-tui has a field `status` already",
             ),
             ("[field.label]\ntype = \"tags\"", "a field `label` already"),
+            (
+                "[field.merged]\ntype = \"yes/no\"",
+                "a filter reads `merged` as a part of a unit",
+            ),
+            ("[field.all]\ntype = \"text\"", "reads `all` as a part"),
             (
                 "[field.x]\ntype = \"text\"\nuntil = \"rules\"",
                 "`rules` needs a field",

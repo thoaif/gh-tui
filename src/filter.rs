@@ -15,6 +15,10 @@
 //!   `is:read` whether it changed since you read it. Any other `is:NAME` asks whether the
 //!   yes/no field NAME says yes, as in `is:quiet`.
 //! - `has:FIELD` and `no:FIELD` ask whether a field has a value.
+//! - On a unit, `issue.`, `pr.` and `merged.` in front of a field reach its open issues, its
+//!   open pull requests and those merged lately: `pr.draft:no` holds when one of them is no
+//!   draft. `all:pr.draft:no` holds when there is one and none is. `has:pr` and `no:issue`
+//!   ask whether it has such parts.
 //! - A value in quotes can hold spaces, commas and colons. Out of quotes, `@me` is the
 //!   login gh-tui is signed in as, and `7d` can be a time before now.
 //! - Any other word, or words in quotes, search the title, the author, the number and the
@@ -29,7 +33,7 @@ use std::ops::Range;
 use jiff::SignedDuration;
 use unicode_width::UnicodeWidthStr;
 
-use crate::fields::{Context, Field, Item, Kind, Registry, Type, Value};
+use crate::fields::{Context, Field, Item, Kind, Part, Registry, Type, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Filter {
@@ -40,18 +44,26 @@ pub enum Filter {
     Or(Vec<Filter>),
     /// A `-` in front of a term, or `no:`.
     Not(Box<Filter>),
+    /// `all:` in front of a condition on the parts of a unit.
+    Every(Box<Filter>),
     Cond(Cond),
 }
 
 impl Filter {
     pub fn keys(&self) -> Vec<&Key> {
+        self.conds()
+            .into_iter()
+            .filter_map(|cond| cond.test.key())
+            .collect()
+    }
+
+    fn conds(&self) -> Vec<&Cond> {
         match self {
-            Self::And(filters) | Self::Or(filters) => filters.iter().flat_map(Self::keys).collect(),
-            Self::Not(inner) => inner.keys(),
-            Self::Cond(cond) => match &cond.test {
-                Test::Yes(key) | Test::Has(key) | Test::Field(key, _) => vec![key],
-                Test::Kind(_) | Test::Unread(_) | Test::Word(_) => Vec::new(),
-            },
+            Self::And(filters) | Self::Or(filters) => {
+                filters.iter().flat_map(Self::conds).collect()
+            }
+            Self::Not(inner) | Self::Every(inner) => inner.conds(),
+            Self::Cond(cond) => vec![cond],
         }
     }
 }
@@ -78,11 +90,57 @@ pub enum Test {
     Word(String),
 }
 
+impl Test {
+    pub fn key(&self) -> Option<&Key> {
+        match self {
+            Self::Yes(key) | Self::Has(key) | Self::Field(key, _) => Some(key),
+            Self::Kind(_) | Self::Unread(_) | Self::Word(_) => None,
+        }
+    }
+
+    fn with_key(&self, key: Key) -> Self {
+        match self {
+            Self::Yes(_) => Self::Yes(key),
+            Self::Has(_) => Self::Has(key),
+            Self::Field(_, operand) => Self::Field(key, operand.clone()),
+            other => other.clone(),
+        }
+    }
+}
+
 /// The name of a field as written. The evaluator looks it up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key {
     pub name: String,
     pub span: Range<usize>,
+}
+
+impl Key {
+    /// The kind of part the name starts with, as `pr` in `pr.draft`, and the field after
+    /// the dot. The field is `None` when the name is a kind of part alone, as in `has:pr`.
+    pub fn part(&self) -> Option<(Part, Option<Key>)> {
+        let (prefix, field) = match self.name.split_once('.') {
+            Some((_, "")) => return None,
+            Some((prefix, field)) => (prefix, Some(field)),
+            None => (self.name.as_str(), None),
+        };
+        let part = Part::ALL
+            .into_iter()
+            .find(|part| part.name().eq_ignore_ascii_case(prefix))?;
+        let field = field.map(|field| Key {
+            name: field.to_owned(),
+            span: self.span.end - field.len()..self.span.end,
+        });
+        Some((part, field))
+    }
+
+    /// The name of the field, without a part in front: `draft` for `pr.draft`.
+    pub fn field(&self) -> String {
+        match self.part() {
+            Some((_, Some(field))) => field.name,
+            _ => self.name.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -312,6 +370,9 @@ impl Parser<'_> {
             span: start..colon,
         };
         self.at = colon + 1;
+        if name.eq_ignore_ascii_case("all") {
+            return self.every(&key);
+        }
         let mut operands = vec![self.operand(&key, true)?];
         while self.peek() == Some(',') {
             self.bump();
@@ -342,6 +403,32 @@ impl Parser<'_> {
         } else {
             Filter::Or(alternatives)
         })
+    }
+
+    fn every(&mut self, key: &Key) -> Result<Filter, Error> {
+        let start = self.at;
+        match self.peek() {
+            Some('-') => {
+                return Err(error(
+                    self.char_at(start),
+                    "all: takes a condition with no - in front, as in all:pr.draft:no.",
+                ));
+            }
+            Some(c) if !c.is_whitespace() => {}
+            _ => return Err(error(key.span.start..start, needs_value(&key.name))),
+        }
+        let inner = self.atom()?;
+        match &inner {
+            Filter::Cond(Cond {
+                test: Test::Word(_),
+                span,
+            }) => Err(error(
+                span.clone(),
+                "all: goes before a condition on parts, as in all:pr.draft:no.",
+            )),
+            Filter::Every(_) => Err(error(start..start + 3, "One all: is enough.")),
+            _ => Ok(Filter::Every(Box::new(inner))),
+        }
     }
 
     /// `first` is false for a value after a comma.
@@ -487,6 +574,7 @@ fn needs_value(name: &str) -> String {
         "has" | "no" => {
             format!("{name}: needs a field name right after the colon, as in {name}:labels.")
         }
+        "all" => format!("{name}: needs a condition right after the colon, as in all:pr.draft:no."),
         _ => format!("{name}: needs a value right after the colon, with no space."),
     }
 }
@@ -504,6 +592,13 @@ enum Node {
     Any(Vec<Node>),
     Not(Box<Node>),
     Check(Check),
+    /// A condition on the parts of a unit of one kind. It holds when one of them passes it,
+    /// or with `every`, when there is one and each passes it.
+    Parts {
+        part: Part,
+        every: bool,
+        node: Box<Node>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -535,7 +630,7 @@ impl Query {
 
     pub fn compile(filter: &Filter, registry: &Registry) -> Result<Self, Error> {
         Ok(Self {
-            root: node(filter, registry)?,
+            root: node(filter, registry, None)?,
         })
     }
 
@@ -559,6 +654,14 @@ impl Node {
             Self::Any(nodes) => nodes.iter().any(|node| node.matches(item, cx)),
             Self::Not(node) => !node.matches(item, cx),
             Self::Check(check) => check.matches(item, cx),
+            Self::Parts { part, every, node } => {
+                let parts = item.parts(*part);
+                if *every {
+                    !parts.is_empty() && parts.iter().all(|&part| node.matches(part, cx))
+                } else {
+                    parts.iter().any(|&part| node.matches(part, cx))
+                }
+            }
         }
     }
 
@@ -581,13 +684,14 @@ impl Node {
             Self::Not(node) => node.kind_decides(kind).map(|passes| !passes),
             Self::Check(Check::Kind(wanted)) => Some(*wanted == kind),
             Self::Check(_) => None,
+            Self::Parts { .. } => (kind != Kind::Unit).then_some(false),
         }
     }
 
     fn names_me(&self) -> bool {
         match self {
             Self::All(nodes) | Self::Any(nodes) => nodes.iter().any(Self::names_me),
-            Self::Not(node) => node.names_me(),
+            Self::Not(node) | Self::Parts { node, .. } => node.names_me(),
             Self::Check(check) => matches!(check, Check::Field(_, Want::Me)),
         }
     }
@@ -597,18 +701,34 @@ impl Check {
     fn matches(&self, item: Item, cx: &Context) -> bool {
         match self {
             Self::Kind(kind) => item.kind() == *kind,
-            Self::Unread(unread) => cx.records.is_unread(item.number()) == *unread,
+            Self::Unread(unread) => is_unread(item, cx) == *unread,
             Self::Has(field) => field.value(item, cx).is_some(),
             Self::Field(field, want) => field
                 .value(item, cx)
                 .is_some_and(|value| want.holds(&value, cx)),
-            Self::Word(word, fields) => fields.iter().any(|field| {
-                field
-                    .value(item, cx)
-                    .is_some_and(|value| has_word(&value, word))
-            }),
+            Self::Word(word, fields) => {
+                let found = |item| {
+                    fields.iter().any(|field| {
+                        field
+                            .value(item, cx)
+                            .is_some_and(|value| has_word(&value, word))
+                    })
+                };
+                found(item) || all_parts(item).any(found)
+            }
         }
     }
+}
+
+fn is_unread(item: Item, cx: &Context) -> bool {
+    match item {
+        Item::Unit(_) => all_parts(item).any(|part| cx.records.is_unread(part.number())),
+        _ => cx.records.is_unread(item.number()),
+    }
+}
+
+fn all_parts<'a>(item: Item<'a>) -> impl Iterator<Item = Item<'a>> {
+    Part::ALL.into_iter().flat_map(move |part| item.parts(part))
 }
 
 impl Want {
@@ -661,19 +781,76 @@ fn has_word(value: &Value, word: &str) -> bool {
     }
 }
 
-fn node(filter: &Filter, registry: &Registry) -> Result<Node, Error> {
+/// `within` is the kind of part an `all:` around the filter asks about, whose prefix the
+/// filter's fields then name.
+fn node(filter: &Filter, registry: &Registry, within: Option<Part>) -> Result<Node, Error> {
     let nodes = |filters: &[Filter]| {
         filters
             .iter()
-            .map(|filter| node(filter, registry))
+            .map(|filter| node(filter, registry, within))
             .collect::<Result<Vec<_>, _>>()
     };
     Ok(match filter {
         Filter::And(terms) => Node::All(nodes(terms)?),
         Filter::Or(values) => Node::Any(nodes(values)?),
-        Filter::Not(inner) => Node::Not(Box::new(node(inner, registry)?)),
-        Filter::Cond(cond) => Node::Check(check(&cond.test, registry)?),
+        Filter::Not(inner) => Node::Not(Box::new(node(inner, registry, within)?)),
+        Filter::Every(inner) => {
+            let part = part_asked(inner)?;
+            Node::Parts {
+                part,
+                every: true,
+                node: Box::new(node(inner, registry, Some(part))?),
+            }
+        }
+        Filter::Cond(cond) => match cond.test.key().and_then(Key::part) {
+            Some((_, Some(field))) if within.is_some() => {
+                Node::Check(check(&cond.test.with_key(field), registry)?)
+            }
+            Some((part, field)) if field.is_some() || matches!(cond.test, Test::Has(_)) => {
+                let node = match field {
+                    Some(field) => Node::Check(check(&cond.test.with_key(field), registry)?),
+                    // `has:pr`: one of its pull requests passes a condition that every
+                    // item passes.
+                    None => Node::All(Vec::new()),
+                };
+                Node::Parts {
+                    part,
+                    every: false,
+                    node: Box::new(node),
+                }
+            }
+            _ => Node::Check(check(&cond.test, registry)?),
+        },
     })
+}
+
+/// The kind of part that `all:` in front of `inner` asks about. Each condition of `inner`
+/// has to be on a field of that kind of part.
+fn part_asked(inner: &Filter) -> Result<Part, Error> {
+    let mut asked: Option<(Part, &Key)> = None;
+    for cond in inner.conds() {
+        let key = cond.test.key();
+        let Some((part, Some(_))) = key.and_then(Key::part) else {
+            let span = key.map_or(&cond.span, |key| &key.span);
+            return Err(error(
+                span.clone(),
+                "all: goes before a condition on parts, as in all:pr.draft:no.",
+            ));
+        };
+        let key = key.expect("a part comes from a key");
+        match asked {
+            Some((first, named)) if first != part => {
+                let message = format!(
+                    "all: asks about one kind of part, and {} and {} name two.",
+                    named.name, key.name
+                );
+                return Err(error(key.span.clone(), message));
+            }
+            Some(_) => {}
+            None => asked = Some((part, key)),
+        }
+    }
+    Ok(asked.expect("all: takes a condition").0)
 }
 
 fn check(test: &Test, registry: &Registry) -> Result<Check, Error> {
@@ -809,6 +986,7 @@ mod tests {
                 Filter::And(terms) => all(terms, " & "),
                 Filter::Or(values) => format!("({})", all(values, " | ")),
                 Filter::Not(inner) => format!("-{}", show(inner)),
+                Filter::Every(inner) => format!("all:{}", show(inner)),
                 Filter::Cond(cond) => match &cond.test {
                     Test::Kind(kind) => format!("kind:{kind:?}"),
                     Test::Unread(unread) => format!("unread:{unread}"),
@@ -836,7 +1014,7 @@ mod tests {
                         walk(filter, query, out);
                     }
                 }
-                Filter::Not(inner) => walk(inner, query, out),
+                Filter::Not(inner) | Filter::Every(inner) => walk(inner, query, out),
                 Filter::Cond(cond) => {
                     out.push(&query[cond.span.clone()]);
                     match &cond.test {
@@ -945,6 +1123,79 @@ mod tests {
         assert_eq!(tree("no:effort"), "-has:effort");
         assert_eq!(tree("has:plugin.ci-status"), "has:plugin.ci-status");
         assert_eq!(spans("no:effort"), ["no:effort", "effort"]);
+    }
+
+    #[test]
+    fn a_part_of_a_unit_is_a_name_with_a_dot() {
+        assert_eq!(tree("pr.draft:no"), "pr.draft:no");
+        assert_eq!(tree("has:pr no:issue"), "has:pr & -has:issue");
+        assert_eq!(tree("has:issue.assignees"), "has:issue.assignees");
+        assert_eq!(tree("-is:pr.draft"), "-yes:pr.draft");
+        let Filter::And(terms) = parse("PR.plugin.ci:x").unwrap() else {
+            panic!();
+        };
+        let Filter::Cond(cond) = &terms[0] else {
+            panic!();
+        };
+        let key = cond.test.key().unwrap();
+        let (part, field) = key.part().unwrap();
+        let field = field.unwrap();
+        assert_eq!(
+            (part, field.name.as_str(), field.span),
+            (Part::Pr, "plugin.ci", 3..12)
+        );
+        assert_eq!(key.field(), "plugin.ci");
+        let key = |name: &str| Key {
+            name: name.into(),
+            span: 0..name.len(),
+        };
+        assert_eq!(key("merged").part(), Some((Part::Merged, None)));
+        assert_eq!(key("pr.").part(), None, "a dot with nothing after it");
+        assert_eq!(key("plugin.ci").part(), None);
+        assert_eq!(key("plugin.ci").field(), "plugin.ci");
+    }
+
+    #[test]
+    fn all_goes_before_one_condition_and_its_commas() {
+        assert_eq!(tree("all:pr.draft:no"), "all:pr.draft:no");
+        assert_eq!(
+            tree("all:pr.label:bug,ui"),
+            "all:(pr.label:bug | pr.label:ui)"
+        );
+        assert_eq!(
+            tree("-ALL:has:pr.requested x"),
+            "-all:has:pr.requested & word(x)"
+        );
+        assert_eq!(tree("all:no:issue.assignees"), "all:-has:issue.assignees");
+        assert_eq!(tree("all:is:pr.draft"), "all:yes:pr.draft");
+        assert_eq!(
+            spans("all:pr.title:\"a b\""),
+            ["pr.title:\"a b\"", "pr.title", "\"a b\""]
+        );
+        let keys = parse("all:pr.draft:no").unwrap();
+        let keys: Vec<&str> = keys.keys().iter().map(|key| key.name.as_str()).collect();
+        assert_eq!(keys, ["pr.draft"]);
+    }
+
+    #[test]
+    fn all_needs_a_condition_right_after_it() {
+        let needs = "all: needs a condition right after the colon, as in all:pr.draft:no.";
+        assert_eq!(fails("all:"), ("all:", needs.into()));
+        assert_eq!(fails("is:pr all: pr.draft:no"), ("all:", needs.into()));
+        assert_eq!(
+            fails("all:-pr.draft:yes"),
+            (
+                "-",
+                "all: takes a condition with no - in front, as in all:pr.draft:no.".into()
+            )
+        );
+        let on_parts = "all: goes before a condition on parts, as in all:pr.draft:no.";
+        assert_eq!(fails("all:login"), ("login", on_parts.into()));
+        assert_eq!(fails("all:\"two words\"").0, "\"two words\"");
+        assert_eq!(
+            fails("all:all:pr.draft:no"),
+            ("all", "One all: is enough.".into())
+        );
     }
 
     #[test]
@@ -1357,8 +1608,9 @@ mod tests {
             assert_eq!(passing("is:issue"), [9]);
             assert_eq!(passing("-is:pr"), [9]);
             assert_eq!(passing("is:pr,issue"), [7, 9]);
-            assert_eq!(passing("is:unit"), [0; 0], "no item is a unit yet");
+            assert_eq!(passing("is:unit"), [0; 0], "neither is a unit");
             assert_eq!(passing("kind:issue"), [9]);
+            assert_eq!(passing("kind:unit"), [0; 0]);
         }
 
         #[test]
@@ -1538,6 +1790,62 @@ mod tests {
             assert_eq!(kinds("is:pr,unit"), (true, false));
             assert_eq!(kinds("-is:issue,unit"), (true, false));
             assert_eq!(kinds("-label:bug"), (true, true));
+            assert_eq!(
+                kinds("pr.draft:no"),
+                (false, false),
+                "only a unit has parts"
+            );
+            assert_eq!(kinds("all:pr.draft:no"), (false, false));
+            assert_eq!(kinds("has:pr,issue"), (false, false));
+            assert_eq!(kinds("-has:pr"), (true, true));
+            let unit = Query::new("is:unit pr.draft:no", &registry).unwrap();
+            assert!(unit.can_match(Kind::Unit));
+        }
+
+        #[test]
+        fn a_condition_on_parts_holds_for_units_only() {
+            assert_eq!(
+                passing("pr.author:ann"),
+                [0; 0],
+                "a pull request has no parts"
+            );
+            assert_eq!(passing("has:pr"), [0; 0]);
+            assert_eq!(passing("all:pr.draft:no"), [0; 0], "all: needs a part");
+            assert_eq!(passing("-has:issue.assignees"), [7, 9]);
+            assert_eq!(passing("no:merged"), [7, 9]);
+        }
+
+        #[test]
+        fn a_field_after_a_part_is_looked_up_like_any_other() {
+            let (at, message) = fails("is:unit pr.efort:3");
+            assert_eq!(at, "efort");
+            assert!(message.starts_with("efort is not a field."), "{message}");
+            assert_eq!(fails("has:issue.nope").0, "nope");
+            assert_eq!(
+                fails("pr.draft:maybe"),
+                ("maybe", "draft takes yes or no, not maybe.".into())
+            );
+            assert_eq!(fails("is:pr.status").0, "status");
+            assert_eq!(fails("pr:x").0, "pr", "a kind of part is not a field");
+            assert_eq!(fails("pr.:x").0, "pr.");
+        }
+
+        #[test]
+        fn all_takes_conditions_on_one_kind_of_part() {
+            let on_parts = "all: goes before a condition on parts, as in all:pr.draft:no.";
+            assert_eq!(fails("all:labels:bug"), ("labels", on_parts.into()));
+            assert_eq!(fails("all:has:pr"), ("pr", on_parts.into()));
+            assert_eq!(fails("all:is:unread"), ("is:unread", on_parts.into()));
+            assert_eq!(
+                fails("all:has:pr.requested,issue.assignees"),
+                (
+                    "issue.assignees",
+                    "all: asks about one kind of part, and pr.requested and issue.assignees \
+                     name two."
+                        .into()
+                )
+            );
+            assert!(Query::new("all:has:pr.requested,pr.assignees", &Registry::new([])).is_ok());
         }
 
         #[test]
@@ -1655,7 +1963,6 @@ mod tests {
                  changes_requested, author_responded, reviewed, new, assigned, answered, \
                  needs_reply, fix_open."
             );
-            assert_eq!(fails("kind:unit").0, "unit", "no item is a unit yet");
             assert_eq!(
                 fails("quiet:maybe"),
                 ("maybe", "quiet takes yes or no, not maybe.".into())

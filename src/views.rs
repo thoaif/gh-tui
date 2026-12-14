@@ -157,11 +157,7 @@ pub fn check(config: &Config) -> Result<()> {
 fn stored_fields(config: &Config, repo: Option<&str>) -> Result<Vec<StoredField>> {
     match repo {
         Some(repo) => stored::fields(config, repo),
-        None => config
-            .field
-            .iter()
-            .map(|(key, table)| table.stored(key).map_err(|e| anyhow!("field `{key}`: {e}")))
-            .collect(),
+        None => stored::defined(config.field.clone()),
     }
 }
 
@@ -234,6 +230,9 @@ fn shows_prs(filter: &str) -> bool {
 #[serde(deny_unknown_fields)]
 struct Defaults {
     view: Defs,
+    /// The fields gh-tui ships, which [`stored::fields`] reads.
+    #[serde(rename = "field")]
+    _fields: serde::de::IgnoredAny,
 }
 
 fn defaults() -> Defs {
@@ -290,7 +289,7 @@ fn registry(def: &Def) -> Registry {
     keys.extend(def.sort.as_deref().map(|sort| Sort::new(sort).field));
     for text in std::iter::once(&def.filter).chain(&def.badge) {
         if let Ok(filter) = filter::parse(text) {
-            keys.extend(filter.keys().into_iter().map(|key| key.name.clone()));
+            keys.extend(filter.keys().into_iter().map(filter::Key::field));
         }
     }
     let mut plugins: Vec<&str> = Vec::new();

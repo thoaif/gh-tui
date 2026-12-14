@@ -2,16 +2,17 @@
 //! can show them as one line. A unit can also be an issue with no pull request yet, or a
 //! pull request that closes no issue. GitHub's closing references make the units, with the
 //! links set by hand (`gh-tui link`) and, with `join_stacks`, the rest of a stack. A unit
-//! holds the numbers of its parts, to look up in the snapshot, the issues and the merged
-//! pull requests. It keeps an issue after the issue closes, for the reasons in
-//! `docs/adr/0005-units-keep-closed-issues.md`. Every function here is pure.
+//! holds the numbers of its parts, and [`parts`] looks them up, so that a filter can read
+//! the unit as a [`crate::fields::Item::Unit`]. It keeps an issue after the issue closes, for
+//! the reasons in `docs/adr/0005-units-keep-closed-issues.md`. Every function here is pure.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jiff::{SignedDuration, Span, SpanRelativeTo, Timestamp};
 use serde::{Deserialize, Deserializer};
 
-use crate::model::{Issue, IssueRef, MergedPr, Pr};
+use crate::model::{Issue, IssueRef, MergedPr, Pr, Snapshot};
+use crate::rules::{IssueRow, RepoRules, Row};
 
 /// The `[units]` part of the config.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -283,6 +284,86 @@ fn join_stacked(groups: &mut Groups, with_issue: &HashSet<Part>, prs: &[Pr], mer
             groups.join(part, *only);
         }
     }
+}
+
+/// A unit with its parts looked up.
+#[derive(Clone, Debug)]
+pub struct Parts<'a> {
+    pub unit: &'a Unit,
+    pub issues: Vec<&'a IssueRow>,
+    pub prs: Vec<&'a Row>,
+    pub merged: Vec<&'a MergedPr>,
+}
+
+impl<'a> Parts<'a> {
+    /// The title of the issue its key names, open or closed, or of its pull request when it
+    /// has no issue.
+    pub fn title(&self) -> &'a str {
+        let key = self.unit.key();
+        let open = self.issues.iter().find(|row| row.issue.number == key);
+        let mut closed = self.unit.closed_issues.iter();
+        let closed = closed.find(|issue| issue.number == key);
+        let title = open
+            .map(|row| &row.issue.title)
+            .or(closed.map(|issue| &issue.title))
+            .or(self.prs.first().map(|row| &row.pr.title))
+            .or(self.merged.first().map(|pr| &pr.title));
+        title.map_or("", String::as_str)
+    }
+
+    /// The latest change to one of its parts. A merged pull request changed when it merged.
+    pub fn updated(&self) -> Option<Timestamp> {
+        let issues = self.issues.iter().map(|row| row.issue.updated_at);
+        let pulls = self.prs.iter().map(|row| row.pr.updated_at);
+        let merges = self.merged.iter().map(|pr| pr.merged_at);
+        issues.chain(pulls).chain(merges).max()
+    }
+}
+
+/// Looks up the parts of `units`: the open pull requests in `prs`, which [`rows`] gives, the
+/// open issues in `issues`, and the merged ones in `merged`.
+pub fn parts<'a>(
+    units: &'a [Unit],
+    prs: &'a [Row],
+    issues: &'a [IssueRow],
+    merged: &'a [MergedPr],
+) -> Vec<Parts<'a>> {
+    let prs: HashMap<u64, &Row> = prs.iter().map(|row| (row.pr.number, row)).collect();
+    let issues: HashMap<u64, &IssueRow> =
+        issues.iter().map(|row| (row.issue.number, row)).collect();
+    let merged: HashMap<u64, &MergedPr> = merged.iter().map(|pr| (pr.number, pr)).collect();
+    units
+        .iter()
+        .map(|unit| Parts {
+            unit,
+            issues: unit
+                .issues
+                .iter()
+                .filter_map(|n| issues.get(n).copied())
+                .collect(),
+            prs: unit
+                .prs
+                .iter()
+                .filter_map(|n| prs.get(n).copied())
+                .collect(),
+            merged: unit
+                .merged
+                .iter()
+                .filter_map(|n| merged.get(n).copied())
+                .collect(),
+        })
+        .collect()
+}
+
+/// A row for every open pull request of `snapshot`, with the drafts and the pull requests
+/// into `skip_bases` that [`crate::rules::rows`] leaves out, since a unit has them too.
+pub fn rows(snapshot: &Snapshot, rules: &RepoRules) -> Vec<Row> {
+    let every = RepoRules {
+        include_drafts: true,
+        skip_bases: Vec::new(),
+        ..rules.clone()
+    };
+    crate::rules::rows(snapshot, &every)
 }
 
 /// A key whose saved data moves to another key.
