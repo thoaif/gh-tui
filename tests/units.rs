@@ -1,0 +1,424 @@
+//! Units of work grouped from the fixtures, and what filters read on them.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use jiff::Timestamp;
+
+use gh_tui::config::Config;
+use gh_tui::fields::{Context, Item, Registry, Value};
+use gh_tui::filter::Query;
+use gh_tui::github;
+use gh_tui::model::{IssueRef, MergedPr};
+use gh_tui::records::{FieldValue, Kind, Records};
+use gh_tui::rules::{self, IssueRow, RepoRules, Row};
+use gh_tui::stored;
+use gh_tui::units::{self, Parts, Unit};
+use gh_tui::views;
+
+fn now() -> Timestamp {
+    "2026-12-08T09:00:00Z".parse().unwrap()
+}
+
+/// The pull requests of rocket.json, the issues of issues.json and the merged pull
+/// requests of merged.json, grouped. The viewer is ann.
+struct Fixtures {
+    units: Vec<Unit>,
+    prs: Vec<Row>,
+    issues: Vec<IssueRow>,
+    merged: Vec<MergedPr>,
+    viewer: String,
+    registry: Registry,
+}
+
+impl Fixtures {
+    fn new() -> Self {
+        Self::with(&[], &[], &[])
+    }
+
+    /// With `links`, pull request to issue, `merged` besides the fixture's, and the issues
+    /// `closed` closed.
+    fn with(links: &[(u64, u64)], merged: &[MergedPr], closed: &[u64]) -> Self {
+        let pages = include_str!("fixtures/rocket.json");
+        let mut snapshot = github::parse("acme/rocket", pages, now()).unwrap();
+        // The draft #111 has the number of an issue in issues.json, which GitHub never
+        // gives two items. Here it is #117, and it closes #97.
+        let draft = snapshot.prs.iter_mut().find(|pr| pr.number == 111).unwrap();
+        draft.number = 117;
+        draft.closes = vec![IssueRef {
+            number: 97,
+            title: String::new(),
+        }];
+        let pages = include_str!("fixtures/issues.json");
+        let mut issues = github::parse_issues("acme/rocket", pages, now()).unwrap();
+        issues
+            .issues
+            .retain(|issue| !closed.contains(&issue.number));
+        let pages = include_str!("fixtures/merged.json");
+        let mut all_merged = github::parse_merged("acme/rocket", pages, now())
+            .unwrap()
+            .prs;
+        all_merged.extend_from_slice(merged);
+        let mut linked: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        for &(pr, issue) in links {
+            linked.entry(pr).or_default().insert(issue);
+        }
+        let units = units::units(
+            &snapshot.prs,
+            &issues.issues,
+            &all_merged,
+            &linked,
+            &[],
+            false,
+        );
+        let stored = stored::fields(&Config::default(), "acme/rocket").unwrap();
+        Self {
+            units,
+            prs: units::rows(&snapshot, &RepoRules::default()),
+            issues: rules::issue_rows(&issues, &RepoRules::default(), now(), 30),
+            merged: all_merged,
+            viewer: snapshot.viewer,
+            registry: Registry::new([]).with_stored(&stored),
+        }
+    }
+
+    fn parts(&self) -> Vec<Parts<'_>> {
+        units::parts(&self.units, &self.prs, &self.issues, &self.merged)
+    }
+
+    fn context<'a>(&'a self, records: &'a Records) -> Context<'a> {
+        Context {
+            viewer: &self.viewer,
+            now: now(),
+            records,
+            marks: Vec::new(),
+        }
+    }
+
+    fn passing_with(&self, query: &str, records: &Records) -> Vec<u64> {
+        let query =
+            Query::new(query, &self.registry).unwrap_or_else(|e| panic!("{}", e.show(query)));
+        let cx = self.context(records);
+        self.parts()
+            .iter()
+            .filter(|unit| query.matches(Item::Unit(unit), &cx))
+            .map(|unit| unit.unit.key())
+            .collect()
+    }
+
+    fn passing(&self, query: &str) -> Vec<u64> {
+        self.passing_with(query, &Records::default())
+    }
+
+    fn value(&self, unit: u64, key: &str) -> Option<Value> {
+        let parts = self.parts();
+        let unit = parts.iter().find(|parts| parts.unit.key() == unit).unwrap();
+        let records = Records::default();
+        let field = self.registry.get(key).unwrap();
+        field.value(Item::Unit(unit), &self.context(&records))
+    }
+
+    fn unit(&self, key: u64) -> &Unit {
+        self.units.iter().find(|unit| unit.key() == key).unwrap()
+    }
+}
+
+fn merged(number: u64, author: &str, base: &str, closes: &[u64]) -> MergedPr {
+    MergedPr {
+        number,
+        title: format!("Merged {number}"),
+        url: String::new(),
+        author: author.into(),
+        merged_at: "2026-12-07T09:00:00Z".parse().unwrap(),
+        base: base.into(),
+        head: format!("branch-{number}"),
+        is_fork: false,
+        closes: closes
+            .iter()
+            .map(|&number| IssueRef {
+                number,
+                title: String::new(),
+            })
+            .collect(),
+    }
+}
+
+fn tags(tags: &[&str]) -> Option<Value> {
+    Some(Value::Tags(
+        tags.iter().map(|&tag| tag.to_owned()).collect(),
+    ))
+}
+
+#[test]
+fn every_open_item_and_each_merge_lately_is_in_a_unit() {
+    let fixtures = Fixtures::new();
+    let keys = [
+        63, 72, 78, 81, 85, 87, 88, 89, 90, 93, 95, 97, 98, 99, 100, 101, 103, 104, 105, 106, 107,
+        109, 110, 111, 112, 115, 116,
+    ];
+    assert_eq!(fixtures.passing(""), keys);
+    assert_eq!(fixtures.passing("is:unit kind:unit"), keys);
+    assert_eq!(fixtures.passing("is:pr,issue"), [0; 0]);
+    let draft = fixtures.unit(97);
+    assert_eq!((&draft.issues, &draft.prs), (&vec![97], &vec![117]));
+    assert!(
+        fixtures.prs.iter().any(|row| row.pr.number == 112),
+        "into release/1.x, which skip_bases could leave out"
+    );
+}
+
+#[test]
+fn pr_reaches_the_open_pull_request_after_github_closed_the_issue() {
+    // #92 merged into main and GitHub closed #93. #114, still open, also closes #93.
+    let fixtures = Fixtures::with(&[], &[merged(92, "ann", "main", &[93])], &[93]);
+    let unit = fixtures.unit(93);
+    assert_eq!((&unit.prs, &unit.merged), (&vec![114], &vec![92]));
+    assert!(unit.issues.is_empty(), "#93 is closed");
+    assert_eq!(fixtures.passing("pr.author:bob"), [93, 95, 106]);
+    assert_eq!(
+        fixtures.passing("pr.author:ann"),
+        [101, 104, 112],
+        "#92 is merged"
+    );
+    assert_eq!(fixtures.passing("merged.author:ann"), [93]);
+    assert_eq!(
+        fixtures.passing("merged.number:92 pr.number:114 no:issue"),
+        [93]
+    );
+    assert_eq!(
+        fixtures.passing("pr.decision:changes_requested"),
+        [93, 103, 104, 105]
+    );
+    let title = Value::Text("Gimbal overshoots on cold starts".into());
+    assert_eq!(
+        fixtures.value(93, "title"),
+        Some(title),
+        "#93's, though it closed"
+    );
+    let merge = "2026-12-07T09:00:00Z".parse().unwrap();
+    assert_eq!(
+        fixtures.value(93, "updated"),
+        Some(Value::Time(merge)),
+        "#92 merged after #114 last changed"
+    );
+}
+
+#[test]
+fn pr_reaches_the_open_pull_request_beside_one_merged_into_a_stack() {
+    // Merged into a stack's branch, so #95 stays open.
+    let stage = merged(92, "ann", "fusion/stage-1", &[95]);
+    let fixtures = Fixtures::with(&[], &[stage], &[]);
+    let unit = fixtures.unit(95);
+    assert_eq!(
+        (&unit.issues, &unit.prs, &unit.merged),
+        (&vec![95], &vec![102], &vec![92])
+    );
+    assert_eq!(fixtures.passing("has:issue has:pr has:merged"), [95]);
+    assert_eq!(fixtures.passing("issue.number:95 pr.author:ann"), [0; 0]);
+    assert_eq!(fixtures.passing("merged.author:ann pr.requested:ann"), [95]);
+    assert_eq!(fixtures.passing("all:pr.author:bob issue.number:95"), [95]);
+}
+
+#[test]
+fn merged_reaches_the_few_facts_of_a_merged_pull_request() {
+    let fixtures = Fixtures::new();
+    assert_eq!(fixtures.passing("merged.author:bob"), [89]);
+    assert_eq!(fixtures.passing("merged.base:fusion/stage-1"), [98]);
+    assert_eq!(fixtures.passing("merged.updated:<2d"), [89, 98]);
+    assert_eq!(fixtures.passing("merged.title:handshake"), [89]);
+    assert_eq!(
+        fixtures.passing("has:merged.status,merged.labels"),
+        [0; 0],
+        "GitHub gives neither for a merged one"
+    );
+}
+
+#[test]
+fn a_pull_request_that_closes_no_issue_is_a_unit_of_its_own() {
+    let fixtures = Fixtures::new();
+    assert_eq!(
+        fixtures.passing("no:issue has:pr"),
+        [101, 103, 104, 105, 106, 107, 109, 110, 112]
+    );
+    assert_eq!(fixtures.passing("pr.author:@me no:issue"), [101, 104, 112]);
+    assert_eq!(fixtures.passing("number:101"), [101]);
+    let title = Value::Text("Parse launch windows from the schedule file".into());
+    assert_eq!(fixtures.value(101, "title"), Some(title));
+    let changed = "2026-12-07T16:20:00Z".parse().unwrap();
+    assert_eq!(fixtures.value(101, "updated"), Some(Value::Time(changed)));
+    for key in ["status", "author", "labels", "assignees", "notes", "was"] {
+        assert_eq!(fixtures.value(101, key), None, "{key} is on its parts");
+    }
+}
+
+#[test]
+fn a_unit_with_a_draft() {
+    let fixtures = Fixtures::new();
+    assert_eq!(fixtures.passing("pr.draft:yes"), [97]);
+    assert_eq!(fixtures.passing("is:pr.draft"), [97]);
+    assert_eq!(
+        fixtures.passing("has:pr pr.draft:no issue.number:97"),
+        [0; 0]
+    );
+    assert_eq!(fixtures.passing("all:pr.draft:yes"), [97]);
+    assert_eq!(
+        fixtures.passing("all:pr.draft:no"),
+        [88, 93, 95, 101, 103, 104, 105, 106, 107, 109, 110, 111, 112],
+        "every unit with an open pull request but #97"
+    );
+    assert_eq!(
+        fixtures.passing("-is:draft").len(),
+        27,
+        "a unit is no draft: its pull requests are"
+    );
+}
+
+#[test]
+fn all_needs_every_part_to_pass_and_one_part_at_least() {
+    // #109 works on #88 too, so #88 has two pull requests. Only #109 asks dee.
+    let fixtures = Fixtures::with(&[(109, 88)], &[], &[]);
+    assert_eq!(fixtures.unit(88).prs, [108, 109]);
+    assert_eq!(fixtures.passing("pr.requested:dee"), [88]);
+    assert_eq!(fixtures.passing("all:pr.requested:dee"), [0; 0]);
+    assert_eq!(fixtures.passing("has:pr.requested"), [88, 95]);
+    assert_eq!(fixtures.passing("all:has:pr.requested"), [95]);
+    assert_eq!(fixtures.passing("all:pr.author:cy"), [88, 103, 107]);
+    assert_eq!(
+        fixtures.passing("all:pr.author:cy,ann"),
+        [88, 101, 103, 104, 107, 112]
+    );
+    assert_eq!(
+        fixtures.passing("all:merged.author:bob"),
+        [89],
+        "no unit without a merge passes"
+    );
+    assert_eq!(fixtures.passing("all:issue.author:dee"), [63, 78]);
+    assert!(
+        fixtures.passing("-all:issue.author:dee").contains(&101),
+        "#101 has no issue, so not every issue of it is dee's"
+    );
+}
+
+#[test]
+fn has_and_no_ask_whether_a_unit_has_such_parts() {
+    let fixtures = Fixtures::new();
+    assert_eq!(fixtures.passing("has:merged"), [87, 89, 98]);
+    assert_eq!(
+        fixtures.passing("has:merged no:pr no:issue"),
+        [87, 89, 98],
+        "nothing left open"
+    );
+    assert_eq!(
+        fixtures.passing("no:pr no:merged"),
+        [63, 72, 78, 81, 85, 90, 99, 100, 115, 116]
+    );
+    assert_eq!(
+        fixtures.passing("no:issue"),
+        [87, 89, 98, 101, 103, 104, 105, 106, 107, 109, 110, 112],
+        "a closed issue does not count"
+    );
+    assert_eq!(
+        fixtures.passing("has:issue.assignees"),
+        [81, 88, 93, 95, 116]
+    );
+    assert_eq!(
+        fixtures.passing("has:issue no:issue.assignees"),
+        [63, 72, 78, 85, 90, 97, 99, 100, 111, 115]
+    );
+}
+
+#[test]
+fn role_says_what_you_do_in_a_unit() {
+    let fixtures = Fixtures::new();
+    assert_eq!(
+        fixtures.passing("role:implementer"),
+        [81, 101, 104, 112],
+        "assigned to #81, and the author of the three pull requests"
+    );
+    assert_eq!(
+        fixtures.passing("role:reviewer"),
+        [95, 106, 107],
+        "asked on #102, and a review that stands on #106 and #107, not on her own #104"
+    );
+    assert_eq!(fixtures.passing("role:reporter"), [99]);
+    assert_eq!(fixtures.value(106, "role"), tags(&["reviewer"]));
+    assert_eq!(fixtures.value(63, "role"), None);
+
+    let linked = Fixtures::with(&[(101, 99)], &[], &[]);
+    assert_eq!(linked.value(99, "role"), tags(&["implementer", "reporter"]));
+    assert_eq!(linked.passing("role:implementer role:reporter"), [99]);
+    let merged = Fixtures::with(&[], &[merged(92, "ANN", "main", &[63])], &[]);
+    assert_eq!(
+        merged.value(63, "role"),
+        tags(&["implementer"]),
+        "she wrote the merged one"
+    );
+}
+
+#[test]
+fn started_is_set_on_the_issue_by_hand() {
+    let fixtures = Fixtures::new();
+    let started = fixtures.registry.get("started").unwrap();
+    assert_eq!(started.only, Some(gh_tui::fields::Kind::Issue));
+    let kept = |v: bool| FieldValue {
+        v: v.into(),
+        by: "me".into(),
+        at: now(),
+        basis: String::new(),
+        until: "never".into(),
+        why: None,
+    };
+    let mut records = Records::default();
+    records.set_field(81, "started", Some(kept(true)));
+    records.set_field(97, "started", Some(kept(false)));
+    records.set_field(101, "started", Some(kept(true)));
+    let passing = |query| fixtures.passing_with(query, &records);
+    assert_eq!(passing("issue.started:yes"), [81], "#101 is a pull request");
+    assert_eq!(passing("is:issue.started"), [81]);
+    assert_eq!(passing("issue.started:no"), [97]);
+    assert_eq!(passing("has:issue.started"), [81, 97]);
+    assert_eq!(
+        passing("started:yes"),
+        [0; 0],
+        "the unit's own, which it has none of"
+    );
+}
+
+#[test]
+fn a_unit_is_unread_when_one_of_its_parts_is() {
+    let fixtures = Fixtures::new();
+    let mut records = Records::default();
+    let open: Vec<u64> = fixtures.prs.iter().map(|row| row.pr.number).collect();
+    records.observe(Kind::Pr, &open, &[(102, "not_reviewed")], now());
+    records.observe(Kind::Pr, &open, &[(102, "review_requested")], now());
+    assert_eq!(
+        fixtures.passing_with("is:unread", &records),
+        [95],
+        "#102 changed"
+    );
+    assert_eq!(fixtures.passing_with("is:read", &records).len(), 26);
+}
+
+#[test]
+fn a_word_searches_the_unit_and_its_parts() {
+    let fixtures = Fixtures::new();
+    assert_eq!(fixtures.passing("#102"), [95], "a pull request of #95");
+    assert_eq!(fixtures.passing("#96"), [89], "a merged one");
+    assert_eq!(fixtures.passing("backoff"), [95], "#102's title");
+    assert_eq!(
+        fixtures.passing("eli"),
+        [97, 105],
+        "the authors of #117 and #105"
+    );
+}
+
+#[test]
+fn a_view_of_units_passes_the_check_of_the_config() {
+    let config: Config = toml::from_str(
+        r#"
+        [view.started]
+        filter = "is:unit issue.started:yes all:pr.plugin.ci:✓ role:implementer"
+        "#,
+    )
+    .unwrap();
+    views::check(&config).unwrap_or_else(|e| panic!("{e:?}"));
+}

@@ -1,8 +1,8 @@
 # Fields
 
-A field is one thing gh-tui knows about a pull request or an issue: its author, its status,
-whether the author responded to a request for changes, or a value of your own such as
-`effort`. Each has a key, a type and a value on each item. Columns, filters and views will
+A field is one thing gh-tui knows about a pull request, an issue or a
+[unit of work](#units-of-work): its author, its status, whether the author responded to a
+request for changes, or a value of your own such as `effort`. Each has a key, a type and a value on each item. Columns, filters and views will
 read them from this one list. So far `gh-tui set` writes the fields of your own, and
 `gh-tui list --json` prints their values.
 
@@ -54,6 +54,42 @@ The status rules read these: for example Needs Reply is
 `decision:changes_requested responded:yes`. See
 [Fields worked out by rules](#fields-worked-out-by-rules).
 
+## Units of work
+
+A unit is an issue with the pull requests that close it, or a pull request that closes no
+issue (see the [README](../README.md#units-of-work)). It has a few fields of its own:
+
+| Field | Type | Value |
+|---|---|---|
+| `number` | number | Its key: the number of the issue it is saved under, or of its pull request when it has no issue. |
+| `kind` | select | `unit`. |
+| `title` | text | The title of that issue, open or closed, or of its pull request. |
+| `updated` | time | The latest change to one of its parts. A merged pull request changed when it merged. |
+| `role` | tags | What you do in it: `implementer` when you are assigned to one of its issues or wrote one of its pull requests, `reviewer` when a review is asked of you on one of its pull requests or you have a review there that stands, and `reporter` when you opened one of its issues. |
+
+Every other field is on its parts, and has no value on the unit itself. A field of your own
+has none either, because a unit's key is the number of one of its parts. A prefix reaches
+the parts:
+
+| Prefix | Reaches |
+|---|---|
+| `issue.` | Its open issues. A closed issue has no fields. |
+| `pr.` | Its open pull requests, drafts included. |
+| `merged.` | Its pull requests merged within `keep_done`. GitHub gives only `number`, `title`, `author` and `base`, and `updated` is when it merged. A field of your own set while it was open keeps its value. |
+
+- `pr.decision:approved` holds when one of its open pull requests is approved. Each
+  condition is its own "one of": `pr.decision:approved pr.draft:no` can match two different
+  pull requests.
+- `all:pr.draft:no` holds when it has an open pull request and none is a draft. `all:` goes
+  before one condition, commas included, on one kind of part: `all:pr.label:bug,ui` asks
+  that each has `bug` or `ui`.
+- `has:pr`, `no:issue` and `has:merged` ask whether it has such parts. `has:issue.assignees`
+  asks whether one of its open issues has assignees.
+- A pull request or an issue has no parts, so `pr.draft:no` never holds for one, and
+  `-pr.draft:yes` always does.
+- A unit is unread when one of its parts is. A plain word searches the unit's own fields
+  and those of each of its parts.
+
 ## Fields of your own
 
 `[field.KEY]` in the config defines a field whose value you set:
@@ -91,11 +127,24 @@ options = ["ui", "cli", "docs"]
 | `until` | How long a value lasts, unless `gh-tui set --until` says otherwise. The default is `change`. See below. |
 
 A key is lowercase letters, digits and `_`, starting with a letter, and cannot be the key of
-a built-in field. An option's id is lowercase letters, digits, `_` and `-`. gh-tui checks
+a built-in field, nor `pr`, `issue`, `merged` or `all`, which filters read as the parts of a
+unit. An option's id is lowercase letters, digits, `_` and `-`. gh-tui checks
 each `[field.KEY]` when it reads the config, and a mistake is an error that names the table.
 
 `[repo."OWNER/NAME".field.KEY]` defines a field for one repository. It takes the place of a
 `[field.KEY]` with the same key there.
+
+gh-tui ships one field of this kind, in [`src/defaults.toml`](../src/defaults.toml):
+
+```toml
+# Work on the issue has started.
+[field.started]
+on = "issue"
+type = "yes/no"
+until = "never"
+```
+
+A `[field.started]` of yours takes its place, whole.
 
 | Type | `set` takes | Kept as |
 |---|---|---|

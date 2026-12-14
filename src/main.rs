@@ -13,6 +13,7 @@ use gh_tui::github;
 use gh_tui::records::{self, FieldValue, Kind, Record, Records, Standing, basis, issue_basis};
 use gh_tui::rules::{self, IssueRow, IssueStatus, RepoRules, Row, Status};
 use gh_tui::stored::{self, Setting};
+use gh_tui::units::{self, Parts};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -46,6 +47,11 @@ enum Cmd {
         /// the pull requests and the issues it can pass.
         #[arg(long, value_name = "QUERY")]
         filter: Option<String>,
+        /// Units of work instead: each issue with the pull requests that close it, drafts
+        /// too, and each pull request that closes none. Reads the issues and the pull
+        /// requests merged lately as well. Leaves what is read or unread as it was.
+        #[arg(long, conflicts_with_all = ["json", "issues", "unread"])]
+        units: bool,
     },
     /// Write a note on a pull request or an issue. Replaces the note it had. Does not use
     /// the network.
@@ -147,6 +153,7 @@ fn main() -> Result<()> {
             issues,
             unread,
             filter,
+            units,
         }) => {
             let config = Config::load(cli.config.as_deref())?;
             let listed = Listed {
@@ -154,6 +161,7 @@ fn main() -> Result<()> {
                 issues,
                 unread,
                 filter: filter.as_deref(),
+                units,
             };
             list(&repo, &config, &listed)
         }
@@ -280,6 +288,7 @@ struct Listed<'a> {
     issues: bool,
     unread: bool,
     filter: Option<&'a str>,
+    units: bool,
 }
 
 struct Reads {
@@ -321,6 +330,9 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
         .filter
         .map(|text| Query::new(text, &registry).map_err(|e| anyhow!("{}", e.show(text))))
         .transpose()?;
+    if listed.units {
+        return list_units(repo, config, query.as_ref());
+    }
     let Reads {
         prs: show_prs,
         issues: show_issues,
@@ -468,6 +480,73 @@ fn explain(repo: &str, config: &Config, number: u64, key: &str) -> Result<()> {
     };
     print!("{}", explained.unwrap_or_default());
     Ok(())
+}
+
+fn list_units(repo: &str, config: &Config, query: Option<&Query>) -> Result<()> {
+    let snapshot = github::fetch(repo)?;
+    let issues = github::fetch_issues(repo)?;
+    let merged = match config.units.done_since(Timestamp::now()) {
+        Some(since) => github::fetch_merged(repo, since)?.prs,
+        None => Vec::new(),
+    };
+    let records = Records::load(&records::path(repo)?)?;
+    let open = &issues.issues;
+    let wanted = units::links_to_read(&snapshot.prs, open, &merged, &records.links);
+    let linked = github::fetch_issue_refs(repo, &wanted)?;
+    let join_stacks = config.units.join_stacks;
+    let grouped = units::units(
+        &snapshot.prs,
+        open,
+        &merged,
+        &records.links,
+        &linked,
+        join_stacks,
+    );
+    let rules = config.rules(repo);
+    let prs = units::rows(&snapshot, &rules);
+    let issue_rows = rules::issue_rows(&issues, &rules, Timestamp::now(), config.quiet_days);
+    let cx = Context {
+        viewer: &snapshot.viewer,
+        now: Timestamp::now(),
+        records: &records,
+        marks: Vec::new(),
+    };
+    let mut shown = 0;
+    for unit in units::parts(&grouped, &prs, &issue_rows, &merged) {
+        if query.is_some_and(|query| !query.matches(Item::Unit(&unit), &cx)) {
+            continue;
+        }
+        shown += 1;
+        let unread = unit.unit.numbers().any(|number| records.is_unread(number));
+        println!(
+            "{} #{:<5} {:<32} {}",
+            if unread { "●" } else { " " },
+            unit.unit.key(),
+            parts(&unit),
+            printable(unit.title())
+        );
+    }
+    eprintln!("{shown} units in {repo}");
+    Ok(())
+}
+
+fn parts(unit: &Parts) -> String {
+    let issues = unit
+        .issues
+        .iter()
+        .map(|row| format!("issue #{}", row.issue.number));
+    let closed = unit.unit.closed_issues.iter();
+    let closed = closed.map(|issue| format!("closed #{}", issue.number));
+    let prs = unit.prs.iter().map(|row| {
+        let kind = if row.pr.is_draft { "draft" } else { "pr" };
+        format!("{kind} #{}", row.pr.number)
+    });
+    let merged = unit
+        .merged
+        .iter()
+        .map(|pr| format!("merged #{}", pr.number));
+    let all: Vec<String> = issues.chain(closed).chain(prs).chain(merged).collect();
+    all.join(", ")
 }
 
 fn who(by: Option<String>) -> String {

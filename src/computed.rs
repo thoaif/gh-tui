@@ -649,7 +649,7 @@ fn unreadable(
         Filter::And(filters) | Filter::Or(filters) => filters
             .iter()
             .find_map(|filter| unreadable(filter, registry, stored)),
-        Filter::Not(inner) => unreadable(inner, registry, stored),
+        Filter::Not(inner) | Filter::Every(inner) => unreadable(inner, registry, stored),
         Filter::Cond(cond) => {
             let key = match &cond.test {
                 Test::Field(_, operand) if operand.is_me() => {
@@ -751,7 +751,7 @@ fn text(term: &Filter, when: &str) -> String {
     fn first(filter: &Filter) -> Range<usize> {
         match filter {
             Filter::And(filters) | Filter::Or(filters) => filters.first().map_or(0..0, first),
-            Filter::Not(inner) => first(inner),
+            Filter::Not(inner) | Filter::Every(inner) => first(inner),
             Filter::Cond(cond) => cond.span.clone(),
         }
     }
@@ -767,7 +767,7 @@ fn text(term: &Filter, when: &str) -> String {
 fn asks_kind(filter: &Filter) -> bool {
     match filter {
         Filter::And(filters) | Filter::Or(filters) => filters.iter().any(asks_kind),
-        Filter::Not(inner) => asks_kind(inner),
+        Filter::Not(inner) | Filter::Every(inner) => asks_kind(inner),
         Filter::Cond(cond) => matches!(cond.test, Test::Kind(_)),
     }
 }

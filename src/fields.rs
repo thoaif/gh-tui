@@ -10,11 +10,12 @@ use std::sync::Arc;
 use jiff::Timestamp;
 
 use crate::computed;
-use crate::model::{Checks, Decision, ReviewState};
+use crate::model::{Checks, Decision, MergedPr, ReviewState};
 use crate::plugins::Shown;
 use crate::records::{Records, Standing};
 use crate::rules::{ChangesAsked, IssueRow, IssueStatus, Row, Status};
 use crate::stored::{self, StoredField};
+use crate::units::Parts;
 
 const PLUGIN: &str = "plugin.";
 
@@ -22,44 +23,79 @@ const PLUGIN: &str = "plugin.";
 pub enum Kind {
     Pr,
     Issue,
-    /// An issue with the pull requests that close it. No item is a unit yet.
     Unit,
+}
+
+/// The parts of a unit that `issue.`, `pr.` and `merged.` reach in a filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Issue,
+    Pr,
+    Merged,
+}
+
+impl Part {
+    pub const ALL: [Self; 3] = [Self::Issue, Self::Pr, Self::Merged];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Issue => "issue",
+            Self::Pr => "pr",
+            Self::Merged => "merged",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Item<'a> {
     Pr(&'a Row),
     Issue(&'a IssueRow),
+    Unit(&'a Parts<'a>),
+    Merged(&'a MergedPr),
 }
 
 impl<'a> Item<'a> {
     pub fn kind(self) -> Kind {
         match self {
-            Self::Pr(_) => Kind::Pr,
+            Self::Pr(_) | Self::Merged(_) => Kind::Pr,
             Self::Issue(_) => Kind::Issue,
+            Self::Unit(_) => Kind::Unit,
         }
     }
 
     /// GitHub numbers pull requests and issues from one sequence, so the number names the
-    /// item.
+    /// item. A unit's is its key, the number of one of its parts.
     pub fn number(self) -> u64 {
         match self {
             Self::Pr(row) => row.pr.number,
             Self::Issue(row) => row.issue.number,
+            Self::Unit(unit) => unit.unit.key(),
+            Self::Merged(pr) => pr.number,
         }
     }
 
     pub fn pr(self) -> Option<&'a Row> {
         match self {
             Self::Pr(row) => Some(row),
-            Self::Issue(_) => None,
+            _ => None,
         }
     }
 
     pub fn issue(self) -> Option<&'a IssueRow> {
         match self {
             Self::Issue(row) => Some(row),
-            Self::Pr(_) => None,
+            _ => None,
+        }
+    }
+
+    pub fn parts(self, part: Part) -> Vec<Item<'a>> {
+        let Self::Unit(unit) = self else {
+            return Vec::new();
+        };
+        match part {
+            Part::Issue => unit.issues.iter().map(|row| Self::Issue(row)).collect(),
+            Part::Pr => unit.prs.iter().map(|row| Self::Pr(row)).collect(),
+            Part::Merged => unit.merged.iter().map(|pr| Self::Merged(pr)).collect(),
         }
     }
 }
@@ -196,7 +232,7 @@ impl Field {
         if self.only.is_some_and(|only| only != item.kind()) {
             return None;
         }
-        let kept = cx.records.field(item.number(), &self.key)?;
+        let kept = cx.records.field(own(item)?, &self.key)?;
         stored::value(&self.ty, &kept.v)
     }
 
@@ -225,6 +261,7 @@ impl Registry {
     pub fn new<'p>(plugins: impl IntoIterator<Item = (&'p str, char)>) -> Self {
         let mut fields = builtin();
         fields.extend(signals());
+        fields.extend(on_units());
         fields.extend(plugins.into_iter().map(|(name, heading)| Field {
             key: format!("{PLUGIN}{name}"),
             aliases: &[],
@@ -313,6 +350,8 @@ fn builtin() -> Vec<Field> {
             Some(Value::Text(match item {
                 Item::Pr(row) => row.pr.title.clone(),
                 Item::Issue(row) => row.issue.title.clone(),
+                Item::Unit(unit) => unit.title().to_owned(),
+                Item::Merged(pr) => pr.title.clone(),
             }))
         }),
         field(
@@ -324,6 +363,7 @@ fn builtin() -> Vec<Field> {
                 let id = match item {
                     Item::Pr(row) => status_id(row.status),
                     Item::Issue(row) => issue_status_id(row.status),
+                    Item::Unit(_) | Item::Merged(_) => return None,
                 };
                 Some(Value::Select(id.to_owned()))
             },
@@ -343,11 +383,17 @@ fn builtin() -> Vec<Field> {
             let author = match item {
                 Item::Pr(row) => &row.pr.author,
                 Item::Issue(row) => &row.issue.author,
+                Item::Merged(pr) => &pr.author,
+                Item::Unit(_) => return None,
             };
             Some(Value::People(vec![author.clone()]))
         }),
         field("base", "Target", Type::Text, Some(Kind::Pr), |item, _| {
-            Some(Value::Text(item.pr()?.pr.base.clone()))
+            let base = match item {
+                Item::Merged(pr) => &pr.base,
+                _ => &item.pr()?.pr.base,
+            };
+            Some(Value::Text(base.clone()))
         }),
         field("draft", "Draft", Type::YesNo, Some(Kind::Pr), |item, _| {
             Some(Value::YesNo(item.pr()?.pr.is_draft))
@@ -382,6 +428,7 @@ fn builtin() -> Vec<Field> {
             Some(Value::People(match item {
                 Item::Pr(row) => row.pr.assignees.clone(),
                 Item::Issue(row) => row.issue.assignees.clone(),
+                Item::Unit(_) | Item::Merged(_) => return None,
             }))
         })
         .also_named(&["assignee"]),
@@ -392,6 +439,7 @@ fn builtin() -> Vec<Field> {
             Some(Value::Tags(match item {
                 Item::Pr(row) => row.pr.labels.clone(),
                 Item::Issue(row) => row.issue.labels.clone(),
+                Item::Unit(_) | Item::Merged(_) => return None,
             }))
         })
         .also_named(&["label"]),
@@ -410,13 +458,15 @@ fn builtin() -> Vec<Field> {
             Some(Value::Time(match item {
                 Item::Pr(row) => row.pr.updated_at,
                 Item::Issue(row) => row.issue.updated_at,
+                Item::Unit(unit) => unit.updated()?,
+                Item::Merged(pr) => pr.merged_at,
             }))
         }),
         field("was", "Was", Type::Select(statuses()), None, |item, cx| {
-            Some(Value::Select(cx.records.was(item.number())?.to_owned()))
+            Some(Value::Select(cx.records.was(own(item)?)?.to_owned()))
         }),
         field("changed", "Changed", Type::Time, None, |item, cx| {
-            Some(Value::Time(cx.records.inbox.get(&item.number())?.changed?))
+            Some(Value::Time(cx.records.inbox.get(&own(item)?)?.changed?))
         }),
         field(
             "quiet",
@@ -519,11 +569,55 @@ fn signals() -> Vec<Field> {
     ]
 }
 
+fn on_units() -> Vec<Field> {
+    vec![field(
+        "role",
+        "Role",
+        Type::Tags,
+        Some(Kind::Unit),
+        |item, cx| {
+            let Item::Unit(unit) = item else {
+                return None;
+            };
+            Some(Value::Tags(roles(unit, cx.viewer)))
+        },
+    )]
+}
+
+fn roles(unit: &Parts, viewer: &str) -> Vec<String> {
+    let me = |login: &String| login.eq_ignore_ascii_case(viewer);
+    let implementer = unit
+        .issues
+        .iter()
+        .any(|row| row.issue.assignees.iter().any(me))
+        || unit.prs.iter().any(|row| me(&row.pr.author))
+        || unit.merged.iter().any(|pr| me(&pr.author));
+    let reviewer = unit.prs.iter().any(|row| {
+        row.pr.requested.iter().any(me) || row.standing.iter().any(|(login, _)| me(login))
+    });
+    let reporter = unit.issues.iter().any(|row| me(&row.issue.author));
+    [
+        (implementer, "implementer"),
+        (reviewer, "reviewer"),
+        (reporter, "reporter"),
+    ]
+    .into_iter()
+    .filter(|(is, _)| *is)
+    .map(|(_, role)| role.to_owned())
+    .collect()
+}
+
 fn standing<'c>(item: Item, cx: &Context<'c>) -> Option<Standing<'c>> {
     match item {
         Item::Pr(row) => cx.records.standing(&row.pr),
         Item::Issue(row) => cx.records.issue_standing(&row.issue),
+        Item::Unit(_) | Item::Merged(_) => None,
     }
+}
+
+/// The number an item's own records are kept under.
+fn own(item: Item) -> Option<u64> {
+    (item.kind() != Kind::Unit).then(|| item.number())
 }
 
 fn mark(plugin: &str, item: Item, cx: &Context) -> Option<Value> {
@@ -543,6 +637,8 @@ fn involved(item: Item) -> Vec<String> {
             .chain(&row.issue.assignees)
             .chain(row.issue.comments.iter().map(|comment| &comment.author))
             .collect(),
+        Item::Merged(pr) => vec![&pr.author],
+        Item::Unit(_) => Vec::new(),
     };
     let mut people: Vec<String> = Vec::new();
     for login in logins {
@@ -554,10 +650,14 @@ fn involved(item: Item) -> Vec<String> {
 }
 
 fn kinds() -> Vec<Choice> {
-    [(kind_id(Kind::Pr), "PR"), (kind_id(Kind::Issue), "Issue")]
-        .into_iter()
-        .map(choice)
-        .collect()
+    [
+        (kind_id(Kind::Pr), "PR"),
+        (kind_id(Kind::Issue), "Issue"),
+        (kind_id(Kind::Unit), "Unit"),
+    ]
+    .into_iter()
+    .map(choice)
+    .collect()
 }
 
 fn kind_id(kind: Kind) -> &'static str {
@@ -1056,8 +1156,11 @@ mod tests {
             (addressed.name.as_str(), addressed.only),
             ("Addressed", Some(Kind::Pr))
         );
-        let last = registry.fields().last().unwrap();
-        assert_eq!(last.key, "effort", "after the plugins' fields");
+        let keys: Vec<&str> = registry.fields().iter().map(|f| f.key.as_str()).collect();
+        assert!(
+            keys.ends_with(&["plugin.ci", "addressed", "effort", "started"]),
+            "after the plugins' fields, with the one gh-tui ships: {keys:?}"
+        );
     }
 
     #[test]

@@ -351,6 +351,7 @@ impl App {
                 .map(|item| match item {
                     Item::Pr(row) => Hit::Row(row.pr.number),
                     Item::Issue(row) => Hit::Issue(row.issue.number),
+                    Item::Unit(_) | Item::Merged(_) => Hit::Nothing,
                 })
                 .collect(),
             unread: items

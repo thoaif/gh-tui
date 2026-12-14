@@ -217,6 +217,9 @@ says how long the value lasts: `change` (the default), `push`, `never` or a date
 `2027-01-15`. It is kept with the value, and nothing ends a value yet. `set` does not use the
 network.
 
+gh-tui ships one such field, `started`: a yes/no on issues, for work that has started,
+which lasts until you clear it. A `[field.started]` of yours replaces it.
+
 The values are kept in the records file under `fields`, with who set them, when, the basis
 and the reason, and `list --json` prints them. No column or filter shows them yet. A TUI that
 is open reads a new value within a few seconds. [docs/fields.md](docs/fields.md) lists every
@@ -300,6 +303,44 @@ In a stack of pull requests, often only one of them says `Closes`. With
 `join_stacks = true` in `[units]`, the rest of the stack joins that one's unit. A stack
 that closes issues of more than one unit stays as it is.
 
+`gh-tui list --units` prints each unit with its parts, and `--filter` picks units:
+
+```
+gh-tui list --units
+gh-tui list --units --filter "role:reviewer pr.requested:@me"
+gh-tui list --units --filter "has:merged no:pr no:issue"
+```
+
+A filter reaches the parts of a unit through `issue.`, `pr.` and `merged.` in front of a
+field:
+
+- `issue.` reaches its open issues. A closed issue has no fields.
+- `pr.` reaches its open pull requests, drafts included.
+- `merged.` reaches its pull requests merged within `keep_done`. GitHub gives only their
+  number, title, author, target branch and when they merged (`merged.updated`).
+
+A condition on parts holds when one of them passes it: `pr.decision:approved` holds when
+one open pull request is approved. `all:` in front asks that each part of that kind passes
+it, and that there is one: `all:pr.draft:no`. `has:pr`, `no:issue` and `has:merged` ask
+whether the unit has such parts, and `has:issue.assignees` whether one of its issues has
+assignees.
+
+A unit has a few fields of its own: `number` is its key, `title` the title of the issue
+it is saved under (or of its pull request), `updated` the latest change to one of its
+parts, and `role` what you do in it:
+
+| Role | You are |
+|---|---|
+| `implementer` | Assigned to one of its issues, or the author of one of its pull requests |
+| `reviewer` | Asked for a review on one of its pull requests, or with a review there that stands |
+| `reporter` | The author of one of its issues |
+
+Mark that work on an issue has started with `gh-tui set 81 started=yes --basis TOKEN`, and
+find it with `issue.started:yes`. `started` ships with gh-tui as a field of your own on
+issues that lasts until you clear it. A unit is unread when one of its parts is, and a word
+searches the unit and each of its parts. `list --units` leaves what is read or unread as
+it was, and has no JSON yet.
+
 ## Filters
 
 A filter picks pull requests and issues with a query close to GitHub's search. `gh-tui list
@@ -322,19 +363,21 @@ gh-tui list --json --filter "is:unread was:author_responded"
   | Text | `title`, `note`, `base` | A part, ignoring case. `base` is a branch, so it matches whole. | `title:login` |
   | People | `author`, `assignees`, `requested`, `reviewed_by`, `involves` | A login, or `@me` for you | `assignee:@me` |
   | Select | `status`, `was`, `notes`, `kind` | An option, by its id or its name | `status:"Changes Requested"` |
-  | Tags | `labels` | One of the labels, whole | `label:bug` |
+  | Tags | `labels`, `role` | One of the labels, whole | `label:bug` |
   | Number | `number`, `comments` | That number, or with `>`, `>=`, `<` or `<=` | `comments:>=3` |
   | Time | `updated`, `changed` | How long ago, with `<` or `>`, in `min`, `h`, `d` or `w` | `updated:<7d` |
-  | Yes/no | `draft`, `quiet` | `yes` or `no` | `draft:no` |
+  | Yes/no | `draft`, `quiet`, `started` | `yes` or `no` | `draft:no` |
   | Refs | `fixes`, `depends_on` | A number | `fixes:108` |
 
   `label` and `assignee` work for `labels` and `assignees`, and `fix` for `fixes`.
   [Fields of your own](#fields-of-your-own) compare in the way of their type too:
   `effort:>=3`.
-- `is:pr` and `is:issue` ask for a kind of item, and `is:unread` and `is:read` whether you
-  read it since its status changed. `is:draft` and `is:quiet` ask whether a yes/no field
+- `is:pr`, `is:issue` and `is:unit` ask for a kind of item, and `is:unread` and `is:read`
+  whether you read it since its status changed. `is:draft` and `is:quiet` ask whether a yes/no field
   says yes.
 - `has:FIELD` and `no:FIELD` ask whether a field has a value: `no:assignees`.
+- On a [unit of work](#units-of-work), `issue.`, `pr.` and `merged.` reach its parts:
+  `pr.draft:no`, `all:pr.draft:no`, `has:merged`.
 - `involves` is everyone `m` counts: on a pull request its author, the reviewers asked,
   those with a standing review and its assignees, and on an issue its author, its
   assignees and those who wrote one of its latest comments.

@@ -80,3 +80,11 @@ rules = [
   { when = "is:issue team_commented:yes",                    then = "answered" },
   { when = "is:issue",                                       then = "new" },
 ]
+
+# Fields you set with `gh-tui set`. A [field.KEY] of your own with the same key replaces one.
+
+# Work on the issue has started.
+[field.started]
+on = "issue"
+type = "yes/no"
+until = "never"
