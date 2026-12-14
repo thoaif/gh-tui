@@ -446,8 +446,6 @@ fn explain(repo: &str, config: &Config, number: u64, key: &str) -> Result<()> {
         );
     }
     let snapshot = github::fetch(repo)?;
-    // Drafts and skipped bases too: the rules give them a status, though `list` leaves
-    // them out.
     let every = RepoRules {
         include_drafts: true,
         skip_bases: Vec::new(),

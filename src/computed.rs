@@ -2,10 +2,9 @@
 //! filter and the option it gives, and the first rule that matches gives the value.
 //! `defaults.toml` ships the rules of `status`. In the config, `[field.KEY]` adds rules to
 //! them with `extra`, replaces them with `rules`, or defines a field of your own, and
-//! `[repo."OWNER/NAME".field.KEY]` does the same in one repository. When the rules the
-//! config gives a field are broken, the field keeps the shipped ones, and
-//! [`Computed::problems`] says why. See
-//! `docs/adr/0010-broken-rules-give-way-to-the-shipped-ones.md`.
+//! `[repo."OWNER/NAME".field.KEY]` does the same in one repository.
+//! `docs/adr/0010-broken-rules-give-way-to-the-shipped-ones.md` says what happens when they
+//! are broken.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -52,7 +51,6 @@ pub struct Rule {
     pub then: String,
 }
 
-/// A rule added to the shipped ones, just before the first of them that gives `before`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Extra {
@@ -61,14 +59,12 @@ pub struct Extra {
     pub then: String,
 }
 
-/// A field worked out by rules, ready to give its value.
 #[derive(Debug)]
 pub struct Field {
     pub key: String,
     pub name: String,
     pub options: Vec<OptionConfig>,
     pub choices: Vec<Choice>,
-    /// The kind of item it is on, or `None` for every kind.
     pub only: Option<Kind>,
     pub rules: Vec<Compiled>,
 }
@@ -90,7 +86,6 @@ pub struct Compiled {
 struct Term {
     text: String,
     query: Query,
-    /// The fields it reads, to say what they hold when it fails.
     reads: Vec<fields::Field>,
     asks_kind: bool,
 }
@@ -106,9 +101,7 @@ pub struct Computed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {
     pub key: String,
-    /// One line, for the error row.
     pub text: String,
-    /// The rule's `when`, with carets under the part that is wrong.
     pub carets: Option<String>,
 }
 
@@ -123,7 +116,6 @@ impl fmt::Display for Problem {
 }
 
 impl Default for Computed {
-    /// The shipped rules.
     fn default() -> Self {
         SHIPPED.clone()
     }
@@ -143,8 +135,6 @@ pub fn ships(key: &str) -> bool {
     SHIPPED_TABLES.contains_key(key)
 }
 
-/// What a rule reads besides the item: the time that ages count back from, and nothing
-/// else, so that a field has the same value wherever it is worked out.
 pub fn context(now: Timestamp) -> Context<'static> {
     Context {
         viewer: "",
@@ -154,9 +144,6 @@ pub fn context(now: Timestamp) -> Context<'static> {
     }
 }
 
-/// Checks a `[field.KEY]` with rules as the config loads, for what can never work. What the
-/// rules mean is checked when they are worked out, where a broken rule gives way to the
-/// shipped ones instead of stopping gh-tui.
 pub fn check(key: &str, table: &FieldConfig) -> Result<(), String> {
     let ships = ships(key);
     let set = [
@@ -197,7 +184,6 @@ pub fn check(key: &str, table: &FieldConfig) -> Result<(), String> {
 }
 
 impl Field {
-    /// The option of the first rule that matches `item`, or `None` when none does.
     pub fn value(&self, item: Item, cx: &Context) -> Option<&str> {
         if self.only.is_some_and(|only| only != item.kind()) {
             return None;
@@ -216,8 +202,6 @@ impl Field {
 }
 
 impl Computed {
-    /// The fields worked out by rules in `repo`, or for `None`, in a repository that the
-    /// config gives nothing of its own.
     pub fn new(config: &Config, repo: Option<&str>) -> Self {
         let mut tables: BTreeMap<&str, (&FieldConfig, String)> = config
             .field
@@ -313,7 +297,6 @@ impl Computed {
         Self { fields, problems }
     }
 
-    /// Every field, each after those its rules read.
     pub fn fields(&self) -> &[Arc<Field>] {
         &self.fields
     }
@@ -331,8 +314,6 @@ impl Computed {
         &self.problems
     }
 
-    /// The rules of `key` in order, whether each matches `item`, and the first condition of
-    /// each that fails, as `gh-tui explain` prints them.
     pub fn explain(&self, key: &str, item: Item, now: Timestamp) -> Option<String> {
         let field = self.get(key)?;
         let cx = context(now);
@@ -436,14 +417,12 @@ struct Plan {
     rules: Vec<Planned>,
     /// From the config, rather than the shipped rules alone.
     written: bool,
-    /// The fields worked out by rules that its rules read.
     reads: BTreeSet<String>,
 }
 
 struct Planned {
     rule: Rule,
     from: Option<String>,
-    /// Where it is, for a message: `from`, or its place among the shipped rules.
     place: String,
 }
 
@@ -501,8 +480,6 @@ fn shipped_rules(table: &FieldConfig) -> Vec<Planned> {
         .collect()
 }
 
-/// The rules `table`, written `at`, gives the field `key`: its own `rules` or else the
-/// shipped ones, with its `extra` rules among them.
 fn written(
     key: &str,
     table: &FieldConfig,
@@ -556,8 +533,6 @@ fn written(
     Ok(plan)
 }
 
-/// Checks that each rule gives one of the options and that its `when` parses, and notes the
-/// fields of `keys` that the rules read.
 fn checked(key: &str, mut plan: Plan, keys: &BTreeSet<&str>) -> Result<Plan, Why> {
     for planned in &plan.rules {
         let Rule { when, then } = &planned.rule;
@@ -621,8 +596,6 @@ fn compile(key: &str, plan: Plan, registry: &Registry, stored: &[&str]) -> Resul
     })
 }
 
-/// Until option ids take the place of the `Status` and `IssueStatus` enums, each pull
-/// request and each issue needs a status that its enum holds.
 fn statuses_fit(rules: &[Compiled]) -> Result<(), Why> {
     let kinds = [
         (
@@ -667,7 +640,6 @@ fn statuses_fit(rules: &[Compiled]) -> Result<(), Why> {
     Ok(())
 }
 
-/// The first condition in `filter` that reads what rules cannot read yet, with why.
 fn unreadable(
     filter: &Filter,
     registry: &Registry,
@@ -775,7 +747,6 @@ fn problem(key: &str, why: Why) -> Problem {
     }
 }
 
-/// The condition as `when` writes it, with its `-`.
 fn text(term: &Filter, when: &str) -> String {
     fn first(filter: &Filter) -> Range<usize> {
         match filter {
@@ -878,7 +849,6 @@ mod tests {
         prs.chain(issues).collect()
     }
 
-    /// The items whose status `config` changes in `repo`, with their status before and after.
     fn changed(
         config: &Config,
         repo: &str,

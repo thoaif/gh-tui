@@ -129,8 +129,6 @@ impl Config {
         }
     }
 
-    /// The rules for `repo`, with its fields worked out by rules. GitHub names ignore letter
-    /// case.
     pub fn rules(&self, repo: &str) -> RepoRules {
         let mut rules = self
             .written(repo)
@@ -140,7 +138,7 @@ impl Config {
         rules
     }
 
-    /// `[repo."OWNER/NAME"]` for `repo` as the config writes it, with its name as written.
+    /// GitHub names ignore letter case.
     pub fn written(&self, repo: &str) -> Option<(&str, &RepoRules)> {
         self.repo
             .iter()

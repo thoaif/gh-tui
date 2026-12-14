@@ -36,7 +36,6 @@ pub struct FieldConfig {
     pub min: Option<i64>,
     pub max: Option<i64>,
     pub until: Option<Until>,
-    /// In order: the first that matches gives the value.
     pub rules: Option<Vec<Rule>>,
     pub extra: Vec<Extra>,
 }

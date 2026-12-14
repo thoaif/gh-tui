@@ -27,8 +27,6 @@ pub struct RepoRules {
     pub view: crate::views::Defs,
     #[serde(deserialize_with = "crate::stored::tables")]
     pub field: BTreeMap<String, FieldConfig>,
-    /// The fields worked out by rules here. [`crate::config::Config::rules`] fills it in,
-    /// and the default is the shipped rules.
     #[serde(skip)]
     pub computed: Computed,
 }
@@ -171,7 +169,6 @@ fn row(pr: &Pr, rules: &RepoRules, depends_on: Option<u64>, now: Timestamp) -> R
     }
     let mut row = Row {
         pr: pr.clone(),
-        // The rules cannot read the status, so this one stands only until they give it.
         status: Status::NotReviewed,
         standing: standing
             .into_iter()

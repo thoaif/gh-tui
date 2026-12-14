@@ -248,8 +248,6 @@ impl Registry {
         self
     }
 
-    /// Adds the fields worked out by rules that it does not have yet. It has `status`
-    /// already, which reads the status the rules put on the row.
     pub fn with_computed<'c>(
         mut self,
         computed: impl IntoIterator<Item = &'c Arc<computed::Field>>,

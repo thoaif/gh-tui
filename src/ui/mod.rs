@@ -1871,7 +1871,6 @@ impl App {
         let counts = self.counts();
         let tiles = area.width >= TILES_FROM;
         let quiet_tile = area.width >= QUIET_TILE_FROM;
-        // GitHub's error, or else what is wrong with the rules or the plugins.
         let problems: Vec<&str> = self
             .rules
             .computed
