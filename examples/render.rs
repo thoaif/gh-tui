@@ -20,7 +20,8 @@ use std::fmt::Write as _;
 use anyhow::{Context as _, bail};
 use gh_tui::config::{Config, Theme};
 use gh_tui::github;
-use gh_tui::records::{Record, Records, basis, issue_basis};
+use gh_tui::records::{Kind, Record, Records, basis, issue_basis};
+use gh_tui::rules::{self, RepoRules};
 use gh_tui::ui::App;
 use jiff::Timestamp;
 use ratatui::Terminal;
@@ -121,6 +122,30 @@ fn main() -> anyhow::Result<()> {
                 false,
             ),
         ]);
+        // What an earlier run saw: since then #105 and issue #97 have changed status,
+        // and #113 has opened. They come out unread, and the bottom row tells of them.
+        let earlier = now - jiff::SignedDuration::from_hours(20);
+        let rows = rules::rows(&snapshot, &RepoRules::default());
+        let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
+        let statuses: Vec<(u64, &str)> = rows
+            .iter()
+            .filter(|row| row.pr.number != 113)
+            .map(|row| match row.pr.number {
+                105 => (105, "author_responded"),
+                number => (number, row.status.id()),
+            })
+            .collect();
+        records.observe(Kind::Pr, &open, &statuses, earlier);
+        let issue_rows = rules::issue_rows(&issues, now, 30);
+        let open: Vec<u64> = issue_rows.iter().map(|row| row.issue.number).collect();
+        let statuses: Vec<(u64, &str)> = issue_rows
+            .iter()
+            .map(|row| match row.issue.number {
+                97 => (97, "answered"),
+                number => (number, row.status.id()),
+            })
+            .collect();
+        records.observe(Kind::Issue, &open, &statuses, earlier);
     })?;
 
     let config = Config {

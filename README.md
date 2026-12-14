@@ -67,8 +67,8 @@ panel sits beside the list; on a narrower terminal it covers the list.
 ![Stacks: a chain of three pull requests on main drawn as a tree, then the ones with nothing stacked on them](docs/screenshots/stacks.png)
 
 **Issues** is a table of the open issues, with its own tiles: whose move each issue waits
-for, the pull request that will close it (with that pull request's own status glyph), its
-labels and your note. The issues are read the first time the tab opens, then with every
+for, the pull request that will close it (its number in the color of that pull request's
+status), its labels and your note. The issues are read the first time the tab opens, then with every
 read. The details give the evidence for the status: who spoke last, and when, and how many
 comments came from the team and how many from others.
 
@@ -78,29 +78,30 @@ comments came from the team and how many from others.
 
 The first rule that matches gives the status:
 
-| Status | Glyph | Rule |
-|---|---|---|
-| Author Responded | `◆` | GitHub's review decision is "changes requested", and since the last request for changes the author has both pushed a commit and replied. Nothing has said yet whether that deals with the request. |
-| Changes Requested | `▲` | GitHub's review decision is "changes requested", and the author has not done both. |
-| Review Requested | `●` | A review is requested and still open. |
-| Reviewed | `✓` | Someone other than the author has a standing review. |
-| Not Reviewed | `○` | None of the above. |
+| Status | Rule |
+|---|---|
+| Author Responded | GitHub's review decision is "changes requested", and since the last request for changes the author has both pushed a commit and replied. Nothing has said yet whether that deals with the request. |
+| Changes Requested | GitHub's review decision is "changes requested", and the author has not done both. |
+| Review Requested | A review is requested and still open. |
+| Reviewed | Someone other than the author has a standing review. |
+| Not Reviewed | None of the above. |
 
-Each status has its own color and its own glyph, and its name is always printed. The colors
-alone do not hold up for color-blind readers.
+Each status has its own color, and its name is always printed in it. The colors alone do
+not hold up for color-blind readers, so the name carries the status. Where a name does not
+fit, a short one takes its place, such as Changes for Changes Requested.
 
-An issue status borrows the glyph, color and number key of the pull request status that
-means the same move, so `○` still means nobody has acted and `▲` that the other side has
-the next move. The team is anyone GitHub calls an owner, member or collaborator of the
-repository. Bots count for neither side, and labels do not count as acting.
+An issue status borrows the color and number key of the pull request status that means the
+same move, so gray still means nobody has acted and peach that the other side has the next
+move. The team is anyone GitHub calls an owner, member or collaborator of the repository.
+Bots count for neither side, and labels do not count as acting.
 
-| Issue status | Glyph | Rule |
-|---|---|---|
-| Fix Open | `✓` | An open pull request here will close it when it merges: `Closes #95`, or the link in GitHub's sidebar. |
-| Needs Reply | `◆` | Someone outside the team commented after the team's last comment. |
-| Assigned | `●` | Someone is assigned. |
-| Answered | `▲` | Someone on the team commented last. |
-| New | `○` | None of the above. An issue the team filed itself is New until someone comments or is assigned. |
+| Issue status | Rule |
+|---|---|
+| Fix Open | An open pull request here will close it when it merges: `Closes #95`, or the link in GitHub's sidebar. |
+| Needs Reply | Someone outside the team commented after the team's last comment. |
+| Assigned | Someone is assigned. |
+| Answered | Someone on the team commented last. |
+| New | None of the above. An issue the team filed itself is New until someone comments or is assigned. |
 
 **Quiet** (`◷`) is a flag on top of the status: no comment or change in 30 days
 (`quiet_days`). Answered cannot tell a question to the reporter from "thanks, we will look
@@ -188,6 +189,56 @@ Records are kept in `~/.local/share/gh-tui/OWNER/NAME.json`. GitHub numbers issu
 requests from one sequence, so a number never names both. A TUI that is open shows a
 note written from the command line within a few seconds.
 
+## Unread
+
+Every change of status makes a pull request or an issue unread, so you can see at a glance
+what moved since you last looked. An unread one has a blue `●` in a cell of its own at the
+left of its row, in List, Stacks and Issues.
+
+- A change counts even if it changes back before you look. Every change on GitHub counts,
+  yours included. A status you set in gh-tui, by assigning yourself to an issue with `a`,
+  is read at once.
+- A new pull request or issue is unread. While the inbox has no pull request yet, as on the
+  first run, a read of GitHub reads them all, so nothing starts unread. The same goes for
+  issues, which are first read when the Issues tab opens.
+- Opening the details or the preview reads the item it shows, once each time they open on
+  it. `u` marks the selected one read, or unread again, and that sticks while the details
+  stay open on it.
+- After a read of GitHub that changed a status, the bottom row says so for 10 seconds or
+  until you press a key: `● #105 Changes Requested → Author Responded`, or
+  `● 3 status changes` followed by each one. gh-tui stays on the tab you are in.
+
+`gh-tui list` reads GitHub too, and marks what changed in the same way, so a script sees
+what the TUI sees. A TUI that is open still tells of a change that `list` saw first.
+
+```
+gh-tui list --unread
+gh-tui list --json
+gh-tui mark 105 --read
+gh-tui mark 105 --unread
+```
+
+In the JSON, `unread` says whether the status changed, or the item is new, since you last
+read it. `was` is the status an unread one had when you last read it, and `null` for a new
+one or one that is read. `mark` does not use the network.
+
+The records file keeps what gh-tui saw in an `inbox` map, beside the notes:
+
+```json
+"inbox": { "114": {
+  "kind": "pr",
+  "seen": { "status": "changes_requested" },
+  "changed": "2026-12-14T10:02:00Z",
+  "read": null,
+  "was": { "status": "author_responded" }
+} }
+```
+
+`seen` is the status gh-tui last saw, `changed` when it last saw it change, `read` when you
+read it (`null` while it is unread), and `was` the status as you last read it. `kind` says
+whether the number is a pull request or an issue, since each read of GitHub reads one kind.
+A pull request or an issue that closes leaves the map.
+
 ## Plugins
 
 A plugin is a program that adds keys, asks you to pick from a list (a popup that you
@@ -223,6 +274,7 @@ A plugin runs as you. Read one before you install it.
 | `y` | Copy its link, with OSC 52 |
 | `n` | Write a note (`Ctrl+S` saves it, `Esc` drops it) |
 | `a` | Assign yourself on GitHub, after you say yes (`y` or `Enter` assigns, `n` or `Esc` does not) |
+| `u` | Mark the pull request or issue read, or unread again |
 | `1` to `5` | Show one status |
 | `6` | Show the quiet issues (issues) |
 | `0` | Show all |
@@ -233,7 +285,7 @@ A plugin runs as you. Read one before you install it.
 | `Tab` | List, Stacks and Issues in turn (`Shift+Tab` goes back) |
 | `i` | Go to the issue the pull request will close |
 | `f` | Go to the pull request that will close the issue |
-| `p` | Preview the pull request or issue, rendered (`j` `k` `Space` `PgUp` `PgDn` `g` `G` scroll, `z` unfolds a pull request's resolved threads and bots' comments, `t` light or dark, `n` note, `o` open, `y` copy the link, `Esc` closes) |
+| `p` | Preview the pull request or issue, rendered (`j` `k` `Space` `PgUp` `PgDn` `g` `G` scroll, `z` unfolds a pull request's resolved threads and bots' comments, `t` light or dark, `n` note, `u` read or unread, `o` open, `y` copy the link, `Esc` closes) |
 | `r` | Read GitHub again |
 | `?` | The list of keys |
 | `q` or `Ctrl+C` | Quit |
@@ -275,6 +327,13 @@ ignore_reviewers = ["some-review-bot"]
 enabled = false
 # Move a key, by the name of its action.
 keys = { go = "H" }
+
+[unread]
+# What reads an item: "details" (the default), opening its details or its preview, or
+# "key", only u.
+read_when = "details"
+# Say in the bottom row which statuses a read of GitHub changed. true is the default.
+notify = true
 ```
 
 One read of a repository with 60 open pull requests costs about 60 of GitHub's 5,000 API
@@ -316,7 +375,8 @@ status and one stack, `tests/fixtures/issues.json` one with an issue for every i
 `tests/fixtures/pull-104.json` the conversation of one pull request, for their previews.
 `tests/ui.rs` drives the TUI with keys and clicks through ratatui's `TestBackend` and reads
 the screen it draws. The `render` example draws it the same way and prints the frame, as
-text or, with `--ansi`, in color for a terminal:
+text or, with `--ansi`, in color for a terminal. Its records file has notes, and an inbox
+from which #105, #113 and issue #97 come out unread:
 
 ```
 cargo run --example render -- --keys "j j Enter"

@@ -83,6 +83,12 @@ pub(super) struct Preview {
     rows: usize,
 }
 
+impl Preview {
+    pub(super) fn number(&self) -> u64 {
+        self.subject.number()
+    }
+}
+
 /// What a preview shows, as the list had it when the preview opened, and its text once
 /// read.
 enum Subject {
@@ -360,6 +366,7 @@ impl App {
             KeyCode::Char('t') => self.act(Action::PreviewTheme),
             KeyCode::Char('z') => self.act(Action::Unfold),
             KeyCode::Char('n') => self.act(Action::Note),
+            KeyCode::Char('u') => self.act(Action::ToggleRead),
             KeyCode::Char('o') => self.act(Action::Open),
             KeyCode::Char('y') => self.act(Action::Copy),
             KeyCode::Esc | KeyCode::Char('p' | 'q') => self.act(Action::ClosePreview),
@@ -876,7 +883,7 @@ fn pull_header(pen: &Pen, row: &Row, talk: &Conversation, closes: &[u64]) -> Vec
     ];
     lines.push(Line::from(fit(about, width)));
     let mut status = vec![Span::styled(
-        format!("{} {}", theme::glyph(row.status), row.status.name()),
+        row.status.name(),
         Style::new().fg(p.status(row.status)).bold(),
     )];
     if pr.is_draft {
@@ -1271,7 +1278,7 @@ fn header(
     }
     lines.push(Line::from(fit(about, width)));
     let mut status = vec![Span::styled(
-        format!("{} {}", theme::issue_glyph(row.status), row.status.name()),
+        row.status.name(),
         Style::new().fg(p.issue_status(row.status)).bold(),
     )];
     if let Some(fix) = issue.fixes.first() {

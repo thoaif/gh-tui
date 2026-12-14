@@ -7,8 +7,8 @@ use serde::Serialize;
 
 use gh_tui::config::{self, Config};
 use gh_tui::github;
-use gh_tui::records::{self, Record, Records, Standing, basis, issue_basis};
-use gh_tui::rules::{self, IssueRow, Row};
+use gh_tui::records::{self, Kind, Record, Records, Standing, basis, issue_basis};
+use gh_tui::rules::{self, IssueRow, IssueStatus, Row, Status};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -26,7 +26,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Print the open pull requests with their review status, or the open issues with
-    /// theirs.
+    /// theirs. Marks what changed since gh-tui last looked unread, as the TUI does.
     List {
         /// Print JSON, with the basis token that `note` takes.
         #[arg(long)]
@@ -34,6 +34,10 @@ enum Cmd {
         /// The open issues instead of the pull requests.
         #[arg(long)]
         issues: bool,
+        /// Only the unread ones: those whose status changed since you last read them, and
+        /// new ones.
+        #[arg(long)]
+        unread: bool,
     },
     /// Write a note on a pull request or an issue. Replaces the note it had. Does not use
     /// the network.
@@ -68,6 +72,18 @@ enum Cmd {
         #[arg(long, conflicts_with = "set")]
         clear: bool,
     },
+    /// Mark a pull request or an issue read, or unread again. Does not use the network.
+    #[command(group = clap::ArgGroup::new("state").required(true))]
+    Mark {
+        /// The pull request's or the issue's number.
+        number: u64,
+        /// Mark it read.
+        #[arg(long, group = "state")]
+        read: bool,
+        /// Mark it unread again.
+        #[arg(long, group = "state")]
+        unread: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -75,12 +91,16 @@ fn main() -> Result<()> {
     let repo = config::repo(cli.repo.as_deref())?;
     match cli.command {
         None => gh_tui::ui::run(repo, &Config::load(cli.config.as_deref())?),
-        Some(Cmd::List { json, issues }) => {
+        Some(Cmd::List {
+            json,
+            issues,
+            unread,
+        }) => {
             let config = Config::load(cli.config.as_deref())?;
             if issues {
-                list_issues(&repo, &config, json)
+                list_issues(&repo, &config, json, unread)
             } else {
-                list(&repo, &config, json)
+                list(&repo, &config, json, unread)
             }
         }
         Some(Cmd::Note {
@@ -139,13 +159,37 @@ fn main() -> Result<()> {
             })?;
             Ok(())
         }
+        Some(Cmd::Mark { number, read, .. }) => {
+            let path = records::path(&repo)?;
+            let mut found = false;
+            Records::update(&path, |records| {
+                found = records.mark(number, read, Timestamp::now());
+            })?;
+            if !found {
+                bail!(
+                    "gh-tui has not seen #{number} open: `gh-tui list` reads the pull requests, \
+                     and `gh-tui list --issues` the issues"
+                );
+            }
+            Ok(())
+        }
     }
 }
 
-fn list(repo: &str, config: &Config, json: bool) -> Result<()> {
+fn list(repo: &str, config: &Config, json: bool, unread: bool) -> Result<()> {
     let snapshot = github::fetch(repo)?;
-    let records = Records::load(&records::path(repo)?)?;
-    let rows = rules::rows(&snapshot, &config.rules(repo));
+    let mut rows = rules::rows(&snapshot, &config.rules(repo));
+    let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
+    let statuses: Vec<(u64, &str)> = rows
+        .iter()
+        .map(|row| (row.pr.number, row.status.id()))
+        .collect();
+    let records = Records::update(&records::path(repo)?, |records| {
+        records.observe(Kind::Pr, &open, &statuses, snapshot.fetched_at);
+    })?;
+    if unread {
+        rows.retain(|row| records.is_unread(row.pr.number));
+    }
     if json {
         let listing = Listing {
             repo,
@@ -157,7 +201,8 @@ fn list(repo: &str, config: &Config, json: bool) -> Result<()> {
     }
     for row in &rows {
         println!(
-            "#{:<5} {:<18} {:<6} {:<24} {}",
+            "{} #{:<5} {:<18} {:<6} {:<24} {}",
+            dot(&records, row.pr.number),
             row.pr.number,
             row.status.name(),
             notes(records.standing(&row.pr)),
@@ -169,13 +214,23 @@ fn list(repo: &str, config: &Config, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn list_issues(repo: &str, config: &Config, json: bool) -> Result<()> {
+fn list_issues(repo: &str, config: &Config, json: bool, unread: bool) -> Result<()> {
     let issues = github::fetch_issues(repo)?;
-    let records = Records::load(&records::path(repo)?)?;
     if !issues.enabled {
         bail!("{repo} has issues turned off on GitHub");
     }
-    let rows = rules::issue_rows(&issues, Timestamp::now(), config.quiet_days);
+    let mut rows = rules::issue_rows(&issues, Timestamp::now(), config.quiet_days);
+    let open: Vec<u64> = rows.iter().map(|row| row.issue.number).collect();
+    let statuses: Vec<(u64, &str)> = rows
+        .iter()
+        .map(|row| (row.issue.number, row.status.id()))
+        .collect();
+    let records = Records::update(&records::path(repo)?, |records| {
+        records.observe(Kind::Issue, &open, &statuses, issues.fetched_at);
+    })?;
+    if unread {
+        rows.retain(|row| records.is_unread(row.issue.number));
+    }
     if json {
         let listing = IssueListing {
             repo,
@@ -187,7 +242,8 @@ fn list_issues(repo: &str, config: &Config, json: bool) -> Result<()> {
     }
     for row in &rows {
         println!(
-            "#{:<5} {:<12} {:<6} {:<6} {}",
+            "{} #{:<5} {:<12} {:<6} {:<6} {}",
+            dot(&records, row.issue.number),
             row.issue.number,
             row.status.name(),
             if row.quiet { "quiet" } else { "" },
@@ -197,6 +253,14 @@ fn list_issues(repo: &str, config: &Config, json: bool) -> Result<()> {
     }
     eprintln!("{} issues in {repo}", rows.len());
     Ok(())
+}
+
+fn dot(records: &Records, number: u64) -> &'static str {
+    if records.is_unread(number) {
+        "●"
+    } else {
+        " "
+    }
 }
 
 fn notes(standing: Option<Standing>) -> &'static str {
@@ -231,6 +295,9 @@ struct Entry<'a> {
     depends_on: Option<u64>,
     updated_at: Timestamp,
     status: &'static str,
+    unread: bool,
+    /// For an unread one, the status it had when you last read it.
+    was: Option<&'static str>,
     reviewed_by: Vec<ReviewedBy<'a>>,
     review_requested: &'a [String],
     assignees: &'a [String],
@@ -288,6 +355,9 @@ struct IssueEntry<'a> {
     created_at: Timestamp,
     updated_at: Timestamp,
     status: &'static str,
+    unread: bool,
+    /// For an unread one, the status it had when you last read it.
+    was: Option<&'static str>,
     quiet: bool,
     labels: &'a [String],
     assignees: &'a [String],
@@ -312,6 +382,11 @@ fn issue_entry<'a>(row: &'a IssueRow, records: &'a Records) -> IssueEntry<'a> {
         created_at: issue.created_at,
         updated_at: issue.updated_at,
         status: row.status.name(),
+        unread: records.is_unread(issue.number),
+        was: records
+            .was(issue.number)
+            .and_then(IssueStatus::from_id)
+            .map(IssueStatus::name),
         quiet: row.quiet,
         labels: &issue.labels,
         assignees: &issue.assignees,
@@ -339,6 +414,11 @@ fn entry<'a>(row: &'a Row, records: &'a Records) -> Entry<'a> {
         depends_on: row.depends_on,
         updated_at: pr.updated_at,
         status: row.status.name(),
+        unread: records.is_unread(pr.number),
+        was: records
+            .was(pr.number)
+            .and_then(Status::from_id)
+            .map(Status::name),
         reviewed_by: row
             .standing
             .iter()
@@ -372,7 +452,7 @@ fn entry<'a>(row: &'a Row, records: &'a Records) -> Entry<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::printable;
+    use super::*;
 
     #[test]
     fn printable_drops_escape_sequences() {
@@ -380,5 +460,33 @@ mod tests {
             printable("Fix \x1b[2Jthe\u{9b}31m build\x07"),
             "Fix [2Jthe31m build"
         );
+    }
+
+    #[test]
+    fn the_json_says_what_is_unread_and_what_it_was() {
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let pages = include_str!("../tests/fixtures/rocket.json");
+        let snapshot = github::parse("acme/rocket", pages, now).unwrap();
+        let rows = rules::rows(&snapshot, &Default::default());
+        let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
+        let statuses: Vec<(u64, &str)> = rows
+            .iter()
+            .map(|row| (row.pr.number, row.status.id()))
+            .collect();
+        let mut records = Records::default();
+        let earlier = [(105, "author_responded"), (106, "reviewed")];
+        records.observe(Kind::Pr, &open, &earlier, now);
+        records.observe(Kind::Pr, &open, &statuses, now);
+        let json = |number: u64| {
+            let row = rows.iter().find(|row| row.pr.number == number).unwrap();
+            serde_json::to_value(entry(row, &records)).unwrap()
+        };
+        assert_eq!(json(105)["status"], "Changes Requested");
+        assert_eq!(json(105)["unread"], true);
+        assert_eq!(json(105)["was"], "Author Responded");
+        assert_eq!(json(106)["unread"], false);
+        assert_eq!(json(106)["was"], serde_json::Value::Null);
+        assert_eq!(json(101)["unread"], true, "new since the first read");
+        assert_eq!(json(101)["was"], serde_json::Value::Null);
     }
 }
