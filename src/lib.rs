@@ -6,6 +6,7 @@
 //! marks. [`ui`] is the only module that draws.
 
 pub mod config;
+pub mod fields;
 pub mod github;
 pub mod model;
 pub mod plugins;
