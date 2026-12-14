@@ -12,4 +12,5 @@ pub mod plugins;
 pub mod records;
 pub mod rules;
 pub mod ui;
+pub mod units;
 mod worker;

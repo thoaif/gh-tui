@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
 use crate::rules::RepoRules;
+use crate::units::UnitSettings;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,6 +33,8 @@ pub struct Config {
     pub repo: BTreeMap<String, RepoRules>,
     /// Settings per plugin, keyed by the plugin's name.
     pub plugin: BTreeMap<String, PluginSettings>,
+    /// How issues and their pull requests make units of work.
+    pub units: UnitSettings,
 }
 
 impl Default for Config {
@@ -43,6 +46,7 @@ impl Default for Config {
             quiet_days: 30,
             repo: BTreeMap::new(),
             plugin: BTreeMap::new(),
+            units: UnitSettings::default(),
         }
     }
 }

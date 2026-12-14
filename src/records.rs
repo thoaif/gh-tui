@@ -2,7 +2,7 @@
 //! kept in one JSON file per repository, which the TUI and the `note` command both write.
 //! GitHub numbers issues and pull requests from one sequence, so a number never names both.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -33,6 +33,10 @@ pub struct Records {
     /// number. gh-tui stores it and hands it back to the plugin, and never reads it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugins: BTreeMap<String, BTreeMap<u64, serde_json::Value>>,
+    /// Issues linked by hand to the pull requests that work on them, by pull request
+    /// number. A unit of work counts them as it counts GitHub's closing references.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<u64, BTreeSet<u64>>,
 }
 
 /// How a record relates to the pull request as it is now.
@@ -118,6 +122,26 @@ impl Records {
                 .entry(plugin.to_owned())
                 .or_default()
                 .insert(pr, data);
+        }
+    }
+
+    /// Links pull request `pr` to issue `issue` by hand.
+    pub fn link(&mut self, pr: u64, issue: u64) {
+        self.links.entry(pr).or_default().insert(issue);
+    }
+
+    /// Removes the link of pull request `pr` to `issue`, or every link it has when `issue`
+    /// is `None`.
+    pub fn unlink(&mut self, pr: u64, issue: Option<u64>) {
+        let Some(issue) = issue else {
+            self.links.remove(&pr);
+            return;
+        };
+        if let Some(linked) = self.links.get_mut(&pr) {
+            linked.remove(&issue);
+            if linked.is_empty() {
+                self.links.remove(&pr);
+            }
         }
     }
 
@@ -332,5 +356,27 @@ mod tests {
         assert_eq!(records.plugin_data("herdr", 7), None);
         assert!(!records.plugins.contains_key("herdr"), "an empty map goes");
         assert!(records.plugin_data("other", 7).is_some());
+    }
+
+    #[test]
+    fn links_are_kept_per_pull_request_and_removed_one_or_all() {
+        let mut records = Records::default();
+        records.link(104, 95);
+        records.link(104, 96);
+        records.link(104, 95);
+        records.link(110, 88);
+        let text = serde_json::to_string(&records).unwrap();
+        assert!(
+            text.contains(r#""links":{"104":[95,96],"110":[88]}"#),
+            "{text}"
+        );
+        let mut back: Records = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, records);
+        back.unlink(104, Some(95));
+        assert_eq!(back.links[&104], BTreeSet::from([96]));
+        back.unlink(104, Some(96));
+        assert!(!back.links.contains_key(&104), "an empty set goes");
+        back.unlink(110, None);
+        assert!(!serde_json::to_string(&back).unwrap().contains("links"));
     }
 }

@@ -188,6 +188,31 @@ Records are kept in `~/.local/share/gh-tui/OWNER/NAME.json`. GitHub numbers issu
 requests from one sequence, so a number never names both. A TUI that is open shows a
 note written from the command line within a few seconds.
 
+## Units of work
+
+gh-tui is starting to treat an issue and the open pull requests that will close it as one
+unit of work. No tab shows units yet. A pull request joins an issue through GitHub's
+closing references: `Closes #95` in its description, or the link in GitHub's sidebar. An
+issue with two pull requests is one unit, and so is a pull request with the two issues it
+closes, under the first of them. Drafts count, and so do pull requests into the branches
+`skip_bases` leaves out.
+
+A pull request that only mentions an issue can be linked to it by hand:
+
+```
+gh-tui link 104 95            # #104 works on #95
+gh-tui link 104               # print the issues #104 is linked to
+gh-tui link 104 95 --remove   # remove that link
+gh-tui link 104 --remove      # remove every link of #104
+```
+
+Links are kept in the records file, beside the notes. `link` does not use the network, so
+it does not check the numbers: a link to an issue that is not open does nothing.
+
+In a stack of pull requests, often only one of them says `Closes`. With
+`join_stacks = true` in `[units]`, the rest of the stack joins that one's unit. A stack
+that closes issues of more than one unit stays as it is.
+
 ## Plugins
 
 A plugin is a program that adds keys, asks you to pick from a list (a popup that you
@@ -275,6 +300,14 @@ ignore_reviewers = ["some-review-bot"]
 enabled = false
 # Move a key, by the name of its action.
 keys = { go = "H" }
+
+[units]
+# Merged work stays as Done this long, such as "36h" or "7d". "0d" turns that off. The
+# default is "3d".
+keep_done = "3d"
+# Pull requests in a stack that close no issue join the stack's unit, when it has only
+# one. The default is false.
+join_stacks = false
 ```
 
 One read of a repository with 60 open pull requests costs about 60 of GitHub's 5,000 API

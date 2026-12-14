@@ -68,6 +68,17 @@ enum Cmd {
         #[arg(long, conflicts_with = "set")]
         clear: bool,
     },
+    /// Link a pull request by hand to an issue it works on but does not close, so that
+    /// they are one unit of work. Does not use the network.
+    Link {
+        /// The pull request's number.
+        pr: u64,
+        /// The issue's number. Without it, prints the issues the pull request is linked to.
+        issue: Option<u64>,
+        /// Remove the link, or every link of the pull request when no issue is given.
+        #[arg(long)]
+        remove: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -137,6 +148,25 @@ fn main() -> Result<()> {
             Records::update(&path, |records| {
                 records.set_plugin_data(&plugin, pr, data);
             })?;
+            Ok(())
+        }
+        Some(Cmd::Link { pr, issue, remove }) => {
+            let path = records::path(&repo)?;
+            if remove {
+                Records::update(&path, |records| records.unlink(pr, issue))?;
+                return Ok(());
+            }
+            let Some(issue) = issue else {
+                let records = Records::load(&path)?;
+                for issue in records.links.get(&pr).into_iter().flatten() {
+                    println!("{issue}");
+                }
+                return Ok(());
+            };
+            if issue == pr {
+                bail!("#{pr} cannot be linked to itself");
+            }
+            Records::update(&path, |records| records.link(pr, issue))?;
             Ok(())
         }
     }
