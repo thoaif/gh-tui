@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod fields;
+pub mod filter;
 pub mod github;
 pub mod model;
 pub mod plugins;
