@@ -239,6 +239,34 @@ read it (`null` while it is unread), and `was` the status as you last read it. `
 whether the number is a pull request or an issue, since each read of GitHub reads one kind.
 A pull request or an issue that closes leaves the map.
 
+## Units of work
+
+gh-tui is starting to treat an issue and the open pull requests that will close it as one
+unit of work. No tab shows units yet. A pull request joins an issue through GitHub's
+closing references: `Closes #95` in its description, or the link in GitHub's sidebar. An
+issue with two pull requests is one unit, and so is a pull request with the two issues it
+closes, under the first of them. Drafts count, and so do pull requests into the branches
+`skip_bases` leaves out. When one pull request merges and GitHub closes the issue, the
+unit keeps the issue while another of its pull requests is open, or for `keep_done` after
+the merge.
+
+A pull request that only mentions an issue can be linked to it by hand:
+
+```
+gh-tui link 104 95            # #104 works on #95
+gh-tui link 104               # print the issues #104 is linked to
+gh-tui link 104 95 --remove   # remove that link
+gh-tui link 104 --remove      # remove every link of #104
+```
+
+Links are kept in the records file, beside the notes. `link` does not use the network, so
+it does not check the numbers, and a link to a number that names no issue does nothing. A
+linked issue that closes stays in the unit while its pull request is open or merged lately.
+
+In a stack of pull requests, often only one of them says `Closes`. With
+`join_stacks = true` in `[units]`, the rest of the stack joins that one's unit. A stack
+that closes issues of more than one unit stays as it is.
+
 ## Plugins
 
 A plugin is a program that adds keys, asks you to pick from a list (a popup that you
@@ -334,6 +362,14 @@ keys = { go = "H" }
 read_when = "details"
 # Say in the bottom row which statuses a read of GitHub changed. true is the default.
 notify = true
+
+[units]
+# Merged work stays as Done this long, such as "36h" or "7d". "0d" turns that off. The
+# default is "3d".
+keep_done = "3d"
+# Pull requests in a stack that close no issue join the stack's unit, when only one
+# unit in the stack has an issue. The default is false.
+join_stacks = false
 ```
 
 One read of a repository with 60 open pull requests costs about 60 of GitHub's 5,000 API
@@ -371,6 +407,7 @@ cargo fmt --all --check
 
 `tests/fixtures/rocket.json` is a made-up GitHub answer with a pull request for every
 status and one stack, `tests/fixtures/issues.json` one with an issue for every issue status,
+`tests/fixtures/merged.json` one with pull requests merged lately,
 `tests/fixtures/issue-88.json` the text and comments of one issue, and
 `tests/fixtures/pull-104.json` the conversation of one pull request, for their previews.
 `tests/ui.rs` drives the TUI with keys and clicks through ratatui's `TestBackend` and reads

@@ -1,19 +1,18 @@
-//! Reads the open pull requests of a repository with one GraphQL query and its open
-//! issues with another, reads one issue's or pull request's conversation for its preview,
-//! and assigns the viewer to a pull request or an issue, through the `gh` CLI so that this
-//! program holds no token.
+//! Reads a repository's pull requests and issues and assigns the viewer to one, through
+//! the `gh` CLI so that this program holds no token.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::ErrorKind;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context as _, Result, bail};
 use jiff::Timestamp;
 use serde::Deserialize;
 
 use crate::model::{
-    Checks, Comment, Commit, Conversation, Decision, Issue, IssueComment, Issues, Pr, Review,
-    ReviewPost, ReviewState, ReviewThread, Snapshot, Text, Thread, Threads, TimelineItem,
+    Checks, Comment, Commit, Conversation, Decision, Issue, IssueComment, IssueRef, Issues, Merged,
+    MergedPr, Pr, Review, ReviewPost, ReviewState, ReviewThread, Snapshot, Text, Thread, Threads,
+    TimelineItem,
 };
 
 /// One page of 50 issues costs about 3 of the 5,000 API points an hour. Issues need a
@@ -38,6 +37,26 @@ const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $endCursor: St
         latest: comments(last: 1) { nodes { bodyText } }
         closedByPullRequestsReferences(first: 5) {
           nodes { number repository { nameWithOwner } }
+        }
+      }
+    }
+  }
+}";
+
+/// `pullRequests` cannot filter on the time of the merge, so this is a search. One page of
+/// 50 costs about 1 API point, and a few days of merges usually fit in one.
+const MERGED_QUERY: &str = "query($q: String!, $endCursor: String) {
+  rateLimit { remaining }
+  search(query: $q, type: ISSUE, first: 50, after: $endCursor) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      __typename
+      ... on PullRequest {
+        number title url mergedAt isCrossRepository
+        author { login }
+        baseRefName headRefName
+        closingIssuesReferences(first: 5) {
+          nodes { number title repository { nameWithOwner } }
         }
       }
     }
@@ -97,6 +116,9 @@ const QUERY: &str = "query($owner: String!, $name: String!, $endCursor: String) 
         number title url isDraft isCrossRepository updatedAt
         author { login }
         baseRefName headRefName headRefOid
+        closingIssuesReferences(first: 5) {
+          nodes { number title repository { nameWithOwner } }
+        }
         reviewDecision
         labels(first: 20) { nodes { name } }
         assignees(first: 10) { nodes { login } }
@@ -148,6 +170,66 @@ pub fn fetch_issues(repo: &str) -> Result<Issues> {
         &format!("name={name}"),
     ])?;
     parse_issues(repo, &pages, Timestamp::now())
+}
+
+/// Fetches the pull requests of `repo` (`OWNER/NAME`) merged at `since` or later.
+pub fn fetch_merged(repo: &str, since: Timestamp) -> Result<Merged> {
+    // To the second, since the search takes no fraction of one.
+    let since = since.strftime("%Y-%m-%dT%H:%M:%SZ");
+    let pages = gh(&[
+        "api",
+        "graphql",
+        "--paginate",
+        "--slurp",
+        "-f",
+        &format!("query={MERGED_QUERY}"),
+        "-f",
+        &format!("q=repo:{repo} is:pr is:merged merged:>={since}"),
+    ])?;
+    parse_merged(repo, &pages, Timestamp::now())
+}
+
+/// Fetches the issues of `repo` numbered `numbers`, open or closed, with their titles. A
+/// number that names a pull request or nothing is left out. About 1 API point.
+pub fn fetch_issue_refs(repo: &str, numbers: &[u64]) -> Result<Vec<IssueRef>> {
+    if numbers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (owner, name) = split(repo)?;
+    let output = run(&[
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={}", issue_refs_query(numbers)),
+        "-f",
+        &format!("owner={owner}"),
+        "-f",
+        &format!("name={name}"),
+    ])?;
+    // GitHub answers a number that names nothing with an error beside the data, and gh
+    // fails then. The data is still printed.
+    match parse_issue_refs(repo, &String::from_utf8_lossy(&output.stdout)) {
+        Ok(issues) => Ok(issues),
+        Err(_) if !output.status.success() => {
+            bail!("{}", String::from_utf8_lossy(&output.stderr).trim())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// A query with one field per number. `issueOrPullRequest` answers a pull request's
+/// number with its type, where `issue` would answer with an error.
+fn issue_refs_query(numbers: &[u64]) -> String {
+    let numbers: BTreeSet<u64> = numbers.iter().copied().collect();
+    let fields: String = numbers
+        .iter()
+        .map(|n| {
+            format!("i{n}: issueOrPullRequest(number: {n}) {{ __typename ... on Issue {{ number title }} }}\n")
+        })
+        .collect();
+    format!(
+        "query($owner: String!, $name: String!) {{\nrepository(owner: $owner, name: $name) {{\n{fields}}}\n}}"
+    )
 }
 
 /// Fetches issue `number` of `repo` with its comments.
@@ -311,19 +393,23 @@ fn split(repo: &str) -> Result<(&str, &str)> {
 
 /// Runs `gh` with `args` and returns what it printed.
 fn gh(args: &[&str]) -> Result<String> {
-    let output = Command::new("gh").args(args).stdin(Stdio::null()).output();
-    let output = match output {
-        Ok(output) => output,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            bail!("the GitHub CLI `gh` is not installed or not on PATH")
-        }
-        Err(e) => return Err(e).context("could not run `gh`"),
-    };
+    let output = run(args)?;
     if !output.status.success() {
         // gh starts its own messages with `gh:`.
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
     String::from_utf8(output.stdout).context("gh printed text that is not UTF-8")
+}
+
+/// Runs `gh` with `args`, whether it fails or not.
+fn run(args: &[&str]) -> Result<Output> {
+    match Command::new("gh").args(args).stdin(Stdio::null()).output() {
+        Ok(output) => Ok(output),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            bail!("the GitHub CLI `gh` is not installed or not on PATH")
+        }
+        Err(e) => Err(e).context("could not run `gh`"),
+    }
 }
 
 /// Turns the pages `gh api graphql --paginate --slurp` printed into a snapshot.
@@ -339,7 +425,12 @@ pub fn parse(repo: &str, pages: &str, fetched_at: Timestamp) -> Result<Snapshot>
             .data
             .repository
             .with_context(|| format!("GitHub has no repository `{repo}` that you can read"))?;
-        prs.extend(repository.pull_requests.into_iter().map(pr));
+        prs.extend(
+            repository
+                .pull_requests
+                .into_iter()
+                .map(|raw| pr(repo, raw)),
+        );
     }
     prs.sort_by_key(|pr| pr.number);
     Ok(Snapshot {
@@ -351,7 +442,7 @@ pub fn parse(repo: &str, pages: &str, fetched_at: Timestamp) -> Result<Snapshot>
     })
 }
 
-fn pr(raw: RawPr) -> Pr {
+fn pr(repo: &str, raw: RawPr) -> Pr {
     let author = login(raw.author);
     let threads: Vec<RawThread> = raw.review_threads.nodes.into_iter().flatten().collect();
     let answered = threads.iter().filter(|thread| {
@@ -416,8 +507,22 @@ fn pr(raw: RawPr) -> Pr {
             })
             .collect(),
         threads,
+        closes: closes(repo, raw.closing_issues_references),
         author,
     }
+}
+
+/// The issues of `repo` that closing references name. As with `fixes`, an issue in
+/// another repository is not one this program lists.
+fn closes(repo: &str, references: Nodes<RawClosingIssue>) -> Vec<IssueRef> {
+    references
+        .into_iter()
+        .filter(|issue| issue.repository.name_with_owner.eq_ignore_ascii_case(repo))
+        .map(|issue| IssueRef {
+            number: issue.number,
+            title: issue.title,
+        })
+        .collect()
 }
 
 fn review_state(state: &str) -> ReviewState {
@@ -513,6 +618,64 @@ fn issue(repo: &str, raw: RawIssue) -> Issue {
             .map(|pr| pr.number)
             .collect(),
     }
+}
+
+/// Turns the pages `gh api graphql --paginate --slurp` printed for [`MERGED_QUERY`] into
+/// the merged pull requests.
+pub fn parse_merged(repo: &str, pages: &str, fetched_at: Timestamp) -> Result<Merged> {
+    let pages: Vec<MergedPage> =
+        serde_json::from_str(pages).context("unexpected answer from GitHub")?;
+    let mut rate_remaining = None;
+    let mut prs = Vec::new();
+    for page in pages {
+        rate_remaining = page.data.rate_limit.map(|r| r.remaining);
+        for node in page.data.search {
+            let RawSearchNode::PullRequest(raw) = node else {
+                continue;
+            };
+            prs.push(MergedPr {
+                number: raw.number,
+                title: raw.title,
+                url: raw.url,
+                author: login(raw.author),
+                merged_at: raw.merged_at,
+                base: raw.base_ref_name,
+                head: raw.head_ref_name,
+                is_fork: raw.is_cross_repository,
+                closes: closes(repo, raw.closing_issues_references),
+            });
+        }
+    }
+    prs.sort_by_key(|pr| pr.number);
+    Ok(Merged {
+        fetched_at,
+        rate_remaining,
+        prs,
+    })
+}
+
+/// Turns what `gh api graphql` printed for a query from [`issue_refs_query`] into the
+/// issues, by number.
+pub fn parse_issue_refs(repo: &str, answer: &str) -> Result<Vec<IssueRef>> {
+    let answer: IssueRefsAnswer =
+        serde_json::from_str(answer).context("unexpected answer from GitHub")?;
+    let fields = answer
+        .data
+        .and_then(|data| data.repository)
+        .with_context(|| format!("GitHub has no repository `{repo}` that you can read"))?;
+    let mut issues: Vec<IssueRef> = fields
+        .into_values()
+        .flatten()
+        .filter_map(|field| match field {
+            RawIssueOrPr::Issue(issue) => Some(IssueRef {
+                number: issue.number,
+                title: issue.title,
+            }),
+            RawIssueOrPr::Other => None,
+        })
+        .collect();
+    issues.sort_by_key(|issue| issue.number);
+    Ok(issues)
 }
 
 /// Turns what `gh api graphql` printed for [`THREAD_QUERY`] into the issue's thread.
@@ -784,6 +947,7 @@ struct RawPr {
     base_ref_name: String,
     head_ref_name: String,
     head_ref_oid: String,
+    closing_issues_references: Nodes<RawClosingIssue>,
     review_decision: Option<String>,
     labels: Nodes<Label>,
     assignees: Nodes<Author>,
@@ -938,6 +1102,74 @@ struct RawClosingPr {
 #[serde(rename_all = "camelCase")]
 struct RawRepositoryName {
     name_with_owner: String,
+}
+
+#[derive(Deserialize)]
+struct MergedPage {
+    data: MergedData,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MergedData {
+    rate_limit: Option<RateLimit>,
+    search: Nodes<RawSearchNode>,
+}
+
+/// A search for issues gives issues and pull requests. The query asks for pull requests
+/// only.
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum RawSearchNode {
+    PullRequest(RawMergedPr),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMergedPr {
+    number: u64,
+    title: String,
+    url: String,
+    merged_at: Timestamp,
+    is_cross_repository: bool,
+    author: Option<Author>,
+    base_ref_name: String,
+    head_ref_name: String,
+    closing_issues_references: Nodes<RawClosingIssue>,
+}
+
+#[derive(Deserialize)]
+struct RawClosingIssue {
+    number: u64,
+    title: String,
+    repository: RawRepositoryName,
+}
+
+#[derive(Deserialize)]
+struct IssueRefsAnswer {
+    data: Option<IssueRefsData>,
+}
+
+#[derive(Deserialize)]
+struct IssueRefsData {
+    /// One field per number: `null` for a number that names nothing.
+    repository: Option<BTreeMap<String, Option<RawIssueOrPr>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum RawIssueOrPr {
+    Issue(RawIssueRef),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct RawIssueRef {
+    number: u64,
+    title: String,
 }
 
 #[derive(Deserialize)]
@@ -1235,6 +1467,67 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "acme/rocket has no pull request #7"
+        );
+    }
+
+    #[test]
+    fn merged_pull_requests_keep_the_issues_they_close_here() {
+        let pages = include_str!("../tests/fixtures/merged.json");
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let merged = parse_merged("acme/rocket", pages, now).unwrap();
+        assert_eq!(merged.rate_remaining, Some(4937), "from the last page");
+        let numbers: Vec<u64> = merged.prs.iter().map(|pr| pr.number).collect();
+        assert_eq!(numbers, [94, 96, 98], "both pages, by number, and no issue");
+        let fork = &merged.prs[0];
+        assert_eq!((fork.author.as_str(), fork.is_fork), ("ghost", true));
+        let retry = &merged.prs[1];
+        assert_eq!(retry.merged_at, "2026-12-07T15:00:00Z".parse().unwrap());
+        assert_eq!(
+            retry.closes,
+            [IssueRef {
+                number: 89,
+                title: "Uplink handshake times out".into()
+            }],
+            "an issue in another repository is left out"
+        );
+        let timings = &merged.prs[2];
+        assert_eq!(
+            (timings.base.as_str(), timings.head.as_str()),
+            ("fusion/stage-1", "fusion/timings-1")
+        );
+        assert!(timings.closes.is_empty());
+    }
+
+    #[test]
+    fn a_read_by_number_keeps_the_issues_and_drops_the_rest() {
+        let query = issue_refs_query(&[120, 95, 95]);
+        assert_eq!(query.matches("issueOrPullRequest").count(), 2, "{query}");
+        assert!(
+            query.contains("i95: issueOrPullRequest(number: 95)"),
+            "{query}"
+        );
+        // As GitHub answers: #95 is a closed issue, #104 a pull request, and #120 names
+        // nothing, which comes with an error beside the data.
+        let answer = r#"{"data": {"repository": {
+            "i95": {"__typename": "Issue", "number": 95, "title": "Telemetry uploads fail"},
+            "i104": {"__typename": "PullRequest"},
+            "i120": null}},
+            "errors": [{"type": "NOT_FOUND", "path": ["repository", "i120"],
+                "message": "Could not resolve to an issue or pull request with the number of 120."}]}"#;
+        let issues = parse_issue_refs("acme/rocket", answer).unwrap();
+        assert_eq!(
+            issues,
+            [IssueRef {
+                number: 95,
+                title: "Telemetry uploads fail".into()
+            }]
+        );
+        let missing = r#"{"data": {"repository": null}, "errors": [{"type": "NOT_FOUND"}]}"#;
+        assert_eq!(
+            parse_issue_refs("acme/rocket", missing)
+                .unwrap_err()
+                .to_string(),
+            "GitHub has no repository `acme/rocket` that you can read"
         );
     }
 

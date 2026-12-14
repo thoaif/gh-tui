@@ -1,0 +1,104 @@
+[
+ {
+  "data": {
+   "rateLimit": {
+    "remaining": 4938
+   },
+   "search": {
+    "pageInfo": {
+     "hasNextPage": true,
+     "endCursor": "cursor-1"
+    },
+    "nodes": [
+     {
+      "__typename": "PullRequest",
+      "number": 96,
+      "title": "Retry the uplink handshake",
+      "url": "https://github.com/acme/rocket/pull/96",
+      "mergedAt": "2026-12-07T15:00:00Z",
+      "isCrossRepository": false,
+      "author": {
+       "login": "bob"
+      },
+      "baseRefName": "main",
+      "headRefName": "feature/96",
+      "closingIssuesReferences": {
+       "nodes": [
+        {
+         "number": 89,
+         "title": "Uplink handshake times out",
+         "repository": {
+          "nameWithOwner": "acme/rocket"
+         }
+        },
+        {
+         "number": 12,
+         "title": "Share the handshake code",
+         "repository": {
+          "nameWithOwner": "acme/ground"
+         }
+        }
+       ]
+      }
+     },
+     {
+      "__typename": "Issue"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "data": {
+   "rateLimit": {
+    "remaining": 4937
+   },
+   "search": {
+    "pageInfo": {
+     "hasNextPage": false,
+     "endCursor": "cursor-2"
+    },
+    "nodes": [
+     {
+      "__typename": "PullRequest",
+      "number": 98,
+      "title": "Time the stage 1 fusion",
+      "url": "https://github.com/acme/rocket/pull/98",
+      "mergedAt": "2026-12-06T10:00:00Z",
+      "isCrossRepository": false,
+      "author": {
+       "login": "dee"
+      },
+      "baseRefName": "fusion/stage-1",
+      "headRefName": "fusion/timings-1",
+      "closingIssuesReferences": {
+       "nodes": []
+      }
+     },
+     {
+      "__typename": "PullRequest",
+      "number": 94,
+      "title": "Fix the units in the thrust table",
+      "url": "https://github.com/acme/rocket/pull/94",
+      "mergedAt": "2026-12-05T08:00:00Z",
+      "isCrossRepository": true,
+      "author": null,
+      "baseRefName": "main",
+      "headRefName": "patch-1",
+      "closingIssuesReferences": {
+       "nodes": [
+        {
+         "number": 87,
+         "title": "Wrong units in the thrust table",
+         "repository": {
+          "nameWithOwner": "acme/rocket"
+         }
+        }
+       ]
+      }
+     }
+    ]
+   }
+  }
+ }
+]

@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
 use crate::rules::RepoRules;
+use crate::units::UnitSettings;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -33,6 +34,7 @@ pub struct Config {
     /// Settings per plugin, keyed by the plugin's name.
     pub plugin: BTreeMap<String, PluginSettings>,
     pub unread: Unread,
+    pub units: UnitSettings,
 }
 
 impl Default for Config {
@@ -45,6 +47,7 @@ impl Default for Config {
             repo: BTreeMap::new(),
             plugin: BTreeMap::new(),
             unread: Unread::default(),
+            units: UnitSettings::default(),
         }
     }
 }
