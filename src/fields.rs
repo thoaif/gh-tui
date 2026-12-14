@@ -5,9 +5,11 @@
 //! Nothing here draws.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 
+use crate::computed;
 use crate::model::{Checks, Decision, ReviewState};
 use crate::plugins::Shown;
 use crate::records::{Records, Standing};
@@ -163,6 +165,7 @@ enum Source {
     Builtin(fn(Item, &Context) -> Option<Value>),
     Mark(String),
     Stored,
+    Computed(Arc<computed::Field>),
 }
 
 impl Field {
@@ -173,6 +176,7 @@ impl Field {
             Source::Builtin(get) => get(item, cx),
             Source::Mark(plugin) => mark(plugin, item, cx),
             Source::Stored => self.stored(item, cx),
+            Source::Computed(field) => Some(Value::Select(field.value(item, cx)?.to_owned())),
         }?;
         (!value.is_empty()).then_some(value)
     }
@@ -180,7 +184,7 @@ impl Field {
     pub fn plugin(&self) -> Option<&str> {
         match &self.source {
             Source::Mark(plugin) => Some(plugin),
-            Source::Builtin(_) | Source::Stored => None,
+            Source::Builtin(_) | Source::Stored | Source::Computed(_) => None,
         }
     }
 
@@ -241,6 +245,27 @@ impl Registry {
             only: field.only,
             source: Source::Stored,
         }));
+        self
+    }
+
+    /// Adds the fields worked out by rules that it does not have yet. It has `status`
+    /// already, which reads the status the rules put on the row.
+    pub fn with_computed<'c>(
+        mut self,
+        computed: impl IntoIterator<Item = &'c Arc<computed::Field>>,
+    ) -> Self {
+        for field in computed {
+            if self.get(&field.key).is_none() {
+                self.fields.push(Field {
+                    key: field.key.clone(),
+                    aliases: &[],
+                    name: field.name.clone(),
+                    ty: Type::Select(field.choices.clone()),
+                    only: field.only,
+                    source: Source::Computed(Arc::clone(field)),
+                });
+            }
+        }
         self
     }
 

@@ -136,7 +136,7 @@ fn main() -> anyhow::Result<()> {
             })
             .collect();
         records.observe(Kind::Pr, &open, &statuses, earlier);
-        let issue_rows = rules::issue_rows(&issues, now, 30);
+        let issue_rows = rules::issue_rows(&issues, &RepoRules::default(), now, 30);
         let open: Vec<u64> = issue_rows.iter().map(|row| row.issue.number).collect();
         let statuses: Vec<(u64, &str)> = issue_rows
             .iter()

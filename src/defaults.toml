@@ -49,3 +49,34 @@ columns = [
 drop = ["comments", "assignees", "author", "notes", "labels", "fixes"]
 sort = "number"
 tiles = ["status", "quiet"]
+
+# The status of each pull request and issue. The first rule that matches gives it, so a
+# pull request that matches none of the first four is Not Reviewed. Your config can add
+# rules with [[field.status.extra]], or replace them: docs/fields.md says how. The options
+# are fixed for now: a rule's `then` names one of them. An issue option borrows the color
+# and number key of the pull request option it is the same move as.
+[field.status]
+options = [
+  { id = "not_reviewed",      name = "Not Reviewed",      color = "overlay2", key = 1 },
+  { id = "review_requested",  name = "Review Requested",  color = "blue",     key = 2 },
+  { id = "changes_requested", name = "Changes Requested", color = "peach",    key = 3 },
+  { id = "author_responded",  name = "Author Responded",  color = "mauve",    key = 4 },
+  { id = "reviewed",          name = "Reviewed",          color = "green",    key = 5 },
+  { id = "new",         name = "New",         color = "overlay2", key = 1, same_as = "not_reviewed" },
+  { id = "assigned",    name = "Assigned",    color = "blue",     key = 2, same_as = "review_requested" },
+  { id = "answered",    name = "Answered",    color = "peach",    key = 3, same_as = "changes_requested" },
+  { id = "needs_reply", name = "Needs Reply", color = "mauve",    key = 4, same_as = "author_responded" },
+  { id = "fix_open",    name = "Fix Open",    color = "green",    key = 5, same_as = "reviewed" },
+]
+rules = [
+  { when = "is:pr decision:changes_requested responded:yes", then = "author_responded" },
+  { when = "is:pr decision:changes_requested",               then = "changes_requested" },
+  { when = "is:pr has:requested",                            then = "review_requested" },
+  { when = "is:pr has:reviewed_by",                          then = "reviewed" },
+  { when = "is:pr",                                          then = "not_reviewed" },
+  { when = "is:issue has:fixes",                             then = "fix_open" },
+  { when = "is:issue last_word:outside team_commented:yes",  then = "needs_reply" },
+  { when = "is:issue has:assignees",                         then = "assigned" },
+  { when = "is:issue team_commented:yes",                    then = "answered" },
+  { when = "is:issue",                                       then = "new" },
+]

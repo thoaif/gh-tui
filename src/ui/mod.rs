@@ -486,7 +486,7 @@ impl App {
             .iter()
             .map(|row| (row.issue.number, row.status))
             .collect();
-        self.issue_rows = rules::issue_rows(&issues, self.now(), self.quiet_days);
+        self.issue_rows = rules::issue_rows(&issues, &self.rules, self.now(), self.quiet_days);
         let current: Vec<(u64, IssueStatus)> = self
             .issue_rows
             .iter()
@@ -1199,7 +1199,8 @@ impl App {
                     let mut issue = self.issue_rows[index].issue.clone();
                     issue.assignees = assignees;
                     let before = self.issue_rows[index].status;
-                    self.issue_rows[index] = rules::issue_row(&issue, self.now(), self.quiet_days);
+                    self.issue_rows[index] =
+                        rules::issue_row(&issue, &self.rules, self.now(), self.quiet_days);
                     let status = self.issue_rows[index].status;
                     if status != before {
                         let now = self.now();
@@ -1870,11 +1871,19 @@ impl App {
         let counts = self.counts();
         let tiles = area.width >= TILES_FROM;
         let quiet_tile = area.width >= QUIET_TILE_FROM;
-        // GitHub's error, or else what is wrong with the plugins.
+        // GitHub's error, or else what is wrong with the rules or the plugins.
+        let problems: Vec<&str> = self
+            .rules
+            .computed
+            .problems()
+            .iter()
+            .map(|problem| problem.text.as_str())
+            .chain(self.problems.iter().map(String::as_str))
+            .collect();
         let problem = self
             .error
             .clone()
-            .or_else(|| (!self.problems.is_empty()).then(|| self.problems.join("; ")));
+            .or_else(|| (!problems.is_empty()).then(|| problems.join("; ")));
         let [title, tabs, error, strip, tile_row, main, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),

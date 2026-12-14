@@ -547,6 +547,11 @@ impl Query {
         self.root.kind_decides(kind) != Some(false)
     }
 
+    /// Every item of `kind` passes, whatever its fields hold, as with `is:pr`.
+    pub fn passes_every(&self, kind: Kind) -> bool {
+        self.root.kind_decides(kind) == Some(true)
+    }
+
     pub fn names_me(&self) -> bool {
         self.root.names_me()
     }
