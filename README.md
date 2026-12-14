@@ -189,6 +189,31 @@ Records are kept in `~/.local/share/gh-tui/OWNER/NAME.json`. GitHub numbers issu
 requests from one sequence, so a number never names both. A TUI that is open shows a
 note written from the command line within a few seconds.
 
+## Fields of your own
+
+A field of your own holds what you, or a script, decide about a pull request or an issue,
+such as whether a review was addressed or how much work an issue is. `[field.KEY]` in the
+config defines one (see [Config](#config)), and `gh-tui set` sets its value:
+
+```
+gh-tui list --json
+gh-tui set 114 addressed=partly --basis TOKEN --by NAME --why "The deadline point has no reply"
+gh-tui set 81 effort=3 --basis TOKEN
+gh-tui set 114 addressed=
+```
+
+`TOKEN` is the `basis` that `list --json` or `list --issues --json` printed, as for a note.
+`KEY=` clears the value. A value that is not one of the field's options is an error that
+lists them, and a key that names no field of yours lists the fields you can set. `--until`
+says how long the value lasts: `change` (the default), `push`, `never` or a date such as
+`2027-01-15`. It is kept with the value, and nothing ends a value yet. `set` does not use the
+network.
+
+The values are kept in the records file under `fields`, with who set them, when, the basis
+and the reason, and `list --json` prints them. No column or filter shows them yet. A TUI that
+is open reads a new value within a few seconds. [docs/fields.md](docs/fields.md) lists every
+field, the built-in ones too, and the types a field of your own can have.
+
 ## Unread
 
 Every change of status makes a pull request or an issue unread, so you can see at a glance
@@ -370,6 +395,31 @@ keep_done = "3d"
 # Pull requests in a stack that close no issue join the stack's unit, when only one
 # unit in the stack has an issue. The default is false.
 join_stacks = false
+
+# A field of your own, which `gh-tui set` sets. On "pr" or "issue"; without `on`, both.
+[field.addressed]
+on = "pr"
+description = "Does the answer deal with every point of the last request for changes?"
+# A field with options and no type is a select field.
+options = [
+  { id = "yes",    color = "green" },
+  { id = "partly", color = "yellow" },
+  { id = "no",     color = "red" },
+]
+# How long a value lasts: "change" (the default), "push", "never" or a date.
+until = "change"
+
+# The types are select, tags, scale, number, text and yes/no.
+[field.effort]
+on   = "issue"
+type = "scale"
+min  = 1
+max  = 5
+
+# A field for one repository, in place of the one with the same key.
+[repo."OWNER/NAME".field.effort]
+on   = "issue"
+type = "number"
 ```
 
 One read of a repository with 60 open pull requests costs about 60 of GitHub's 5,000 API

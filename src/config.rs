@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
 use crate::rules::RepoRules;
+use crate::stored::{self, FieldConfig};
 use crate::units::UnitSettings;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -35,6 +36,8 @@ pub struct Config {
     pub plugin: BTreeMap<String, PluginSettings>,
     pub unread: Unread,
     pub units: UnitSettings,
+    #[serde(deserialize_with = "stored::tables")]
+    pub field: BTreeMap<String, FieldConfig>,
 }
 
 impl Default for Config {
@@ -48,6 +51,7 @@ impl Default for Config {
             plugin: BTreeMap::new(),
             unread: Unread::default(),
             units: UnitSettings::default(),
+            field: BTreeMap::new(),
         }
     }
 }
