@@ -8,12 +8,13 @@ use serde::Serialize;
 
 use gh_tui::config::{self, Config};
 use gh_tui::fields::{self, Context, Item, Registry};
-use gh_tui::filter::Query;
+use gh_tui::filter::{self, Query};
 use gh_tui::github;
 use gh_tui::records::{self, FieldValue, Kind, Record, Records, Standing, basis, issue_basis};
 use gh_tui::rules::{self, IssueRow, IssueStatus, RepoRules, Row, Status};
 use gh_tui::stored::{self, Setting};
 use gh_tui::units::{self, Parts};
+use gh_tui::views;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -50,8 +51,12 @@ enum Cmd {
         /// Units of work instead: each issue with the pull requests that close it, drafts
         /// too, and each pull request that closes none. Reads the issues and the pull
         /// requests merged lately as well. Leaves what is read or unread as it was.
-        #[arg(long, conflicts_with_all = ["json", "issues", "unread"])]
+        #[arg(long, conflicts_with_all = ["json", "issues", "unread", "view"])]
         units: bool,
+        /// Only those the view NAME shows, in its order. With --filter, those that pass
+        /// both.
+        #[arg(long, value_name = "NAME")]
+        view: Option<String>,
     },
     /// Write a note on a pull request or an issue. Replaces the note it had. Does not use
     /// the network.
@@ -154,6 +159,7 @@ fn main() -> Result<()> {
             unread,
             filter,
             units,
+            view,
         }) => {
             let config = Config::load(cli.config.as_deref())?;
             let listed = Listed {
@@ -162,6 +168,7 @@ fn main() -> Result<()> {
                 unread,
                 filter: filter.as_deref(),
                 units,
+                view: view.as_deref(),
             };
             list(&repo, &config, &listed)
         }
@@ -289,6 +296,7 @@ struct Listed<'a> {
     unread: bool,
     filter: Option<&'a str>,
     units: bool,
+    view: Option<&'a str>,
 }
 
 struct Reads {
@@ -320,16 +328,49 @@ fn registry(config: &Config, rules: &RepoRules, repo: &str) -> Result<Registry> 
     Ok(registry.with_computed(rules.computed.fields()))
 }
 
+fn find_view(config: &Config, repo: &str, name: &str) -> Result<views::View> {
+    let views = views::views(config, repo);
+    let names: Vec<&str> = views.iter().map(|view| view.name.as_str()).collect();
+    let message = format!("{name} is not a view. The views are {}.", names.join(", "));
+    let found = views
+        .iter()
+        .find(|view| view.name.eq_ignore_ascii_case(name));
+    found.cloned().ok_or_else(|| anyhow!(message))
+}
+
+fn query(
+    view: Option<&views::View>,
+    filter: Option<&str>,
+    registry: &Registry,
+) -> Result<Option<Query>> {
+    let mut parts = Vec::new();
+    for text in view
+        .map(|view| view.filter.as_str())
+        .into_iter()
+        .chain(filter)
+    {
+        let show = |e: filter::Error| anyhow!("{}", e.show(text));
+        let part = filter::parse(text).map_err(show)?;
+        Query::compile(&part, registry).map_err(show)?;
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Query::compile(&filter::Filter::And(parts), registry)?))
+}
+
 fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
     let rules = config.rules(repo);
     for problem in rules.computed.problems() {
         eprintln!("{problem}");
     }
     let registry = registry(config, &rules, repo)?;
-    let query = listed
-        .filter
-        .map(|text| Query::new(text, &registry).map_err(|e| anyhow!("{}", e.show(text))))
+    let view = listed
+        .view
+        .map(|name| find_view(config, repo, name))
         .transpose()?;
+    let query = query(view.as_ref(), listed.filter, &registry)?;
     if listed.units {
         return list_units(repo, config, query.as_ref());
     }
@@ -396,6 +437,15 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
     }
     if let Some(rows) = &mut issues {
         rows.retain(|row| passes(Item::Issue(row)));
+    }
+    if let Some(sort) = view.as_ref().and_then(|view| view.sort.as_ref()) {
+        let compare = |a: Item, b: Item| sort.compare(a, b, &registry, &cx);
+        if let Some(rows) = &mut prs {
+            rows.sort_by(|a, b| compare(Item::Pr(a), Item::Pr(b)));
+        }
+        if let Some(rows) = &mut issues {
+            rows.sort_by(|a, b| compare(Item::Issue(a), Item::Issue(b)));
+        }
     }
 
     if listed.json {
@@ -786,6 +836,31 @@ mod tests {
         );
         assert_eq!(reads(true, Some("label:bug")), (false, true, false));
         assert_eq!(reads(false, Some("is:pr is:issue")), (true, false, false));
+    }
+
+    #[test]
+    fn list_view_takes_a_views_filter_and_any_filter_on_top() {
+        let config = Config::default();
+        let registry = Registry::new([]);
+        let mine = find_view(&config, "acme/rocket", "Mine").unwrap();
+        assert_eq!(mine.filter, "involves:@me -is:draft");
+        let error = find_view(&config, "acme/rocket", "mien").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "mien is not a view. The views are inbox, list, mine, stacks, issues."
+        );
+        let both = query(Some(&mine), Some("is:pr"), &registry)
+            .unwrap()
+            .unwrap();
+        let only = query(Some(&mine), None, &registry).unwrap().unwrap();
+        assert!(!both.can_match(fields::Kind::Issue));
+        assert!(only.can_match(fields::Kind::Issue) && only.names_me());
+        assert!(query(None, None, &registry).unwrap().is_none());
+        let error = query(Some(&mine), Some("efort:3"), &registry).unwrap_err();
+        assert!(
+            error.to_string().ends_with("\n  efort:3\n  ^^^^^"),
+            "points into the filter given: {error}"
+        );
     }
 
     #[test]

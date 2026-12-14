@@ -7,11 +7,14 @@ use ratatui::widgets::{
     ScrollbarState, Table,
 };
 
+use super::tab::Id;
 use super::text::{fit, pad, spans_width, width};
-use super::{App, GUTTER, Hit, UNREAD, View, ago, theme};
+use super::{App, GUTTER, Hit, UNREAD, ago, theme};
 use crate::fields::{Context, Field, Item, Kind, Registry, Type, Value};
 use crate::model::ReviewState;
+use crate::records::Records;
 use crate::rules::{IssueStatus, Status};
+use crate::views::{self, View};
 
 const SPACING: usize = 2;
 const NOTES: usize = 5;
@@ -43,12 +46,9 @@ pub(super) enum Width {
     Rest(usize),
 }
 
-/// When a column that can drop shows. Such columns are tried in order of `rank`, lowest
-/// first, and each joins if the title still keeps `title_keeps` columns beside it. So the
-/// highest rank drops first as the terminal narrows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Drops {
-    pub rank: u8,
+    pub order: usize,
     pub title_keeps: usize,
 }
 
@@ -104,7 +104,7 @@ impl Column {
         };
         let draw = match key {
             "title" => Draw::Title,
-            "status" => Draw::Status,
+            "status" | "was" => Draw::Status,
             "notes" => Draw::Notes,
             "base" => Draw::Target,
             "reviewed_by" => Draw::ReviewedBy,
@@ -126,59 +126,41 @@ impl Column {
         }
     }
 
-    pub fn drops(mut self, rank: u8, title_keeps: usize) -> Self {
-        self.drops = Some(Drops { rank, title_keeps });
+    pub fn drops(mut self, order: usize) -> Self {
+        let title_keeps = match self.key.as_str() {
+            "reviewed_by" | "requested" | "assignees" | "comments" => ROOMY,
+            _ => SNUG,
+        };
+        self.drops = Some(Drops { order, title_keeps });
         self
     }
 }
 
-pub(super) fn pull_requests(fields: &Registry) -> Vec<Column> {
-    let column = |key: &str| fields.get(key).map(Column::new);
-    let plugins = fields
-        .fields()
-        .iter()
-        .filter(|field| field.plugin().is_some())
-        .map(|field| Some(Column::new(field)));
-    let assignees = column("assignees").map(|column| Column {
-        width: Width::Fixed(12),
-        draw: Draw::Names,
-        ..column
-    });
-    [column("number")]
-        .into_iter()
-        .chain(plugins)
-        .chain([
-            column("title"),
-            column("status"),
-            column("notes").map(|c| c.drops(0, SNUG)),
-            column("author").map(|c| c.drops(2, SNUG)),
-            column("base").map(|c| c.drops(1, SNUG)),
-            column("reviewed_by").map(|c| c.drops(3, ROOMY)),
-            column("requested").map(|c| c.drops(4, ROOMY)),
-            assignees.map(|c| c.drops(5, ROOMY)),
-            column("updated"),
-        ])
-        .flatten()
-        .collect()
-}
-
-pub(super) fn issues(fields: &Registry) -> Vec<Column> {
-    let column = |key: &str| fields.get(key).map(Column::new);
-    [
-        column("number"),
-        column("title"),
-        column("status"),
-        column("fixes").map(|c| c.drops(0, SNUG)),
-        column("labels").map(|c| c.drops(1, SNUG)),
-        column("notes").map(|c| c.drops(2, SNUG)),
-        column("author").map(|c| c.drops(3, SNUG)),
-        column("assignees").map(|c| c.drops(4, ROOMY)),
-        column("comments").map(|c| c.drops(5, ROOMY)),
-        column("updated"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+pub(super) fn columns(view: &View, fields: &Registry, prs_only: bool) -> Vec<Column> {
+    let mut columns = Vec::new();
+    for spec in &view.columns {
+        if spec.field == views::PLUGINS {
+            let plugins = fields
+                .fields()
+                .iter()
+                .filter(|field| field.plugin().is_some());
+            columns.extend(plugins.map(Column::new));
+            continue;
+        }
+        let Some(field) = fields.get(&spec.field) else {
+            continue;
+        };
+        let mut column = Column::new(field);
+        if prs_only && column.key == "assignees" {
+            column.width = Width::Fixed(12);
+            column.draw = Draw::Names;
+        }
+        if let Some(order) = spec.drop {
+            column = column.drops(order);
+        }
+        columns.push(column);
+    }
+    columns
 }
 
 /// The columns of `columns` that fit in `room` columns, as their places in `columns`, in
@@ -202,7 +184,7 @@ fn layout(columns: &[&Column], natural: &[usize], room: usize) -> Vec<(usize, us
     let mut dropping: Vec<usize> = (0..columns.len())
         .filter(|&i| !rest(i) && columns[i].drops.is_some())
         .collect();
-    dropping.sort_by_key(|&i| columns[i].drops.map(|drops| drops.rank));
+    dropping.sort_by_key(|&i| columns[i].drops.map(|drops| std::cmp::Reverse(drops.order)));
     for i in dropping {
         let title_keeps = columns[i].drops.map_or(0, |drops| drops.title_keeps);
         if room.saturating_sub(used + size(i) + SPACING) >= title_keeps {
@@ -271,11 +253,11 @@ pub(super) struct Laid {
 }
 
 impl App {
-    pub(super) fn context(&self) -> Context<'_> {
+    pub(super) fn context<'a>(&'a self, records: &'a Records) -> Context<'a> {
         Context {
             viewer: &self.viewer,
             now: self.now(),
-            records: &self.records,
+            records,
             marks: self
                 .plugins
                 .iter()
@@ -284,17 +266,17 @@ impl App {
         }
     }
 
-    /// Lays out `items` in the `columns` that fit in `width`, the inside of the table's
-    /// border. `selected` is the number of the selected item.
+    /// `width` is the inside of the table's border.
     pub(super) fn lay_table(
         &self,
         items: &[Item],
         columns: &[Column],
         width: u16,
-        selected: Option<u64>,
+        selected: Option<Id>,
     ) -> Laid {
         let p = self.palette;
-        let cx = self.context();
+        let records = self.view_records(self.here());
+        let cx = self.context(&records);
         let (columns, fields): (Vec<&Column>, Vec<&Field>) = columns
             .iter()
             .filter_map(|column| Some((column, self.fields.get(&column.key)?)))
@@ -327,7 +309,7 @@ impl App {
         let rows = items
             .iter()
             .map(|&item| {
-                let bold = selected == Some(item.number());
+                let bold = selected == Some(Id::of(item));
                 TableRow::new(shown.iter().map(|&(i, size)| {
                     let spans = self.cell(columns[i], fields[i], item, &cx, size, bold);
                     let spans = if columns[i].right {
@@ -356,22 +338,15 @@ impl App {
                 .collect(),
             unread: items
                 .iter()
-                .map(|item| cx.records.is_unread(item.number()))
+                .map(|item| self.records.is_unread(item.number()))
                 .collect(),
             selected: items
                 .iter()
-                .position(|item| Some(item.number()) == selected),
+                .position(|&item| Some(Id::of(item)) == selected),
         }
     }
 
-    pub(super) fn draw_table(
-        &mut self,
-        frame: &mut Frame,
-        area: Rect,
-        block: Block,
-        laid: Laid,
-        view: View,
-    ) {
+    pub(super) fn draw_table(&mut self, frame: &mut Frame, area: Rect, block: Block, laid: Laid) {
         let p = self.palette;
         let inner = block.inner(area);
         let table = Table::new(laid.rows, laid.widths.into_iter().map(Constraint::Length))
@@ -381,10 +356,7 @@ impl App {
             .highlight_spacing(HighlightSpacing::Always)
             .row_highlight_style(Style::new().bg(p.surface0))
             .block(block);
-        let state = match view {
-            View::Issues => &mut self.issue_table,
-            View::List | View::Stacks => &mut self.table,
-        };
+        let state = &mut self.tabs[self.tab].table;
         state.select(laid.selected);
         frame.render_stateful_widget(table, area, state);
         let offset = state.offset();
@@ -591,7 +563,6 @@ impl App {
         }
     }
 
-    /// A title, with the search marked in it.
     pub(super) fn title_spans(&self, title: &str, bold: bool) -> Vec<Span<'static>> {
         let p = self.palette;
         let base = if bold {
@@ -599,25 +570,35 @@ impl App {
         } else {
             Style::new().fg(p.text)
         };
-        let search = self.search.trim().to_lowercase();
+        let marked = Style::new().fg(p.pink).bold().underlined();
         let lower = title.to_lowercase();
-        let found = (!search.is_empty() && lower.len() == title.len())
-            .then(|| lower.find(&search))
-            .flatten();
-        match found {
-            Some(start) if title.is_char_boundary(start + search.len()) => {
-                let end = start + search.len();
-                vec![
-                    Span::styled(title[..start].to_owned(), base),
-                    Span::styled(
-                        title[start..end].to_owned(),
-                        Style::new().fg(p.pink).bold().underlined(),
-                    ),
-                    Span::styled(title[end..].to_owned(), base),
-                ]
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        if lower.len() == title.len() {
+            for word in self.here().search_words() {
+                if let Some(start) = lower.find(&word)
+                    && title.is_char_boundary(start + word.len())
+                {
+                    found.push((start, start + word.len()));
+                }
             }
-            _ => vec![Span::styled(title.to_owned(), base)],
         }
+        found.sort_unstable();
+        let mut spans = Vec::new();
+        let mut at = 0;
+        for (start, end) in found {
+            if start < at {
+                continue;
+            }
+            if start > at {
+                spans.push(Span::styled(title[at..start].to_owned(), base));
+            }
+            spans.push(Span::styled(title[start..end].to_owned(), marked));
+            at = end;
+        }
+        if at < title.len() || spans.is_empty() {
+            spans.push(Span::styled(title[at..].to_owned(), base));
+        }
+        spans
     }
 }
 
@@ -644,6 +625,20 @@ mod tests {
             .collect()
     }
 
+    fn default_columns(name: &str, fields: &Registry) -> Vec<Column> {
+        let views = views::views(&crate::config::Config::default(), "acme/rocket");
+        let view = views.iter().find(|view| view.name == name).unwrap();
+        columns(view, fields, name != "issues")
+    }
+
+    fn pull_requests(fields: &Registry) -> Vec<Column> {
+        default_columns("list", fields)
+    }
+
+    fn issues(fields: &Registry) -> Vec<Column> {
+        default_columns("issues", fields)
+    }
+
     fn keys(shown: &[(String, usize)]) -> Vec<&str> {
         shown.iter().map(|(key, _)| key.as_str()).collect()
     }
@@ -658,6 +653,55 @@ mod tests {
         let fields = Registry::new([("ci", 'c')]);
         assert_eq!(pull_requests(&fields).len(), 11);
         assert_eq!(issues(&fields).len(), 10);
+    }
+
+    #[test]
+    fn a_views_drop_list_drops_the_columns_in_its_order() {
+        let fields = Registry::new([]);
+        let drops = |columns: &[Column]| -> Vec<(String, usize, usize)> {
+            columns
+                .iter()
+                .filter_map(|c| Some((c.key.clone(), c.drops?.order, c.drops?.title_keeps)))
+                .collect()
+        };
+        let owned = |list: &[(&str, usize, usize)]| -> Vec<(String, usize, usize)> {
+            list.iter().map(|&(k, o, t)| (k.to_owned(), o, t)).collect()
+        };
+        assert_eq!(
+            drops(&pull_requests(&fields)),
+            owned(&[
+                ("notes", 5, SNUG),
+                ("author", 3, SNUG),
+                ("base", 4, SNUG),
+                ("reviewed_by", 2, ROOMY),
+                ("requested", 1, ROOMY),
+                ("assignees", 0, ROOMY),
+            ])
+        );
+        assert_eq!(
+            drops(&issues(&fields)),
+            owned(&[
+                ("fixes", 5, SNUG),
+                ("labels", 4, SNUG),
+                ("notes", 3, SNUG),
+                ("author", 2, SNUG),
+                ("assignees", 1, ROOMY),
+                ("comments", 0, ROOMY),
+            ])
+        );
+        let assignees = |columns: Vec<Column>| {
+            let column = columns.into_iter().find(|c| c.key == "assignees").unwrap();
+            (column.width, column.draw)
+        };
+        assert_eq!(
+            assignees(pull_requests(&fields)),
+            (Width::Fixed(12), Draw::Names),
+            "plain beside Requested"
+        );
+        assert_eq!(
+            assignees(issues(&fields)),
+            (Width::Fit { least: 9, most: 20 }, Draw::ByType)
+        );
     }
 
     #[test]

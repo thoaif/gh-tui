@@ -13,10 +13,12 @@ mod list;
 mod picker;
 mod preview;
 mod stacks;
+mod tab;
 mod table;
 mod text;
 mod theme;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -35,20 +37,23 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Color;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, ListState, TableState};
+use ratatui::widgets::Block;
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::config::{Config, ReadWhen};
-use crate::fields::Registry;
+use crate::fields::{Item, Kind as ItemKind, Registry};
 use crate::model::{Issues, Snapshot};
 use crate::plugins::{self, Answer, Host, Plugin, Reply, Shown};
 use crate::records::{self, Change, Kind, Record, Records, basis, issue_basis};
 use crate::rules::{self, IssueRow, IssueStatus, RepoRules, Row, Stack, Status};
+use crate::stored::{self, StoredField};
+use crate::views::{self, Sort};
 use crate::worker::{self, Worker};
 use bars::{centered, put_line};
 use confirm::Confirm;
 use editor::Editor;
-use picker::Picker;
+use picker::{Picker, Purpose};
+use tab::{Id, Keys, Tab, Temp};
 use text::truncate;
 use theme::Palette;
 
@@ -113,52 +118,11 @@ const UNREAD: &str = "●";
 const GUTTER: &str = "▌  ";
 /// Below this many columns, the five status tiles fold into one line.
 const TILES_FROM: u16 = 106;
-/// From this many columns, Quiet gets a tile of its own on the Issues tab.
+/// From this many columns, Quiet, and any yes/no tile after the first field's, is a tile of
+/// its own rather than a chip.
 const QUIET_TILE_FROM: u16 = 127;
 /// From this many columns, the details sit beside the list instead of over it.
 const SIDE_DETAIL_FROM: u16 = 110;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum View {
-    List,
-    Stacks,
-    Issues,
-}
-
-impl View {
-    /// The tabs in the order Tab steps through them.
-    const ALL: [Self; 3] = [Self::List, Self::Stacks, Self::Issues];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::List => "List",
-            Self::Stacks => "Stacks",
-            Self::Issues => "Issues",
-        }
-    }
-
-    /// The tab `by` steps along, round the end.
-    fn step(self, by: isize) -> Self {
-        let at = Self::ALL.iter().position(|&v| v == self).unwrap_or(0) as isize;
-        let count = Self::ALL.len() as isize;
-        Self::ALL[(at + by).rem_euclid(count) as usize]
-    }
-}
-
-/// Which pull requests the tiles select.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Show {
-    All,
-    Status(Status),
-}
-
-/// Which issues the tiles select.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IssueShow {
-    All,
-    Status(IssueStatus),
-    Quiet,
-}
 
 /// Something a key or a click does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,11 +132,12 @@ enum Action {
     Last,
     ToggleDetail,
     ScrollDetail(i16),
-    View(View),
+    View(usize),
     /// Tab and Shift+Tab: the next or the previous tab.
     StepView(isize),
-    Show(Show),
-    ShowIssues(IssueShow),
+    Views,
+    Sort,
+    Tile(usize),
     ShowAll,
     Mine,
     Target,
@@ -274,6 +239,7 @@ pub struct App {
     /// What kept a plugin or a key out. They show in the error row.
     problems: Vec<String>,
     fields: Registry,
+    stored: Vec<StoredField>,
 
     viewer: String,
     fetched_at: Option<Timestamp>,
@@ -286,7 +252,6 @@ pub struct App {
 
     /// The open issues, once read.
     issue_rows: Vec<IssueRow>,
-    /// When the issues were last read: `None` until the Issues tab first asks for them.
     issues_read: Option<Timestamp>,
     /// False when the repository has issues turned off.
     issues_enabled: bool,
@@ -296,23 +261,11 @@ pub struct App {
     /// A pull request whose issue `i` asked for before the issues were read.
     issue_wanted_for: Option<u64>,
 
-    view: View,
-    show: Show,
-    issue_show: IssueShow,
-    /// Only pull requests into this branch.
-    target: Option<String>,
-    /// Only issues with this label.
-    label: Option<String>,
-    /// Only pull requests the viewer wrote, reviews or is assigned to, and only issues the
-    /// viewer opened, commented on or is assigned to.
-    mine: bool,
-    search: String,
+    tabs: Vec<Tab>,
+    tab: usize,
     /// The search is being typed in the key bar.
     searching: bool,
-    /// A pull request number, so that a refresh cannot move the selection to a neighbour.
-    selected: Option<u64>,
-    /// The selected issue's number.
-    selected_issue: Option<u64>,
+    search_error: Option<String>,
     detail_open: bool,
     detail_scroll: u16,
     editor: Option<Editor>,
@@ -346,9 +299,6 @@ pub struct App {
     now: Option<Timestamp>,
     started: Instant,
 
-    table: TableState,
-    issue_table: TableState,
-    list: ListState,
     /// What a click does, by area of the last frame. A later entry covers an earlier one.
     hits: Vec<(Rect, Hit)>,
     detail_area: Option<Rect>,
@@ -358,8 +308,21 @@ pub struct App {
 impl App {
     /// An app for `repo` that keeps its records in the file `records_path`.
     pub fn new(repo: String, config: &Config, records_path: PathBuf) -> Result<Self> {
+        let stored = stored::fields(config, &repo)?;
+        let rules = config.rules(&repo);
+        let fields = Registry::new([])
+            .with_stored(&stored)
+            .with_computed(rules.computed.fields());
+        let mut views = views::views(config, &repo);
+        if views.is_empty() {
+            views = views::views(&Config::default(), &repo);
+        }
+        let tabs = views
+            .into_iter()
+            .map(|view| Tab::new(view, &fields))
+            .collect();
         Ok(Self {
-            rules: config.rules(&repo),
+            rules,
             theme: config.theme,
             palette: Palette::new(config.theme, theme::truecolor()),
             refresh_every: (config.refresh_minutes > 0)
@@ -372,7 +335,8 @@ impl App {
             plugin_keys: Vec::new(),
             host: None,
             problems: Vec::new(),
-            fields: Registry::new([]),
+            fields,
+            stored,
             viewer: String::new(),
             fetched_at: None,
             rate_remaining: None,
@@ -386,16 +350,10 @@ impl App {
             issues_asked: false,
             quiet_days: config.quiet_days,
             issue_wanted_for: None,
-            view: View::List,
-            show: Show::All,
-            issue_show: IssueShow::All,
-            target: None,
-            label: None,
-            mine: false,
-            search: String::new(),
+            tabs,
+            tab: 0,
             searching: false,
-            selected: None,
-            selected_issue: None,
+            search_error: None,
             detail_open: false,
             detail_scroll: 0,
             editor: None,
@@ -416,9 +374,6 @@ impl App {
             clipboard: None,
             now: None,
             started: Instant::now(),
-            table: TableState::default(),
-            issue_table: TableState::default(),
-            list: ListState::default(),
             hits: Vec::new(),
             detail_area: None,
             last_click: None,
@@ -459,8 +414,7 @@ impl App {
         self.viewer = snapshot.viewer;
         self.fetched_at = Some(snapshot.fetched_at);
         self.rate_remaining = snapshot.rate_remaining;
-        if self.selected_row().is_none() {
-            self.selected = None;
+        if self.forget_closed(ItemKind::Pr) {
             self.detail_open = false;
             self.editor = None;
         }
@@ -516,9 +470,7 @@ impl App {
         if issues.rate_remaining.is_some() {
             self.rate_remaining = issues.rate_remaining;
         }
-        if self.selected_issue_row().is_none() {
-            self.selected_issue = None;
-        }
+        self.forget_closed(ItemKind::Issue);
         if let Some(confirm) = &self.confirm
             && confirm.issue
             && self.issue_row(confirm.number).is_none()
@@ -531,6 +483,23 @@ impl App {
         }
         self.keep_selection_listed();
         self.read_what_is_open();
+    }
+
+    fn forget_closed(&mut self, kind: ItemKind) -> bool {
+        let gone: Vec<bool> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                tab.selected
+                    .is_some_and(|id| id.kind == kind && self.item(id).is_none())
+            })
+            .collect();
+        for (tab, gone) in self.tabs.iter_mut().zip(&gone) {
+            if *gone {
+                tab.selected = None;
+            }
+        }
+        gone[self.tab]
     }
 
     fn update_records(&mut self, change: impl FnOnce(&mut Records)) {
@@ -583,6 +552,12 @@ impl App {
     }
 
     fn mark(&mut self, number: u64, read: bool) -> bool {
+        if read && self.order().iter().any(|id| id.number == number) {
+            let tab = self.here_mut();
+            if !tab.kept.contains(&number) {
+                tab.kept.push(number);
+            }
+        }
         let now = self.now();
         let mut found = false;
         self.update_records(|records| found = records.mark(number, read, now));
@@ -610,8 +585,8 @@ impl App {
         for plugin in plugins {
             let index = self.plugins.len();
             for key in &plugin.keys {
-                // Plugin keys work on the pull request tabs only.
-                let builtin = Self::builtin_action(View::List, KeyCode::Char(key.key), false);
+                let builtin =
+                    Self::builtin_action(Keys::PULL_REQUESTS, KeyCode::Char(key.key), false);
                 let owner = if builtin.is_some() {
                     Some("gh-tui's".to_owned())
                 } else {
@@ -642,7 +617,12 @@ impl App {
             self.plugins
                 .iter()
                 .map(|installed| (installed.plugin.name.as_str(), installed.plugin.heading)),
-        );
+        )
+        .with_stored(&self.stored)
+        .with_computed(self.rules.computed.fields());
+        for tab in &mut self.tabs {
+            tab.compile(&self.fields);
+        }
     }
 
     /// True once the user has asked to quit.
@@ -658,6 +638,7 @@ impl App {
             || {},
         ));
         self.fetching = true;
+        self.want_issues();
         self.start_plugins();
     }
 
@@ -784,60 +765,29 @@ impl App {
         });
     }
 
+    fn here(&self) -> &Tab {
+        &self.tabs[self.tab]
+    }
+
+    fn here_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.tab]
+    }
+
+    fn item(&self, id: Id) -> Option<Item<'_>> {
+        match id.kind {
+            ItemKind::Pr => self.row(id.number).map(Item::Pr),
+            ItemKind::Issue => self.issue_row(id.number).map(Item::Issue),
+            ItemKind::Unit => None,
+        }
+    }
+
     fn selected_row(&self) -> Option<&Row> {
-        self.row(self.selected?)
+        let id = self.here().selected.filter(|id| id.kind == ItemKind::Pr)?;
+        self.row(id.number)
     }
 
     fn row(&self, number: u64) -> Option<&Row> {
         self.rows.iter().find(|row| row.pr.number == number)
-    }
-
-    fn involves_viewer(&self, row: &Row) -> bool {
-        let me = &self.viewer;
-        row.pr.author == *me
-            || row.pr.requested.contains(me)
-            || row.pr.assignees.contains(me)
-            || row.standing.iter().any(|(login, _)| login == me)
-    }
-
-    /// Passes every filter but the tiles, whose counts are taken among these.
-    fn in_scope(&self, row: &Row) -> bool {
-        let pr = &row.pr;
-        if self
-            .target
-            .as_ref()
-            .is_some_and(|target| pr.base != *target)
-        {
-            return false;
-        }
-        if self.mine && !self.involves_viewer(row) {
-            return false;
-        }
-        let search = self.search.trim().to_lowercase();
-        search.is_empty()
-            || pr.title.to_lowercase().contains(&search)
-            || pr.author.to_lowercase().contains(&search)
-            || format!("#{}", pr.number).contains(&search)
-    }
-
-    fn shown(&self, row: &Row) -> bool {
-        self.in_scope(row)
-            && match self.show {
-                Show::All => true,
-                Show::Status(status) => row.status == status,
-            }
-    }
-
-    fn filtered(&self) -> bool {
-        let search = !self.search.is_empty();
-        match self.view {
-            View::Issues => {
-                self.issue_show != IssueShow::All || self.label.is_some() || self.mine || search
-            }
-            View::List | View::Stacks => {
-                self.show != Show::All || self.target.is_some() || self.mine || search
-            }
-        }
     }
 
     fn issue_row(&self, number: u64) -> Option<&IssueRow> {
@@ -847,107 +797,91 @@ impl App {
     }
 
     fn selected_issue_row(&self) -> Option<&IssueRow> {
-        self.issue_row(self.selected_issue?)
+        let id = self
+            .here()
+            .selected
+            .filter(|id| id.kind == ItemKind::Issue)?;
+        self.issue_row(id.number)
     }
 
-    /// The pull request or issue selected in the current view.
     fn selected_number(&self) -> Option<u64> {
-        match self.view {
-            View::Issues => self.selected_issue_row().map(|row| row.issue.number),
-            View::List | View::Stacks => self.selected_row().map(|row| row.pr.number),
+        let id = self.here().selected?;
+        self.item(id).map(Item::number)
+    }
+
+    fn view_records(&self, tab: &Tab) -> Cow<'_, Records> {
+        if tab.kept.is_empty() {
+            return Cow::Borrowed(&self.records);
         }
+        let mut records = self.records.clone();
+        for &number in &tab.kept {
+            records.mark(number, false, self.now());
+        }
+        Cow::Owned(records)
     }
 
-    /// The viewer opened the issue, commented on it or is assigned to it.
-    fn issue_involves_viewer(&self, row: &IssueRow) -> bool {
-        let me = &self.viewer;
-        let issue = &row.issue;
-        issue.author == *me
-            || issue.assignees.contains(me)
-            || issue.comments.iter().any(|c| c.author == *me)
+    fn items_of(&self, tab: &Tab) -> Vec<Item<'_>> {
+        let prs = self.rows.iter().filter(|_| tab.prs).map(Item::Pr);
+        let issues = self
+            .issue_rows
+            .iter()
+            .filter(|_| tab.issues)
+            .map(Item::Issue);
+        prs.chain(issues).collect()
     }
 
-    /// Passes every issue filter but the tiles, whose counts are taken among these. The
-    /// search looks at labels too.
-    fn issue_in_scope(&self, row: &IssueRow) -> bool {
-        let issue = &row.issue;
-        if self
-            .label
+    fn passing(&self, at: usize, tiles: bool) -> Vec<Item<'_>> {
+        let tab = &self.tabs[at];
+        let Ok(saved) = &tab.saved else {
+            return Vec::new();
+        };
+        let records = self.view_records(tab);
+        let cx = self.context(&records);
+        let mut items: Vec<Item> = self
+            .items_of(tab)
+            .into_iter()
+            .filter(|&item| {
+                saved.matches(item, &cx)
+                    && tab.temps.iter().all(|(temp, query)| {
+                        (!tiles && matches!(temp, Temp::Tile(_))) || query.matches(item, &cx)
+                    })
+            })
+            .collect();
+        if let Some(sort) = self.sort_of(tab) {
+            items.sort_by(|&a, &b| sort.compare(a, b, &self.fields, &cx));
+        }
+        items
+    }
+
+    fn sort_of<'t>(&self, tab: &'t Tab) -> Option<&'t Sort> {
+        tab.sort
             .as_ref()
-            .is_some_and(|label| !issue.labels.contains(label))
-        {
-            return false;
-        }
-        if self.mine && !self.issue_involves_viewer(row) {
-            return false;
-        }
-        let search = self.search.trim().to_lowercase();
-        search.is_empty()
-            || issue.title.to_lowercase().contains(&search)
-            || issue.author.to_lowercase().contains(&search)
-            || format!("#{}", issue.number).contains(&search)
-            || issue
-                .labels
-                .iter()
-                .any(|label| label.to_lowercase().contains(&search))
+            .filter(|_| tab.view.layout == views::Layout::Table)
     }
 
-    fn issue_shown(&self, row: &IssueRow) -> bool {
-        self.issue_in_scope(row)
-            && match self.issue_show {
-                IssueShow::All => true,
-                IssueShow::Status(status) => row.status == status,
-                IssueShow::Quiet => row.quiet,
-            }
-    }
-
-    /// The pull requests or issues the current view lists, in its order.
-    fn order(&self) -> Vec<u64> {
-        match self.view {
-            View::List => self
-                .rows
-                .iter()
-                .filter(|row| self.shown(row))
-                .map(|row| row.pr.number)
-                .collect(),
-            View::Stacks => stacks::lines(self)
+    fn order(&self) -> Vec<Id> {
+        match self.here().view.layout {
+            views::Layout::Stacks => stacks::lines(self)
                 .iter()
                 .filter_map(stacks::StackLine::selectable)
+                .map(Id::pr)
                 .collect(),
-            View::Issues => self
-                .issue_rows
-                .iter()
-                .filter(|row| self.issue_shown(row))
-                .map(|row| row.issue.number)
+            views::Layout::Table => self
+                .passing(self.tab, true)
+                .into_iter()
+                .map(Id::of)
                 .collect(),
         }
     }
 
-    fn select(&mut self, number: u64) {
-        if self.selected != Some(number) {
-            self.selected = Some(number);
+    fn select(&mut self, id: Id) {
+        if self.here().selected != Some(id) {
+            self.here_mut().selected = Some(id);
             self.detail_scroll = 0;
             self.editor = None;
         }
     }
 
-    fn select_issue(&mut self, number: u64) {
-        if self.selected_issue != Some(number) {
-            self.selected_issue = Some(number);
-            self.detail_scroll = 0;
-            self.editor = None;
-        }
-    }
-
-    /// Selects `number` among what the current view lists.
-    fn select_here(&mut self, number: u64) {
-        match self.view {
-            View::Issues => self.select_issue(number),
-            View::List | View::Stacks => self.select(number),
-        }
-    }
-
-    /// Moves the selection `by` places among what the current view lists.
     fn move_selection(&mut self, by: isize) {
         let order = self.order();
         if order.is_empty() {
@@ -955,52 +889,71 @@ impl App {
         }
         let last = order.len() as isize - 1;
         let current = self
-            .selected_number()
-            .and_then(|n| order.iter().position(|&other| other == n));
+            .here()
+            .selected
+            .and_then(|id| order.iter().position(|&other| other == id));
         let next = match current {
             Some(position) => (position as isize).saturating_add(by).clamp(0, last),
             None if by >= 0 => 0,
             None => last,
         };
-        self.select_here(order[next as usize]);
+        self.select(order[next as usize]);
     }
 
-    /// When a filter has taken the selected pull request or issue out of the list, selects
-    /// the next one that is still there. With nothing selected, selects the first.
     fn keep_selection_listed(&mut self) {
         if self.editor.is_some() {
             return;
         }
         let order = self.order();
-        let selected = match self.view {
-            View::Issues => self.selected_issue,
-            View::List | View::Stacks => self.selected,
-        };
-        let next = match selected {
-            Some(number) if order.contains(&number) => Some(number),
-            Some(number) => order
-                .iter()
-                .find(|&&other| other > number)
-                .or(order.last())
-                .copied(),
+        let next = match self.here().selected {
+            Some(id) if order.contains(&id) => Some(id),
+            Some(id) => self.after(id, &order).or(order.last().copied()),
             None => order.first().copied(),
         };
         match next {
-            Some(number) => self.select_here(number),
+            Some(id) => self.select(id),
             None => {
-                match self.view {
-                    View::Issues => self.selected_issue = None,
-                    View::List | View::Stacks => self.selected = None,
-                }
+                self.here_mut().selected = None;
                 self.detail_open = false;
             }
         }
     }
 
-    /// The labels of the open issues, the most used first.
+    fn after(&self, id: Id, order: &[Id]) -> Option<Id> {
+        let tab = self.here();
+        match (self.sort_of(tab), self.item(id)) {
+            (Some(sort), Some(item)) => {
+                let records = self.view_records(tab);
+                let cx = self.context(&records);
+                order.iter().copied().find(|&other| {
+                    self.item(other)
+                        .is_some_and(|other| sort.compare(other, item, &self.fields, &cx).is_gt())
+                })
+            }
+            _ => order.iter().copied().find(|other| other.number > id.number),
+        }
+    }
+
+    fn in_view(&self) -> Vec<Item<'_>> {
+        let tab = self.here();
+        let Ok(saved) = &tab.saved else {
+            return Vec::new();
+        };
+        let records = self.view_records(tab);
+        let cx = self.context(&records);
+        let items = self.items_of(tab).into_iter();
+        items.filter(|&item| saved.matches(item, &cx)).collect()
+    }
+
     fn labels(&self) -> Vec<String> {
         let mut counts: Vec<(&String, usize)> = Vec::new();
-        for label in self.issue_rows.iter().flat_map(|row| &row.issue.labels) {
+        let items = self.in_view();
+        let labels = items.iter().flat_map(|item| match item {
+            Item::Pr(row) => row.pr.labels.as_slice(),
+            Item::Issue(row) => row.issue.labels.as_slice(),
+            Item::Unit(_) | Item::Merged(_) => &[],
+        });
+        for label in labels {
             match counts.iter_mut().find(|(other, _)| *other == label) {
                 Some((_, count)) => *count += 1,
                 None => counts.push((label, 1)),
@@ -1013,26 +966,110 @@ impl App {
     fn cycle_label(&mut self) {
         let labels = self.labels();
         let position = self
-            .label
-            .as_ref()
+            .here()
+            .label()
             .and_then(|label| labels.iter().position(|other| other == label));
-        self.label = match position {
+        let next = match position {
             None => labels.first().cloned(),
             Some(position) => labels.get(position + 1).cloned(),
         };
+        match next {
+            Some(label) => self.add(Temp::Label(label)),
+            None => self
+                .here_mut()
+                .remove(|temp| !matches!(temp, Temp::Label(_))),
+        }
     }
 
-    /// Shows `view`. The Issues tab asks for the issues the first time it opens.
-    fn show_view(&mut self, view: View) {
-        self.view = view;
-        self.detail_scroll = 0;
-        if view == View::Issues && !self.issues_asked {
-            self.issues_asked = true;
-            if let Some(worker) = &self.worker {
-                worker.want_issues();
-                self.fetching = true;
+    fn add(&mut self, temp: Temp) {
+        let fields = &self.fields;
+        if let Err(e) = self.tabs[self.tab].add(temp, fields) {
+            self.toast(e.message, Tone::Bad);
+        }
+    }
+
+    fn toggle(&mut self, temp: Temp) {
+        if self.here().has(&temp) {
+            self.here_mut().remove(|other| *other != temp);
+        } else {
+            self.add(temp);
+        }
+    }
+
+    fn set_search(&mut self, text: String) {
+        let fields = &self.fields;
+        let tab = &mut self.tabs[self.tab];
+        tab.search = text;
+        self.search_error = None;
+        if tab.search.trim().is_empty() {
+            tab.remove(|temp| !matches!(temp, Temp::Search(_)));
+        } else if let Err(e) = tab.add(Temp::Search(tab.search.clone()), fields) {
+            self.search_error = Some(e.message);
+        }
+    }
+
+    fn show_view(&mut self, at: usize) {
+        if at != self.tab && at < self.tabs.len() {
+            let carried = self.here().selected;
+            self.here_mut().kept.clear();
+            self.tab = at;
+            if self.here().selected.is_none()
+                && let Some(id) = carried
+                && self.order().contains(&id)
+            {
+                self.here_mut().selected = Some(id);
             }
         }
+        self.detail_scroll = 0;
+        self.want_issues();
+    }
+
+    fn want_issues(&mut self) {
+        if self.here().issues {
+            self.ask_for_issues();
+        }
+    }
+
+    fn ask_for_issues(&mut self) {
+        if !self.issues_asked
+            && let Some(worker) = &self.worker
+        {
+            worker.want_issues();
+            self.issues_asked = true;
+            self.fetching = true;
+        }
+    }
+
+    fn step_view(&mut self, by: isize) {
+        let count = self.tabs.len() as isize;
+        self.show_view((self.tab as isize + by).rem_euclid(count) as usize);
+    }
+
+    fn go_to(&mut self, id: Id) -> bool {
+        let target = {
+            let Some(item) = self.item(id) else {
+                return false;
+            };
+            let cx = self.context(&self.records);
+            let passes = |tab: &Tab| tab.saved.as_ref().is_ok_and(|q| q.matches(item, &cx));
+            if passes(self.here()) {
+                Some(self.tab)
+            } else {
+                self.tabs.iter().position(passes)
+            }
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        self.show_view(target);
+        if !self.order().contains(&id) {
+            let tab = self.here_mut();
+            tab.temps.clear();
+            tab.search.clear();
+        }
+        self.select(id);
+        self.detail_open = true;
+        true
     }
 
     /// Goes from the selected issue to the first listed pull request that will close it.
@@ -1050,12 +1087,9 @@ impl App {
             self.toast(message, Tone::Info);
             return;
         };
-        self.show_view(View::List);
-        self.show = Show::All;
-        self.target = None;
-        self.search.clear();
-        self.select(fix);
-        self.detail_open = true;
+        if !self.go_to(Id::pr(fix)) {
+            self.toast(format!("No view lists #{fix}"), Tone::Info);
+        }
     }
 
     /// Goes from pull request `number` to the first issue it will close. Before the issues
@@ -1063,7 +1097,10 @@ impl App {
     fn go_to_issue(&mut self, number: u64) {
         if self.issues_read.is_none() {
             self.issue_wanted_for = Some(number);
-            self.show_view(View::Issues);
+            match self.tabs.iter().position(|tab| tab.issues && !tab.prs) {
+                Some(at) => self.show_view(at),
+                None => self.ask_for_issues(),
+            }
             return;
         }
         let closes = self
@@ -1075,18 +1112,14 @@ impl App {
             self.toast(format!("#{number} closes no open issue"), Tone::Info);
             return;
         };
-        self.show_view(View::Issues);
-        self.issue_show = IssueShow::All;
-        self.label = None;
-        self.search.clear();
-        self.select_issue(issue);
-        self.detail_open = true;
+        if !self.go_to(Id::issue(issue)) {
+            self.toast(format!("No view lists #{issue}"), Tone::Info);
+        }
     }
 
-    /// The base branches of the listed pull requests, the most used first.
     fn targets(&self) -> Vec<String> {
         let mut counts: Vec<(String, usize)> = Vec::new();
-        for row in &self.rows {
+        for row in self.in_view().into_iter().filter_map(Item::pr) {
             match counts.iter_mut().find(|(base, _)| *base == row.pr.base) {
                 Some((_, count)) => *count += 1,
                 None => counts.push((row.pr.base.clone(), 1)),
@@ -1099,13 +1132,101 @@ impl App {
     fn cycle_target(&mut self) {
         let targets = self.targets();
         let position = self
-            .target
-            .as_ref()
+            .here()
+            .target()
             .and_then(|target| targets.iter().position(|base| base == target));
-        self.target = match position {
+        let next = match position {
             None => targets.first().cloned(),
             Some(position) => targets.get(position + 1).cloned(),
         };
+        match next {
+            Some(target) => self.add(Temp::Target(target)),
+            None => self
+                .here_mut()
+                .remove(|temp| !matches!(temp, Temp::Target(_))),
+        }
+    }
+
+    fn pick_view(&mut self) {
+        let items = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(place, tab)| plugins::Item {
+                label: tab.view.title(),
+                detail: tab.view.filter.clone(),
+                value: place.into(),
+            })
+            .collect();
+        self.open_picker(Purpose::View, "Views", items);
+    }
+
+    fn pick_sort(&mut self) {
+        let tab = self.here();
+        if tab.view.layout == views::Layout::Stacks {
+            self.toast(
+                "Stacks keep the order of their trees".to_owned(),
+                Tone::Info,
+            );
+            return;
+        }
+        let mut keys: Vec<&str> = tab
+            .view
+            .columns
+            .iter()
+            .map(|column| column.field.as_str())
+            .filter(|key| *key != views::PLUGINS)
+            .collect();
+        if let Some(sort) = &tab.view.sort
+            && !keys.contains(&sort.field.as_str())
+        {
+            keys.push(&sort.field);
+        }
+        let now = tab.sort.as_ref().map(Sort::text);
+        let mut items = Vec::new();
+        for field in keys.iter().filter_map(|key| self.fields.get(key)) {
+            let label = match field.key.as_str() {
+                "number" => "Number".to_owned(),
+                _ if text::width(&field.name) > 1 => field.name.clone(),
+                key => key.to_owned(),
+            };
+            let (up, down) = match field.ty {
+                crate::fields::Type::Time => ("oldest first", "newest first"),
+                crate::fields::Type::Text
+                | crate::fields::Type::People
+                | crate::fields::Type::Tags => ("A to Z", "Z to A"),
+                crate::fields::Type::Select(_) => ("first option first", "last option first"),
+                crate::fields::Type::YesNo => ("no first", "yes first"),
+                _ => ("lowest first", "highest first"),
+            };
+            for (descending, words) in [(false, up), (true, down)] {
+                let sort = Sort {
+                    field: field.key.clone(),
+                    descending,
+                };
+                let mut detail = words.to_owned();
+                if now.as_deref() == Some(sort.text().as_str()) {
+                    detail.push_str(", now");
+                }
+                items.push(plugins::Item {
+                    label: label.clone(),
+                    detail,
+                    value: sort.text().into(),
+                });
+            }
+        }
+        self.open_picker(Purpose::Sort, "Sort by", items);
+    }
+
+    fn open_picker(&mut self, purpose: Purpose, title: &str, items: Vec<plugins::Item>) {
+        let pick = plugins::Pick {
+            title: title.to_owned(),
+            action: String::new(),
+            items,
+            load: Vec::new(),
+        };
+        self.help_open = false;
+        self.picker = Some(Picker::new(purpose, pick, &[]));
     }
 
     fn refresh(&mut self) {
@@ -1114,16 +1235,14 @@ impl App {
         }
     }
 
-    /// The number and link of the pull request or issue selected in the current view.
     fn selected_link(&self) -> Option<(u64, String)> {
-        match self.view {
-            View::Issues => self
-                .selected_issue_row()
-                .map(|row| (row.issue.number, row.issue.url.clone())),
-            View::List | View::Stacks => self
-                .selected_row()
-                .map(|row| (row.pr.number, row.pr.url.clone())),
-        }
+        let item = self.item(self.here().selected?)?;
+        let url = match item {
+            Item::Pr(row) => &row.pr.url,
+            Item::Issue(row) => &row.issue.url,
+            Item::Unit(_) | Item::Merged(_) => return None,
+        };
+        Some((item.number(), url.clone()))
     }
 
     fn open_in_browser(&mut self) {
@@ -1156,15 +1275,13 @@ impl App {
     /// Asks whether to assign the viewer to the selected pull request or issue, unless
     /// they are already.
     fn ask_to_assign(&mut self) {
-        let (number, assignees, issue) = match self.view {
-            View::Issues => match self.selected_issue_row() {
-                Some(row) => (row.issue.number, &row.issue.assignees, true),
-                None => return,
-            },
-            View::List | View::Stacks => match self.selected_row() {
-                Some(row) => (row.pr.number, &row.pr.assignees, false),
-                None => return,
-            },
+        let Some(item) = self.here().selected.and_then(|id| self.item(id)) else {
+            return;
+        };
+        let (number, assignees, issue) = match item {
+            Item::Issue(row) => (row.issue.number, &row.issue.assignees, true),
+            Item::Pr(row) => (row.pr.number, &row.pr.assignees, false),
+            Item::Unit(_) | Item::Merged(_) => return,
         };
         if assignees.contains(&self.viewer) {
             self.toast(format!("You are already assigned to #{number}"), Tone::Info);
@@ -1307,8 +1424,26 @@ impl App {
         let Some(picker) = self.picker.take() else {
             return;
         };
-        let numbers: Vec<u64> = picker
-            .numbers
+        let (plugin, numbers, action) = match picker.purpose {
+            Purpose::Plugin {
+                plugin,
+                numbers,
+                action,
+            } => (plugin, numbers, action),
+            Purpose::View => {
+                if let Some(at) = value.as_u64() {
+                    self.show_view(at as usize);
+                }
+                return;
+            }
+            Purpose::Sort => {
+                if let Some(text) = value.as_str() {
+                    self.here_mut().sort = Some(Sort::new(text));
+                }
+                return;
+            }
+        };
+        let numbers: Vec<u64> = numbers
             .into_iter()
             .filter(|&number| self.row(number).is_some())
             .collect();
@@ -1316,7 +1451,7 @@ impl App {
             self.toast("The pull request is no longer open".to_owned(), Tone::Bad);
             return;
         }
-        self.call_plugin(picker.plugin, &picker.action, &numbers, Some(&value));
+        self.call_plugin(plugin, &action, &numbers, Some(&value));
     }
 
     /// Takes a plugin's answer: keeps its data, draws its marks and shows its message.
@@ -1428,7 +1563,12 @@ impl App {
                         self.last_tag
                     })
                     .collect();
-                self.picker = Some(Picker::new(index, numbers.clone(), pick, &tags));
+                let purpose = Purpose::Plugin {
+                    plugin: index,
+                    numbers: numbers.clone(),
+                    action: pick.action.clone(),
+                };
+                self.picker = Some(Picker::new(purpose, pick, &tags));
                 for (load, tag) in loads.iter().zip(tags) {
                     self.start_load(index, &numbers, load, tag);
                 }
@@ -1452,19 +1592,13 @@ impl App {
     }
 
     fn open_editor(&mut self) {
-        let (number, issue, basis) = match self.view {
-            View::Issues => {
-                let Some(row) = self.selected_issue_row() else {
-                    return;
-                };
-                (row.issue.number, true, issue_basis(&row.issue))
-            }
-            View::List | View::Stacks => {
-                let Some(row) = self.selected_row() else {
-                    return;
-                };
-                (row.pr.number, false, basis(&row.pr))
-            }
+        let Some(item) = self.here().selected.and_then(|id| self.item(id)) else {
+            return;
+        };
+        let (number, issue, basis) = match item {
+            Item::Issue(row) => (row.issue.number, true, issue_basis(&row.issue)),
+            Item::Pr(row) => (row.pr.number, false, basis(&row.pr)),
+            Item::Unit(_) | Item::Merged(_) => return,
         };
         let note = self.records.records.get(&number);
         let note = note.map(|record| record.note.clone()).unwrap_or_default();
@@ -1543,23 +1677,15 @@ impl App {
             Action::ScrollDetail(by) => {
                 self.detail_scroll = self.detail_scroll.saturating_add_signed(by);
             }
-            Action::View(view) => self.show_view(view),
-            Action::StepView(by) => self.show_view(self.view.step(by)),
-            Action::Show(show) => {
-                self.show = if self.show == show { Show::All } else { show };
-            }
-            Action::ShowIssues(show) => {
-                self.issue_show = if self.issue_show == show {
-                    IssueShow::All
-                } else {
-                    show
-                };
-            }
-            Action::ShowAll => match self.view {
-                View::Issues => self.issue_show = IssueShow::All,
-                View::List | View::Stacks => self.show = Show::All,
-            },
-            Action::Mine => self.mine = !self.mine,
+            Action::View(at) => self.show_view(at),
+            Action::StepView(by) => self.step_view(by),
+            Action::Views => self.pick_view(),
+            Action::Sort => self.pick_sort(),
+            Action::Tile(place) => self.toggle(Temp::Tile(place)),
+            Action::ShowAll => self
+                .here_mut()
+                .remove(|temp| !matches!(temp, Temp::Tile(_))),
+            Action::Mine => self.toggle(Temp::Mine),
             Action::Target => self.cycle_target(),
             Action::Label => self.cycle_label(),
             Action::Search => self.searching = true,
@@ -1586,16 +1712,10 @@ impl App {
                     self.help_open = false;
                 } else if self.detail_open {
                     self.detail_open = false;
-                } else if !self.search.is_empty() {
-                    self.search.clear();
-                } else if self.view == View::Issues {
-                    self.issue_show = IssueShow::All;
-                    self.label = None;
-                    self.mine = false;
+                } else if !self.here().search.is_empty() {
+                    self.set_search(String::new());
                 } else {
-                    self.show = Show::All;
-                    self.target = None;
-                    self.mine = false;
+                    self.here_mut().temps.clear();
                 }
             }
             Action::Plugin(key) => self.press_plugin_key(key),
@@ -1626,7 +1746,8 @@ impl App {
                 if let Some(editor) = &mut self.editor {
                     editor.paste(text);
                 } else if self.searching {
-                    self.search.push_str(&text.replace(['\n', '\r'], " "));
+                    let search = self.here().search.clone() + &text.replace(['\n', '\r'], " ");
+                    self.set_search(search);
                     self.keep_selection_listed();
                 }
             }
@@ -1672,22 +1793,26 @@ impl App {
             return;
         }
         if self.searching {
+            let mut search = self.here().search.clone();
             match key.code {
                 KeyCode::Esc => {
-                    self.search.clear();
+                    search.clear();
                     self.searching = false;
                 }
-                KeyCode::Enter => self.searching = false,
+                KeyCode::Enter => self.searching = self.search_error.is_some(),
                 KeyCode::Backspace => {
-                    if self.search.pop().is_none() {
+                    if search.pop().is_none() {
                         self.searching = false;
                     }
                 }
                 KeyCode::Down => self.move_selection(1),
                 KeyCode::Up => self.move_selection(-1),
-                KeyCode::Char('u') if ctrl => self.search.clear(),
-                KeyCode::Char(c) if !ctrl && !alt => self.search.push(c),
+                KeyCode::Char('u') if ctrl => search.clear(),
+                KeyCode::Char(c) if !ctrl && !alt => search.push(c),
                 _ => {}
+            }
+            if search != self.here().search {
+                self.set_search(search);
             }
             self.keep_selection_listed();
             return;
@@ -1706,12 +1831,10 @@ impl App {
         }
     }
 
-    /// What a key does: gh-tui's own keys first, then the plugins'. Plugins act on pull
-    /// requests, so their keys do nothing on the Issues tab.
     fn action_for(&self, code: KeyCode) -> Option<Action> {
         let detail = self.detail_open && self.selected_number().is_some();
-        Self::builtin_action(self.view, code, detail).or_else(|| match code {
-            KeyCode::Char(c) if self.view != View::Issues => self
+        Self::builtin_action(self.here().keys(), code, detail).or_else(|| match code {
+            KeyCode::Char(c) if self.here().prs => self
                 .plugin_keys
                 .iter()
                 .position(|(_, key)| key.key == c)
@@ -1720,10 +1843,7 @@ impl App {
         })
     }
 
-    /// What one of gh-tui's own keys does on the tab `view`. `detail` is true while the
-    /// details are open.
-    fn builtin_action(view: View, code: KeyCode, detail: bool) -> Option<Action> {
-        let issues = view == View::Issues;
+    fn builtin_action(keys: Keys, code: KeyCode, detail: bool) -> Option<Action> {
         Some(match code {
             KeyCode::Char('j') | KeyCode::Down => Action::Move(1),
             KeyCode::Char('k') | KeyCode::Up => Action::Move(-1),
@@ -1737,20 +1857,18 @@ impl App {
             KeyCode::Esc => Action::Back,
             KeyCode::Tab => Action::StepView(1),
             KeyCode::BackTab => Action::StepView(-1),
-            KeyCode::Char(c @ '1'..='5') if issues => Action::ShowIssues(IssueShow::Status(
-                IssueStatus::ALL[c as usize - '1' as usize],
-            )),
-            KeyCode::Char(c @ '1'..='5') => {
-                Action::Show(Show::Status(Status::ALL[c as usize - '1' as usize]))
+            KeyCode::Char(c @ '1'..='9') if (c as usize - '1' as usize) < keys.tiles => {
+                Action::Tile(c as usize - '1' as usize)
             }
-            KeyCode::Char('6') if issues => Action::ShowIssues(IssueShow::Quiet),
             KeyCode::Char('0') => Action::ShowAll,
             KeyCode::Char('m') => Action::Mine,
-            KeyCode::Char('t') if !issues => Action::Target,
-            KeyCode::Char('l') if issues => Action::Label,
+            KeyCode::Char('t') if keys.prs => Action::Target,
+            KeyCode::Char('l') if keys.issues => Action::Label,
             KeyCode::Char('p') => Action::Preview,
-            KeyCode::Char('f') if issues => Action::GoToFix,
-            KeyCode::Char('i') if !issues => Action::GoToIssue,
+            KeyCode::Char('f') if keys.issues => Action::GoToFix,
+            KeyCode::Char('i') if keys.prs => Action::GoToIssue,
+            KeyCode::Char('v') => Action::Views,
+            KeyCode::Char('s') => Action::Sort,
             KeyCode::Char('/') => Action::Search,
             KeyCode::Char('o') => Action::Open,
             KeyCode::Char('y') => Action::Copy,
@@ -1778,14 +1896,14 @@ impl App {
                 match hit {
                     Hit::Act(action) => self.act(action),
                     Hit::Row(number) => {
-                        self.select(number);
+                        self.select(Id::pr(number));
                         self.detail_open = true;
                         if double {
                             self.open_in_browser();
                         }
                     }
                     Hit::Issue(number) => {
-                        self.select_issue(number);
+                        self.select(Id::issue(number));
                         self.detail_open = true;
                         if double {
                             self.open_in_browser();
@@ -1869,6 +1987,7 @@ impl App {
         frame.render_widget(Block::new().style(Style::new().bg(p.base).fg(p.text)), area);
 
         let counts = self.counts();
+        let has_tiles = !self.here().tiles.is_empty();
         let tiles = area.width >= TILES_FROM;
         let quiet_tile = area.width >= QUIET_TILE_FROM;
         let problems: Vec<&str> = self
@@ -1887,8 +2006,12 @@ impl App {
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(u16::from(problem.is_some())),
-            Constraint::Length(1),
-            Constraint::Length(if tiles { 4 } else { 1 }),
+            Constraint::Length(u16::from(has_tiles)),
+            Constraint::Length(match (has_tiles, tiles) {
+                (false, _) => 0,
+                (true, true) => 4,
+                (true, false) => 1,
+            }),
             Constraint::Fill(1),
             Constraint::Length(1),
         ])
@@ -1902,11 +2025,13 @@ impl App {
             );
             frame.render_widget(line, error.inner(ratatui::layout::Margin::new(1, 0)));
         }
-        self.strip(frame, strip, &counts);
-        if tiles {
-            self.tiles(frame, tile_row, &counts, quiet_tile);
-        } else {
-            self.tile_line(frame, tile_row, &counts);
+        if has_tiles {
+            self.strip(frame, strip, &counts);
+            if tiles {
+                self.tiles(frame, tile_row, &counts, quiet_tile);
+            } else {
+                self.tile_line(frame, tile_row, &counts);
+            }
         }
 
         let detail = self.detail_open && self.selected_number().is_some();
@@ -1925,24 +2050,25 @@ impl App {
         };
         let [list_area, detail_area] =
             Layout::horizontal([Constraint::Fill(1), Constraint::Length(side_width)]).areas(main);
-        let waiting = match self.view {
-            View::Issues if self.issues_read.is_none() => Some(if self.error.is_some() {
-                "Nothing to show. Press r to try again."
+        let tab = self.here();
+        let issues_only = tab.issues && !tab.prs;
+        let failed = "Nothing to show. Press r to try again.";
+        let waiting = match &tab.saved {
+            Err(e) => Some(format!("This view's filter does not work. {e}")),
+            Ok(_) if issues_only && self.issues_read.is_none() => Some(if self.error.is_some() {
+                failed.to_owned()
             } else {
-                "Reading issues from GitHub…"
+                "Reading issues from GitHub…".to_owned()
             }),
-            View::Issues if !self.issues_enabled => {
-                Some("This repository has issues turned off on GitHub.")
+            Ok(_) if issues_only && !self.issues_enabled => {
+                Some("This repository has issues turned off on GitHub.".to_owned())
             }
-            View::Issues => None,
-            View::List | View::Stacks if self.fetched_at.is_none() => {
-                Some(if self.error.is_some() {
-                    "Nothing to show. Press r to try again."
-                } else {
-                    "Reading pull requests from GitHub…"
-                })
-            }
-            View::List | View::Stacks => None,
+            Ok(_) if tab.prs && self.fetched_at.is_none() => Some(if self.error.is_some() {
+                failed.to_owned()
+            } else {
+                "Reading pull requests from GitHub…".to_owned()
+            }),
+            Ok(_) => None,
         };
         if let Some(message) = waiting {
             let at = Rect {
@@ -1952,10 +2078,9 @@ impl App {
             };
             frame.render_widget(Line::styled(message, p.overlay1).centered(), at);
         } else {
-            match self.view {
-                View::List => self.list(frame, list_area, focus),
-                View::Stacks => self.stacks(frame, list_area, focus),
-                View::Issues => self.issue_list(frame, list_area, focus),
+            match self.here().view.layout {
+                views::Layout::Table => self.table_view(frame, list_area, focus),
+                views::Layout::Stacks => self.stacks(frame, list_area, focus),
             }
         }
         let detail_at = if side {
@@ -1970,10 +2095,11 @@ impl App {
         } else {
             None
         };
-        match (detail_at, self.view) {
-            (Some((at, over)), View::Issues) => self.issue_detail(frame, at, over),
-            (Some((at, over)), View::List | View::Stacks) => self.detail(frame, at, over),
-            (None, _) => {}
+        let kind = self.here().selected.map(|id| id.kind);
+        match (detail_at, kind) {
+            (Some((at, over)), Some(ItemKind::Issue)) => self.issue_detail(frame, at, over),
+            (Some((at, over)), Some(ItemKind::Pr)) => self.detail(frame, at, over),
+            _ => {}
         }
         self.key_bar(frame, keys);
         if self.preview.is_some() {
@@ -2127,7 +2253,7 @@ mod tests {
         app.assigned(103, Ok(vec!["cy".to_owned(), "ann".to_owned()]));
         assert_eq!(app.row(103).unwrap().pr.assignees, ["cy", "ann"]);
         assert_eq!(toast(&app).unwrap(), "Assigned you to #103");
-        app.select(103);
+        app.select(Id::pr(103));
         app.ask_to_assign();
         assert!(app.confirm.is_none());
         assert_eq!(toast(&app).unwrap(), "You are already assigned to #103");
@@ -2150,14 +2276,14 @@ mod tests {
         let mut app = App::new("acme/rocket".to_owned(), &Config::default(), records).unwrap();
         app.set_headless(now);
         app.load(snapshot);
-        app.select(108);
+        app.select(Id::pr(108));
         app.act(Action::GoToIssue);
-        assert_eq!(app.view, View::Issues);
-        assert_eq!(app.selected_issue, None, "nothing to select yet");
+        assert_eq!(app.here().view.name, "issues", "the tab of issues only");
+        assert_eq!(app.here().selected, None, "nothing to select yet");
 
         let pages = include_str!("../../tests/fixtures/issues.json");
         app.load_issues(crate::github::parse_issues("acme/rocket", pages, now).unwrap());
-        assert_eq!(app.selected_issue, Some(88));
+        assert_eq!(app.here().selected, Some(Id::issue(88)));
         assert!(app.detail_open);
     }
 
@@ -2201,6 +2327,7 @@ mod tests {
     #[test]
     fn the_notice_goes_after_ten_seconds_or_at_a_key() {
         let mut app = fixture_app("notice");
+        app.show_view(1);
         let moved = Moved::Pr(101, Status::NotReviewed, Status::ReviewRequested);
         app.tell(vec![moved]);
         let until = app.notice.as_ref().unwrap().until;
@@ -2228,7 +2355,12 @@ mod tests {
             KeyModifiers::NONE,
         )));
         assert!(app.notice.is_none(), "a key ends it");
-        assert_eq!(app.selected, Some(102), "and does what it does");
+        assert_eq!(app.here().view.name, "list");
+        assert_eq!(
+            app.here().selected,
+            Some(Id::pr(102)),
+            "and does what it does"
+        );
         let _ = std::fs::remove_file(&app.records_path);
     }
 

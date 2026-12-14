@@ -43,6 +43,7 @@ fn fixture_issues() -> Issues {
 }
 
 impl Screen {
+    /// A screen on the List view.
     fn new(name: &str, width: u16, height: u16) -> Self {
         Self::build(name, width, height, None)
     }
@@ -66,6 +67,20 @@ impl Screen {
     }
 
     fn build_with(
+        name: &str,
+        width: u16,
+        height: u16,
+        plugins: Option<&Path>,
+        kept: Option<&Records>,
+        config: &Config,
+    ) -> Self {
+        let mut screen = Self::opening(name, width, height, plugins, kept, config);
+        screen.open("list");
+        screen
+    }
+
+    /// A screen as gh-tui opens, on its first tab.
+    fn opening(
         name: &str,
         width: u16,
         height: u16,
@@ -123,6 +138,11 @@ impl Screen {
         for c in keys.chars() {
             self.press(KeyCode::Char(c));
         }
+    }
+
+    fn open(&mut self, view: &str) {
+        self.keys(&format!("v{view}"));
+        self.press(KeyCode::Enter);
     }
 
     fn click(&mut self, (column, row): (u16, u16)) {
@@ -257,7 +277,7 @@ fn a_narrow_screen_folds_the_tiles_and_covers_the_list_with_details() {
 #[test]
 fn stacks_draw_the_fusion_chain_as_a_tree() {
     let mut screen = Screen::new("stacks", 132, 36);
-    screen.press(KeyCode::Tab);
+    screen.open("stacks");
     assert!(screen.has("    #107 Stage 1"), "{}", screen.text());
     assert!(screen.has("├─#108"));
     assert!(screen.has("│ └─#109"));
@@ -410,14 +430,21 @@ fn no_screen_size_breaks_any_view() {
         1, 2, 3, 5, 8, 12, 20, 40, 64, 80, 105, 106, 109, 110, 126, 127, 200,
     ];
     let heights = [1, 2, 3, 4, 6, 8, 12, 24, 50];
-    let issues = |s: &mut Screen| {
-        s.press(KeyCode::Tab);
-        s.press(KeyCode::Tab);
-    };
-    let states: [&dyn Fn(&mut Screen); 15] = [
+    let issues = |s: &mut Screen| s.open("issues");
+    let states: [&dyn Fn(&mut Screen); 23] = [
         &|_| {},
         &|s| s.press(KeyCode::Enter),
-        &|s| s.press(KeyCode::Tab),
+        &|s| s.open("stacks"),
+        &|s| s.open("inbox"),
+        &|s| s.open("mine"),
+        &|s| {
+            s.open("mine");
+            s.press(KeyCode::Enter);
+        },
+        &|s| s.keys("v"),
+        &|s| s.keys("s"),
+        &|s| s.keys("/label:"),
+        &|s| s.keys("/is:issue"),
         &|s| s.keys("?"),
         &|s| s.keys("n"),
         &|s| s.keys("/zzz"),
@@ -442,6 +469,10 @@ fn no_screen_size_breaks_any_view() {
         &|s| {
             issues(s);
             s.keys("jjjjjp");
+        },
+        &|s| {
+            issues(s);
+            s.keys("s");
         },
     ];
     let plugins = fixture_plugins();
@@ -492,7 +523,7 @@ fn a_plugin_marks_its_column_and_fills_a_row_of_the_details() {
         "#103 has nothing from the plugin"
     );
     screen.press(KeyCode::Esc);
-    screen.press(KeyCode::Tab);
+    screen.open("stacks");
     let marked = screen.find("» #101 Parse launch windows");
     assert_eq!(
         screen.find("#107 Stage 1").0,
@@ -536,16 +567,20 @@ fn a_plugin_that_takes_a_key_of_gh_tuis_loses_it_and_says_so() {
         r#"{"protocol": 1, "name": "clash", "run": ["true"], "keys": [
             {"key": "n", "action": "note", "help": "Not this one"},
             {"key": "u", "action": "u", "help": "Nor this, which came later"},
+            {"key": "v", "action": "v", "help": "Nor the views"},
+            {"key": "s", "action": "s", "help": "Nor the sort"},
             {"key": "x", "action": "x", "help": "This one"}]}"#,
     )
     .unwrap();
-    let mut screen = Screen::with_plugins("plugin-clash", 132, 36, &dir);
+    let mut screen = Screen::with_plugins("plugin-clash", 200, 36, &dir);
     assert!(
         screen.has("plugin clash: the key n is gh-tui's"),
         "{}",
         screen.text()
     );
     assert!(screen.has("plugin clash: the key u is gh-tui's"));
+    assert!(screen.has("plugin clash: the key v is gh-tui's"));
+    assert!(screen.has("plugin clash: the key s is gh-tui's"));
     assert!(screen.has("x clash"));
     screen.keys("n");
     assert!(screen.has(" Note on #101 "), "n still writes a note");
@@ -650,10 +685,8 @@ fn a_pick_opens_at_once_and_what_it_loads_joins_as_it_comes() {
     assert!(screen.has("✗ farm did not answer"));
 }
 
-/// Goes to the Issues tab.
 fn issues(screen: &mut Screen) {
-    screen.press(KeyCode::Tab);
-    screen.press(KeyCode::Tab);
+    screen.open("issues");
 }
 
 #[test]
@@ -716,7 +749,7 @@ fn issue_filters_have_their_own_status_and_labels_and_search_labels_too() {
     assert!(screen.has(" 2 of 2 "), "{}", screen.text());
     assert!(screen.has("Crash when the schedule file is empty"));
     screen.press(KeyCode::Esc);
-    screen.press(KeyCode::Tab);
+    screen.open("list");
     assert!(
         screen.has(" 2 of 13 "),
         "back on List, its own filter stays: {}",
@@ -786,7 +819,7 @@ fn f_goes_to_the_fixing_pull_request_and_i_comes_back() {
     assert!(screen.has(" Issues "), "{}", screen.text());
     assert!(screen.has("IMU drift grows after 20 minutes of flight"));
     assert!(screen.has(" Details "));
-    screen.press(KeyCode::Tab);
+    screen.open("list");
     screen.keys("gi");
     assert!(screen.has("#101 closes no open issue"), "{}", screen.text());
 }
@@ -956,7 +989,7 @@ fn p_previews_a_pull_request_from_stacks_and_the_details() {
     screen.press(KeyCode::Enter);
     assert!(screen.has("p preview   o open"), "{}", screen.text());
     screen.press(KeyCode::Esc);
-    screen.press(KeyCode::Tab);
+    screen.open("stacks");
     screen.keys("/frames");
     screen.press(KeyCode::Enter);
     screen.keys("p");
@@ -1078,7 +1111,7 @@ fn a_change_of_status_makes_a_row_unread_and_the_bottom_row_says_so() {
     assert_eq!(screen.unread(), [101], "the dot stays");
     assert!(Records::load(&screen.records).unwrap().is_unread(101));
 
-    screen.press(KeyCode::Tab);
+    screen.open("stacks");
     assert_eq!(screen.unread(), [101], "in Stacks too: {}", screen.text());
     assert!(screen.has(" ●   #101 Parse launch windows"));
 }
@@ -1272,4 +1305,410 @@ fn a_broken_status_rule_shows_in_the_error_row_and_the_shipped_rules_decide() {
         broken.text()
     );
     assert!(status_of_102(&broken).starts_with("Review Requested"));
+}
+
+fn tab_bar(screen: &Screen) -> String {
+    screen.lines()[1]
+        .split("  ")
+        .next()
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+fn headings(screen: &Screen) -> Vec<String> {
+    let lines = screen.lines();
+    let line = lines
+        .iter()
+        .find(|line| line.contains("  Title  "))
+        .unwrap();
+    let inside = line.trim_matches(|c| c == '│' || c == ' ');
+    inside
+        .split("  ")
+        .map(str::trim)
+        .filter(|heading| !heading.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn config(text: &str) -> Config {
+    toml::from_str(text).unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn gh_tui_opens_on_the_first_view_and_the_views_are_the_tabs() {
+    let mut screen = Screen::opening("views-open", 132, 36, None, None, &Config::default());
+    assert_eq!(tab_bar(&screen), "Inbox │ List │ Mine │ Stacks │ Issues");
+    assert!(
+        screen.has(" Pull requests and issues "),
+        "{}",
+        screen.text()
+    );
+    assert!(
+        screen.has("No pull request or issue passes this view's filter."),
+        "the first read reads everything"
+    );
+    screen.press(KeyCode::Tab);
+    assert!(screen.has(" 13 of 13 "), "{}", screen.text());
+    screen.press(KeyCode::BackTab);
+    screen.press(KeyCode::BackTab);
+    assert!(
+        screen.has(" 15 of 15 "),
+        "round to Issues: {}",
+        screen.text()
+    );
+    screen.click((screen.find("Mine").0, 1));
+    assert!(
+        screen.has(" Pull requests and issues "),
+        "{}",
+        screen.text()
+    );
+    assert!(
+        screen.has(" 9 of 9 "),
+        "a click picks a tab: {}",
+        screen.text()
+    );
+
+    let ordered = config("[views]\norder = [\"issues\", \"stacks\"]");
+    let screen = Screen::opening("views-order", 132, 36, None, None, &ordered);
+    assert_eq!(tab_bar(&screen), "Issues │ Stacks │ Inbox │ List │ Mine");
+    assert!(screen.has(" 15 of 15 "), "on Issues: {}", screen.text());
+}
+
+#[test]
+fn a_view_from_the_config_shows_only_its_listed_columns_in_order() {
+    let mut screen = Screen::with_config(
+        "views-columns",
+        132,
+        36,
+        &config(
+            r#"
+            [view.waiting]
+            filter = "is:pr base:main"
+            columns = ["updated", "number", "author", "title", "requested"]
+            sort = "-updated"
+            "#,
+        ),
+    );
+    screen.open("waiting");
+    assert_eq!(
+        headings(&screen),
+        ["Updated", "#", "Author", "Title", "Requested"],
+        "{}",
+        screen.text()
+    );
+    assert!(!screen.has("Status"), "no tiles and no status column");
+    assert!(!screen.has("1-5"), "{}", screen.text());
+    let rows: Vec<usize> = ["101", "102", "105"]
+        .iter()
+        .map(|number| screen.find(&format!("  {number}  ")).1 as usize)
+        .collect();
+    assert!(
+        rows.is_sorted(),
+        "the latest update first: {}",
+        screen.text()
+    );
+}
+
+#[test]
+fn a_view_can_show_a_field_of_your_own() {
+    let mut records = Records::default();
+    let value = gh_tui::records::FieldValue {
+        v: 4.into(),
+        by: "ann".into(),
+        at: "2026-12-08T09:00:00Z".parse().unwrap(),
+        basis: String::new(),
+        until: "change".into(),
+        why: None,
+    };
+    records.set_field(104, "effort", Some(value));
+    let config = config(
+        r#"
+        [field.effort]
+        on = "pr"
+        type = "scale"
+        min = 1
+        max = 5
+
+        [view.heavy]
+        filter = "is:pr effort:>=3"
+        columns = ["number", "title", "effort"]
+        "#,
+    );
+    let mut screen = Screen::build_with("views-stored", 132, 36, None, Some(&records), &config);
+    screen.open("heavy");
+    assert_eq!(
+        headings(&screen),
+        ["#", "Title", "Effort"],
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has(" 1 of 1 "), "{}", screen.text());
+    assert!(
+        screen.has("104  Cache star tracker frames"),
+        "{}",
+        screen.text()
+    );
+}
+
+#[test]
+fn a_view_can_show_a_field_of_your_own_that_rules_work_out() {
+    let config = config(
+        r#"
+        [field.move]
+        on = "pr"
+        options = ["author", "reviewers"]
+        rules = [
+          { when = "status:changes_requested", then = "author" },
+          { when = "status:review_requested,author_responded", then = "reviewers" },
+        ]
+
+        [view.moves]
+        filter = "is:pr move:author"
+        columns = ["number", "title", "move"]
+        "#,
+    );
+    let mut screen = Screen::with_config("views-computed", 132, 36, &config);
+    screen.open("moves");
+    assert_eq!(
+        headings(&screen),
+        ["#", "Title", "Move"],
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("author"), "{}", screen.text());
+    assert!(!screen.has("reviewers"), "{}", screen.text());
+}
+
+#[test]
+fn the_inbox_keeps_a_row_read_there_until_you_leave_it() {
+    let mut screen = Screen::new("views-inbox", 132, 36);
+    screen.read(requested_on_101_and(&[113]));
+    assert!(
+        tab_bar(&screen).starts_with("Inbox 2 │"),
+        "{}",
+        screen.text()
+    );
+    screen.open("inbox");
+    assert_eq!(screen.unread(), [101, 113], "{}", screen.text());
+    assert!(
+        screen.has("PR     101  Parse launch windows"),
+        "{}",
+        screen.text()
+    );
+    let was = |screen: &Screen| {
+        screen
+            .lines()
+            .iter()
+            .filter(|l| l.contains("Not Reviewed  "))
+            .count()
+    };
+    assert_eq!(was(&screen), 2, "the status before: {}", screen.text());
+    screen.press(KeyCode::Enter);
+    assert_eq!(screen.unread(), [113], "the details read #101");
+    assert!(
+        screen.has("101  Parse launch windows"),
+        "it stays: {}",
+        screen.text()
+    );
+    assert_eq!(was(&screen), 2, "and so does its Was");
+    assert!(
+        tab_bar(&screen).starts_with("Inbox 1 │"),
+        "{}",
+        screen.text()
+    );
+    screen.press(KeyCode::Esc);
+    screen.keys("ju");
+    assert_eq!(screen.unread(), Vec::<u64>::new());
+    assert!(screen.has(" 2 of 2 "), "{}", screen.text());
+    assert!(tab_bar(&screen).starts_with("Inbox │"), "no badge at 0");
+    screen.open("list");
+    screen.open("inbox");
+    assert!(
+        screen.has("No pull request or issue passes this view's filter."),
+        "gone once you left: {}",
+        screen.text()
+    );
+}
+
+#[test]
+fn each_view_keeps_its_own_conditions_selection_and_sort() {
+    let mut screen = Screen::new("views-own", 132, 36);
+    screen.keys("3j");
+    assert!(screen.has(" 2 of 13 "), "{}", screen.text());
+    screen.open("issues");
+    screen.keys("/bug");
+    screen.press(KeyCode::Enter);
+    screen.keys("jj");
+    let issues = screen.text();
+    screen.open("list");
+    assert!(screen.has(" 2 of 13 "), "{}", screen.text());
+    assert!(
+        screen.has("▌  105  Rewrite the build"),
+        "the selection stays: {}",
+        screen.text()
+    );
+    assert!(!screen.has("/ bug"), "the search is the Issues view's");
+    screen.open("issues");
+    assert_eq!(screen.text(), issues);
+
+    screen.open("list");
+    screen.press(KeyCode::Esc);
+    screen.keys("s");
+    assert!(screen.has(" Sort by "), "{}", screen.text());
+    assert!(screen.has("lowest first, now"), "{}", screen.text());
+    screen.keys("updated newest");
+    screen.press(KeyCode::Enter);
+    let first = |screen: &Screen| {
+        let lines = screen.lines();
+        let at = lines
+            .iter()
+            .position(|line| line.contains("  Title  "))
+            .unwrap();
+        lines[at + 1].clone()
+    };
+    assert!(
+        first(&screen).contains("109  Stage 3"),
+        "15 h ago: {}",
+        screen.text()
+    );
+    assert!(
+        screen.has("▌  105  Rewrite the build"),
+        "the selection stays on its item"
+    );
+    screen.open("issues");
+    assert!(screen.has("Fix Open"));
+    screen.press(KeyCode::Esc);
+    assert!(first(&screen).contains("63 "), "Issues keeps its own sort");
+    screen.open("stacks");
+    screen.keys("s");
+    assert!(screen.has("Stacks keep the order of their trees"));
+}
+
+#[test]
+fn in_a_view_of_both_kinds_an_issue_status_shares_the_tile_of_the_same_move() {
+    let mut wide = Screen::new("views-mixed-wide", 180, 36);
+    wide.open("mine");
+    for tile in [
+        "Not Reviewed / New",
+        "Review Requested / Assigned",
+        "Changes Requested / Answered",
+        "Author Responded / Needs Reply",
+        "Reviewed / Fix Open",
+    ] {
+        assert!(wide.has(tile), "{tile}: {}", wide.text());
+    }
+    let mut screen = Screen::new("views-mixed", 132, 36);
+    screen.open("mine");
+    assert!(
+        screen.has("Changes / Answered"),
+        "the short names when narrow"
+    );
+    assert!(screen.has("l any label") && screen.has("t any target"));
+    assert!(screen.has("1-5 status"), "{}", screen.text());
+    let tiles = screen.lines()[4].clone();
+    let counts: Vec<usize> = tiles
+        .split('│')
+        .filter_map(|cell| cell.split_whitespace().next()?.parse().ok())
+        .collect();
+    let total = screen.text().matches(" PR ").count() + screen.text().matches(" Issue ").count();
+    assert_eq!(counts.iter().sum::<usize>(), total, "{}", screen.text());
+    screen.keys("1");
+    assert!(
+        screen.has(&format!(" {} of {total} ", counts[0])),
+        "{}",
+        screen.text()
+    );
+}
+
+#[test]
+fn a_search_is_a_query_and_one_that_does_not_work_says_why() {
+    let mut screen = Screen::new("views-search", 132, 36);
+    screen.open("issues");
+    screen.keys("/label:bug -status:new");
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("/ label:bug -status:new"),
+        "the chip: {}",
+        screen.text()
+    );
+    assert!(screen.has("l any label"), "a search is not the label key's");
+    assert!(!screen.has("Rename the sim crate"), "#63 has no bug label");
+    screen.press(KeyCode::Esc);
+    assert!(screen.has(" 15 of 15 "), "{}", screen.text());
+
+    screen.keys("/status:reviewd");
+    assert!(
+        screen.has("status has no option reviewd"),
+        "the key bar says why: {}",
+        screen.text()
+    );
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("status has no option reviewd"),
+        "enter keeps it open"
+    );
+    screen.press(KeyCode::Esc);
+    assert!(!screen.has("no option"), "{}", screen.text());
+    assert!(screen.has(" 15 of 15 "), "{}", screen.text());
+}
+
+#[test]
+fn tabs_that_do_not_fit_leave_room_for_v() {
+    let mut views = String::new();
+    for name in [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
+    ] {
+        views.push_str(&format!("[view.{name}]\nfilter = \"is:pr\"\n\n"));
+    }
+    let mut screen = Screen::with_config("views-more", 80, 24, &config(&views));
+    let bar = tab_bar(&screen);
+    assert!(bar.starts_with("Inbox │ List │"), "{}", screen.text());
+    assert!(bar.ends_with(" v"), "{}", screen.text());
+    screen.open("golf");
+    let bar = tab_bar(&screen);
+    assert!(bar.contains("Golf │ +"), "{}", screen.text());
+    let more = screen.find("+");
+    screen.click(more);
+    assert!(screen.has(" Views "), "{}", screen.text());
+}
+
+#[test]
+fn every_view_of_the_examples_draws() {
+    let examples = include_str!("../docs/examples/config.toml");
+    let mut records = Records::default();
+    for (number, area) in [(104, "core"), (81, "ui")] {
+        let value = gh_tui::records::FieldValue {
+            v: area.into(),
+            by: "ann".into(),
+            at: "2026-12-08T09:00:00Z".parse().unwrap(),
+            basis: String::new(),
+            until: "change".into(),
+            why: None,
+        };
+        records.set_field(number, "area", Some(value));
+    }
+    let config = config(examples);
+    let mut screen = Screen::opening("views-examples", 132, 36, None, Some(&records), &config);
+    assert_eq!(
+        tab_bar(&screen),
+        "Inbox │ Waiting │ Mine │ List │ Issues │ Triage │ Heavy │ Areas"
+    );
+    for _ in 0..8 {
+        screen.press(KeyCode::Tab);
+        assert!(!screen.has("does not work"), "{}", screen.text());
+    }
+    screen.open("areas");
+    assert_eq!(
+        headings(&screen),
+        ["Kind", "#", "Title", "Area", "Status", "Updated"]
+    );
+    assert!(screen.has(" 2 of 2 "), "{}", screen.text());
+    for tile in ["ui", "core", "docs"] {
+        assert!(
+            screen.has(&format!("│ {tile} ")),
+            "{tile}: {}",
+            screen.text()
+        );
+    }
 }

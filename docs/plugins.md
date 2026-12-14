@@ -48,10 +48,13 @@ A plugin that cannot be loaded is left out, and why is shown in red under the ta
 | `show_every` | Seconds between `show` calls, besides the ones gh-tui makes when something changes. Leave it out unless what you show changes without gh-tui knowing. |
 | `keys` | Each key is one character and runs one action. `help` is its line in the `?` list. |
 
-A key that gh-tui uses on the pull request tabs, or that an earlier plugin has, is left out,
-with a message. A later gh-tui can take a key for itself, as it took `u` to mark a pull
-request read or unread: a plugin that had the key loses it in the same way. Plugins act on pull requests, so their keys and columns are not on the
-Issues tab. Unknown fields are an error, so that a misspelt one is not quietly ignored.
+A key that gh-tui uses in a view of pull requests, or that an earlier plugin has, is left
+out, with a message. A later gh-tui can take a key for itself, as it took `u` to mark a pull
+request read or unread, and `v` and `s` for views and sorting: a plugin that had the key
+loses it in the same way. Plugins act on pull requests, so their keys and columns are not in
+a view of issues only. A view shows the plugins' columns where its `columns` has
+`"plugin.*"`, as List does. Unknown fields are an error, so that a misspelt one is not
+quietly ignored.
 
 The config file can turn a plugin off or move its keys:
 

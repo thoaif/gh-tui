@@ -2,9 +2,10 @@
 
 A field is one thing gh-tui knows about a pull request, an issue or a
 [unit of work](#units-of-work): its author, its status, whether the author responded to a
-request for changes, or a value of your own such as `effort`. Each has a key, a type and a value on each item. Columns, filters and views will
-read them from this one list. So far `gh-tui set` writes the fields of your own, and
-`gh-tui list --json` prints their values.
+request for changes, or a value of your own such as `effort`. Each has a key, a type and a
+value on each item. A view's columns, filter, sort and tiles read them from this one list,
+so a view can show a field of your own as any other. `gh-tui set` writes the fields of your
+own, and `gh-tui list --json` prints their values.
 
 | Kind | Who sets the value | Examples |
 |---|---|---|

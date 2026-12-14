@@ -1,20 +1,23 @@
 # Changes you might make to the defaults, for ~/.config/gh-tui/config.toml. A test loads
 # this file, so every example here works as written.
-#
-# The TUI does not draw views yet: for now gh-tui only checks them when it loads the config.
 
-# A view of your own: the pull requests waiting for your review, the oldest first.
+# A view of your own: the pull requests waiting for your review, the oldest first. Its tab
+# says how many of them changed since you read them.
 [view.waiting]
 filter = "is:pr requested:@me"
-columns = ["number", "title", "author", "updated"]
+columns = ["number", "plugin.*", "title", "author", "updated"]
 sort = "updated"
 tiles = "status"
+badge = "is:unread"
 
-# Bugs that nobody is assigned to.
+# Bugs that nobody is assigned to. On a narrow terminal the labels go first, then the
+# author.
 [view.triage]
 filter = "is:issue label:bug no:assignees"
 columns = ["number", "title", "labels", "author", "updated"]
+drop = ["labels", "author"]
 sort = "-updated"
+tiles = ["status", "quiet"]
 
 # A view with the name of a default view replaces it: Mine without the issues.
 [view.mine]
@@ -42,6 +45,15 @@ sort = "-effort"
 before = "author_responded"
 when = "is:pr decision:changes_requested responded:yes checks:failing"
 then = "changes_requested"
+
+# A select field of your own, and tiles that count its options.
+[field.area]
+options = ["ui", "core", "docs"]
+
+[view.areas]
+filter = "has:area"
+columns = ["kind", "number", "title", "area", "status", "updated"]
+tiles = "area"
 
 # Hide a default view.
 [view.stacks]

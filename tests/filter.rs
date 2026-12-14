@@ -8,6 +8,7 @@ use gh_tui::model::{Issues, Snapshot};
 use gh_tui::records::Records;
 use gh_tui::rules::{self, IssueRow, RepoRules, Row};
 use gh_tui::ui::App;
+use gh_tui::views;
 use jiff::Timestamp;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -65,11 +66,19 @@ impl Screen {
     fn keys(&mut self, keys: &str) {
         for key in keys.chars() {
             self.press(match key {
-                '↹' => KeyCode::Tab,
                 '⏎' => KeyCode::Enter,
                 c => KeyCode::Char(c),
             });
         }
+    }
+
+    fn open(&mut self, view: &str) {
+        self.keys(&format!("v{view}⏎"));
+    }
+
+    fn read(&mut self, snapshot: Snapshot) {
+        self.app.load(snapshot);
+        self.draw();
     }
 
     fn rows(&self) -> Vec<u64> {
@@ -83,11 +92,12 @@ impl Screen {
                     && ["▌", " "].contains(&line[1].as_str())
                     && ["●", " "].contains(&line[2].as_str())
                     && line[3] == " ";
-                let digits: String = line[4..]
+                let rest = line[4..].concat();
+                let rest = ["PR", "Issue"]
                     .iter()
-                    .take_while(|cell| cell.chars().all(|c| c.is_ascii_digit()) && !cell.is_empty())
-                    .map(String::as_str)
-                    .collect();
+                    .find_map(|kind| rest.strip_prefix(kind))
+                    .map_or(rest.as_str(), str::trim_start);
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
                 if !starts || digits.is_empty() {
                     return None;
                 }
@@ -106,25 +116,39 @@ impl Drop for Screen {
 /// The rows `gh-tui list --filter QUERY` prints from the fixtures: the pull requests
 /// `list` reads that pass, then the issues.
 fn listed(query: &str) -> Vec<u64> {
-    let snapshot = pulls();
-    let prs: Vec<Row> = rules::rows(&snapshot, &Config::default().rules("acme/rocket"));
+    listed_by(query, None, &Records::default(), &pulls())
+}
+
+fn listed_by(
+    query: &str,
+    sort: Option<&views::Sort>,
+    records: &Records,
+    snapshot: &Snapshot,
+) -> Vec<u64> {
+    let prs: Vec<Row> = rules::rows(snapshot, &Config::default().rules("acme/rocket"));
     let issues: Vec<IssueRow> = rules::issue_rows(&issues(), &RepoRules::default(), now(), 30);
-    let query = Query::new(query, &Registry::new([])).unwrap_or_else(|e| panic!("{e}"));
-    let records = Records::default();
+    let registry = Registry::new([]);
+    let query = Query::new(query, &registry).unwrap_or_else(|e| panic!("{e}"));
     let cx = Context {
         viewer: &snapshot.viewer,
         now: now(),
-        records: &records,
+        records,
         marks: Vec::new(),
     };
     let items = prs
         .iter()
         .map(Item::Pr)
         .chain(issues.iter().map(Item::Issue));
-    items
-        .filter(|&item| query.matches(item, &cx))
-        .map(Item::number)
-        .collect()
+    let mut items: Vec<Item> = items.filter(|&item| query.matches(item, &cx)).collect();
+    if let Some(sort) = sort {
+        items.sort_by(|&a, &b| sort.compare(a, b, &registry, &cx));
+    }
+    items.into_iter().map(Item::number).collect()
+}
+
+fn view(name: &str) -> views::View {
+    let views = views::views(&Config::default(), "acme/rocket");
+    views.into_iter().find(|view| view.name == name).unwrap()
 }
 
 fn targets() -> Vec<String> {
@@ -152,16 +176,27 @@ fn labels() -> Vec<String> {
     counts.into_iter().map(|(label, _)| label).collect()
 }
 
-fn same(keys: &str, query: &str) {
-    let mut screen = Screen::new("same");
+/// In the view `name`, `keys` show what `query` passes, in the view's order.
+fn same(name: &str, keys: &str, query: &str) {
+    let mut screen = Screen::new(&format!("same-{name}"));
+    screen.open(name);
     screen.keys(keys);
     let shown = screen.rows();
-    assert!(!shown.is_empty() || keys.is_empty(), "{keys} shows no row");
-    assert_eq!(listed(query), shown, "{keys:?} and {query:?}");
+    assert!(!shown.is_empty(), "{keys} shows no row");
+    let view = view(name);
+    let query = format!("{} {query}", view.filter);
+    let expected = listed_by(&query, view.sort.as_ref(), &Records::default(), &pulls());
+    assert_eq!(expected, shown, "{name}: {keys:?} and {query:?}");
 }
 
 #[test]
 fn the_list_tab_and_its_keys_show_what_their_filters_pass() {
+    assert_eq!(
+        listed("is:pr -is:draft"),
+        listed("is:pr"),
+        "list reads no draft"
+    );
+    let same = |keys: &str, query: &str| same("list", keys, query);
     same("", "is:pr");
     same("m", "is:pr involves:@me");
     for (key, status) in [
@@ -183,7 +218,8 @@ fn the_list_tab_and_its_keys_show_what_their_filters_pass() {
     for word in ["fus", "STAGE", "#10", "ann", "cy"] {
         same(&format!("/{word}⏎"), &format!("is:pr {word}"));
     }
-    same("/stage 2⏎", "is:pr \"stage 2\"");
+    same("/stage 2⏎", "is:pr stage 2");
+    same("/\"stage 2\"⏎", "is:pr \"stage 2\"");
     same("m5", "is:pr involves:@me status:reviewed");
     same(
         "t1",
@@ -194,8 +230,9 @@ fn the_list_tab_and_its_keys_show_what_their_filters_pass() {
 
 #[test]
 fn the_issues_tab_and_its_keys_show_what_their_filters_pass() {
-    same("↹↹", "is:issue");
-    same("↹↹m", "is:issue involves:@me");
+    let same = |keys: &str, query: &str| same("issues", keys, query);
+    same("", "is:issue");
+    same("m", "is:issue involves:@me");
     for (key, status) in [
         ('1', "new"),
         ('2', "assigned"),
@@ -203,21 +240,95 @@ fn the_issues_tab_and_its_keys_show_what_their_filters_pass() {
         ('4', "needs_reply"),
         ('5', "fix_open"),
     ] {
-        same(&format!("↹↹{key}"), &format!("is:issue status:{status}"));
+        same(&key.to_string(), &format!("is:issue status:{status}"));
     }
-    same("↹↹6", "is:issue is:quiet");
+    same("6", "is:issue is:quiet");
     let labels = labels();
     assert!(labels.len() >= 3, "{labels:?}");
     for (presses, label) in labels.iter().take(4).enumerate() {
-        let keys = format!("↹↹{}", "l".repeat(presses + 1));
+        let keys = "l".repeat(presses + 1);
         same(&keys, &format!("is:issue label:{label}"));
     }
     for word in ["schedule", "bug", "Guidance", "#9", "dee"] {
-        same(&format!("↹↹/{word}⏎"), &format!("is:issue {word}"));
+        same(&format!("/{word}⏎"), &format!("is:issue {word}"));
     }
     same(
-        "↹↹l4",
+        "l4",
         &format!("is:issue label:{} status:needs_reply", labels[0]),
     );
-    same("↹↹m3", "is:issue involves:@me status:answered");
+    same("m3", "is:issue involves:@me status:answered");
+    same("/label:bug -status:new⏎", "is:issue label:bug -status:new");
+    same("/fix:108⏎", "is:issue fixes:108");
+    same(
+        "/no:assignees -label:bug⏎",
+        "is:issue no:assignees -label:bug",
+    );
+}
+
+#[test]
+fn mine_mixes_pull_requests_and_issues_and_its_keys_work_on_both() {
+    let same = |keys: &str, query: &str| same("mine", keys, query);
+    same("", "");
+    assert!(!listed("is:pr involves:@me").is_empty());
+    assert!(!listed("is:issue involves:@me").is_empty());
+    // A tile counts a pull request status and the issue status for the same move.
+    for (key, statuses) in [
+        ('1', "not_reviewed,new"),
+        ('2', "review_requested,assigned"),
+        ('3', "changes_requested,answered"),
+        ('4', "author_responded,needs_reply"),
+        ('5', "reviewed,fix_open"),
+    ] {
+        same(&key.to_string(), &format!("status:{statuses}"));
+    }
+    // The targets and labels of Mine's own items.
+    let mine: Vec<u64> = listed("involves:@me");
+    let rows = rules::rows(&pulls(), &Config::default().rules("acme/rocket"));
+    let mut bases: Vec<(String, usize)> = Vec::new();
+    for row in rows.iter().filter(|row| mine.contains(&row.pr.number)) {
+        match bases.iter_mut().find(|(base, _)| *base == row.pr.base) {
+            Some((_, count)) => *count += 1,
+            None => bases.push((row.pr.base.clone(), 1)),
+        }
+    }
+    bases.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    same("t", &format!("base:{}", bases[0].0));
+    same("tt", &format!("base:{}", bases[1].0));
+    let issues = rules::issue_rows(&issues(), &RepoRules::default(), now(), 30);
+    let mut labels: Vec<(&String, usize)> = Vec::new();
+    let pr_labels = rows.iter().filter(|row| mine.contains(&row.pr.number));
+    let issue_labels = issues.iter().filter(|row| mine.contains(&row.issue.number));
+    let all = pr_labels
+        .flat_map(|row| &row.pr.labels)
+        .chain(issue_labels.flat_map(|row| &row.issue.labels));
+    for label in all {
+        match labels.iter_mut().find(|(other, _)| *other == label) {
+            Some((_, count)) => *count += 1,
+            None => labels.push((label, 1)),
+        }
+    }
+    labels.sort_by(|(a, m), (b, n)| n.cmp(m).then(a.cmp(b)));
+    same("l", &format!("label:{}", labels[0].0));
+    same("/bug⏎", "bug");
+    same("/is:issue⏎3", "is:issue status:answered");
+}
+
+#[test]
+fn every_default_table_view_lists_what_list_view_prints() {
+    let mut screen = Screen::new("views");
+    let mut changed = pulls();
+    for pr in &mut changed.prs {
+        if [101, 113].contains(&pr.number) {
+            pr.requested = vec!["bob".to_owned()];
+        }
+    }
+    screen.read(changed.clone());
+    let records = Records::load(&screen.records).unwrap();
+    for name in ["inbox", "list", "mine", "issues"] {
+        screen.open(name);
+        let view = view(name);
+        let expected = listed_by(&view.filter, view.sort.as_ref(), &records, &changed);
+        assert!(!expected.is_empty(), "{name}");
+        assert_eq!(screen.rows(), expected, "{name}");
+    }
 }

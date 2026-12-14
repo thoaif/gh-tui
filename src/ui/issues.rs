@@ -1,16 +1,13 @@
-//! The Issues tab: a table of the open issues that pass the filters, and the details of
-//! the selected one.
+//! The details of the selected issue.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType};
 
 use super::detail::PanelAction;
 use super::text::{fit, wrap};
-use super::{Action, App, View, ago, table, theme};
-use crate::fields::Item;
+use super::{Action, App, ago, theme};
 use crate::rules::{IssueRow, IssueStatus};
 
 /// The width of the names in front of the facts in the details.
@@ -19,49 +16,6 @@ const LABEL: usize = 12;
 const LATEST_ROWS: usize = 6;
 
 impl App {
-    pub(super) fn issue_list(&mut self, frame: &mut Frame, area: Rect, focus: bool) {
-        let p = self.palette;
-        let visible: Vec<&IssueRow> = self
-            .issue_rows
-            .iter()
-            .filter(|row| self.issue_shown(row))
-            .collect();
-        let in_scope = self
-            .issue_rows
-            .iter()
-            .filter(|row| self.issue_in_scope(row))
-            .count();
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(if focus { p.lavender } else { p.surface1 }))
-            .title(Line::styled(" Issues ", Style::new().fg(p.text).bold()))
-            .title_top(
-                Line::styled(format!(" {} of {} ", visible.len(), in_scope), p.overlay1)
-                    .right_aligned(),
-            );
-        let inner = block.inner(area);
-        if visible.is_empty() {
-            frame.render_widget(block, area);
-            let message = if self.filtered() {
-                "No issue matches. Esc clears the filters."
-            } else {
-                "No open issues."
-            };
-            let at = Rect {
-                y: inner.y + inner.height / 2,
-                height: 1.min(inner.height),
-                ..inner
-            };
-            frame.render_widget(Line::styled(message, p.overlay1).centered(), at);
-            return;
-        }
-
-        let items: Vec<Item> = visible.into_iter().map(Item::Issue).collect();
-        let columns = table::issues(&self.fields);
-        let laid = self.lay_table(&items, &columns, inner.width, self.selected_issue);
-        self.draw_table(frame, area, block, laid, View::Issues);
-    }
-
     /// The color of a login: lavender for the viewer.
     fn login_color(&self, login: &str) -> ratatui::style::Color {
         if login == self.viewer {
