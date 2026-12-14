@@ -94,7 +94,6 @@ impl Fixtures {
         }
     }
 
-    /// The keys of the units that pass `query`.
     fn passing_with(&self, query: &str, records: &Records) -> Vec<u64> {
         let query =
             Query::new(query, &self.registry).unwrap_or_else(|e| panic!("{}", e.show(query)));

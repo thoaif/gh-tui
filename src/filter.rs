@@ -134,7 +134,6 @@ impl Key {
         Some((part, field))
     }
 
-    /// The name of the field, without a part in front: `draft` for `pr.draft`.
     pub fn field(&self) -> String {
         match self.part() {
             Some((_, Some(field))) => field.name,
@@ -592,8 +591,6 @@ enum Node {
     Any(Vec<Node>),
     Not(Box<Node>),
     Check(Check),
-    /// A condition on the parts of a unit of one kind. It holds when one of them passes it,
-    /// or with `every`, when there is one and each passes it.
     Parts {
         part: Part,
         every: bool,
@@ -824,8 +821,6 @@ fn node(filter: &Filter, registry: &Registry, within: Option<Part>) -> Result<No
     })
 }
 
-/// The kind of part that `all:` in front of `inner` asks about. Each condition of `inner`
-/// has to be on a field of that kind of part.
 fn part_asked(inner: &Filter) -> Result<Part, Error> {
     let mut asked: Option<(Part, &Key)> = None;
     for cond in inner.conds() {

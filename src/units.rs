@@ -286,7 +286,6 @@ fn join_stacked(groups: &mut Groups, with_issue: &HashSet<Part>, prs: &[Pr], mer
     }
 }
 
-/// A unit with its parts looked up.
 #[derive(Clone, Debug)]
 pub struct Parts<'a> {
     pub unit: &'a Unit,
@@ -296,8 +295,6 @@ pub struct Parts<'a> {
 }
 
 impl<'a> Parts<'a> {
-    /// The title of the issue its key names, open or closed, or of its pull request when it
-    /// has no issue.
     pub fn title(&self) -> &'a str {
         let key = self.unit.key();
         let open = self.issues.iter().find(|row| row.issue.number == key);
@@ -311,7 +308,6 @@ impl<'a> Parts<'a> {
         title.map_or("", String::as_str)
     }
 
-    /// The latest change to one of its parts. A merged pull request changed when it merged.
     pub fn updated(&self) -> Option<Timestamp> {
         let issues = self.issues.iter().map(|row| row.issue.updated_at);
         let pulls = self.prs.iter().map(|row| row.pr.updated_at);
@@ -355,8 +351,6 @@ pub fn parts<'a>(
         .collect()
 }
 
-/// A row for every open pull request of `snapshot`, with the drafts and the pull requests
-/// into `skip_bases` that [`crate::rules::rows`] leaves out, since a unit has them too.
 pub fn rows(snapshot: &Snapshot, rules: &RepoRules) -> Vec<Row> {
     let every = RepoRules {
         include_drafts: true,

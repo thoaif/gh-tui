@@ -472,7 +472,6 @@ fn list_units(repo: &str, config: &Config, query: Option<&Query>) -> Result<()> 
     Ok(())
 }
 
-/// The parts of a unit, such as `issue #95, pr #104, merged #102`.
 fn parts(unit: &Parts) -> String {
     let issues = unit
         .issues

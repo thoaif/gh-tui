@@ -21,7 +21,6 @@ use crate::records::{FieldValue, is_issue_basis};
 
 const COMPUTED: [&str; 1] = ["status"];
 
-/// Words a filter reads before a field's key: `has:pr`, `pr.draft`, `all:pr.draft:no`.
 const RESERVED: [&str; 4] = ["pr", "issue", "merged", "all"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -324,8 +323,6 @@ pub fn fields(config: &Config, repo: &str) -> Result<Vec<StoredField>> {
     defined(tables)
 }
 
-/// The fields `tables` define, and the ones gh-tui ships in `defaults.toml` whose keys
-/// they leave out.
 pub fn defined(tables: BTreeMap<String, FieldConfig>) -> Result<Vec<StoredField>> {
     #[derive(Deserialize)]
     struct Defaults {

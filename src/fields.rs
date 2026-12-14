@@ -21,18 +21,14 @@ const PLUGIN: &str = "plugin.";
 pub enum Kind {
     Pr,
     Issue,
-    /// An issue with the pull requests that close it.
     Unit,
 }
 
 /// The parts of a unit that `issue.`, `pr.` and `merged.` reach in a filter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
-    /// Its open issues.
     Issue,
-    /// Its open pull requests, drafts included.
     Pr,
-    /// Its pull requests merged within `keep_done`.
     Merged,
 }
 
@@ -53,8 +49,6 @@ pub enum Item<'a> {
     Pr(&'a Row),
     Issue(&'a IssueRow),
     Unit(&'a Parts<'a>),
-    /// A pull request merged lately, as a part of a unit. GitHub gives only a few of its
-    /// facts, so most fields have no value on it.
     Merged(&'a MergedPr),
 }
 
@@ -598,8 +592,7 @@ fn standing<'c>(item: Item, cx: &Context<'c>) -> Option<Standing<'c>> {
     }
 }
 
-/// The number an item's own records are kept under. A unit has none: its key is the
-/// number of one of its parts.
+/// The number an item's own records are kept under.
 fn own(item: Item) -> Option<u64> {
     (item.kind() != Kind::Unit).then(|| item.number())
 }
