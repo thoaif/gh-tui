@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
 use crate::rules::RepoRules;
+use crate::stored::{self, FieldConfig};
 use crate::units::UnitSettings;
 use crate::views::{self, Defs};
 
@@ -38,6 +39,8 @@ pub struct Config {
     pub units: UnitSettings,
     pub view: Defs,
     pub views: views::Settings,
+    #[serde(deserialize_with = "stored::tables")]
+    pub field: BTreeMap<String, FieldConfig>,
 }
 
 impl Default for Config {
@@ -53,6 +56,7 @@ impl Default for Config {
             units: UnitSettings::default(),
             view: Defs::default(),
             views: views::Settings::default(),
+            field: BTreeMap::new(),
         }
     }
 }

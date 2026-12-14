@@ -1,6 +1,7 @@
-//! Notes on pull requests and issues, each with the basis it was written on, and the inbox:
-//! the status gh-tui last saw of each open one, and whether you have read it since. Records
-//! are kept in one JSON file per repository, which the TUI and the commands all write.
+//! Notes on pull requests and issues, each with the basis it was written on; the values of
+//! fields of your own, kept the same way; and the inbox: the status gh-tui last saw of each
+//! open one, and whether you have read it since. Records are kept in one JSON file per
+//! repository, which the TUI and the commands all write.
 //! GitHub numbers issues and pull requests from one sequence, so a number never names both.
 //! docs/adr/0003-unread-is-a-status-change.md says how the inbox decides what is unread.
 
@@ -46,6 +47,26 @@ pub struct Records {
     /// number. A unit of work counts them as it counts GitHub's closing references.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub links: BTreeMap<u64, BTreeSet<u64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<u64, BTreeMap<String, FieldValue>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldValue {
+    /// As JSON: an option's id, a list of tags, a number, text, or true or false.
+    pub v: serde_json::Value,
+    pub by: String,
+    pub at: Timestamp,
+    pub basis: String,
+    /// How long the value lasts: `change`, `push`, `rules`, `never` or a date.
+    #[serde(default = "until_change")]
+    pub until: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+fn until_change() -> String {
+    "change".to_owned()
 }
 
 /// Whether an item of the inbox is a pull request or an issue. A read of GitHub reads one
@@ -116,6 +137,10 @@ pub fn basis(pr: &Pr) -> String {
         .map_or(0, Timestamp::as_second);
     let commit = pr.head_oid.get(..7).unwrap_or(&pr.head_oid);
     format!("{commit}.{last}")
+}
+
+pub fn is_issue_basis(basis: &str) -> bool {
+    basis.starts_with(ISSUE_BASIS)
 }
 
 /// Names the state of an issue that a note is about: the time of its latest comment. A new
@@ -287,6 +312,29 @@ impl Records {
     pub fn was(&self, number: u64) -> Option<&str> {
         let item = self.inbox.get(&number).filter(|item| item.read.is_none())?;
         item.was.get(STATUS)?.as_str()
+    }
+
+    pub fn field(&self, number: u64, key: &str) -> Option<&FieldValue> {
+        self.fields.get(&number)?.get(key)
+    }
+
+    pub fn set_field(&mut self, number: u64, key: &str, value: Option<FieldValue>) {
+        match value {
+            Some(value) => {
+                self.fields
+                    .entry(number)
+                    .or_default()
+                    .insert(key.to_owned(), value);
+            }
+            None => {
+                if let Some(kept) = self.fields.get_mut(&number) {
+                    kept.remove(key);
+                    if kept.is_empty() {
+                        self.fields.remove(&number);
+                    }
+                }
+            }
+        }
     }
 
     pub fn link(&mut self, pr: u64, issue: u64) {
@@ -654,6 +702,79 @@ mod tests {
         assert_eq!(records.plugin_data("herdr", 7), None);
         assert!(!records.plugins.contains_key("herdr"), "an empty map goes");
         assert!(records.plugin_data("other", 7).is_some());
+    }
+
+    fn addressed(v: &str) -> FieldValue {
+        FieldValue {
+            v: v.into(),
+            by: "me".into(),
+            at: at(4),
+            basis: "a1b2c3d.1765706400".into(),
+            until: "change".into(),
+            why: Some("The deadline point has no reply".into()),
+        }
+    }
+
+    #[test]
+    fn field_values_are_kept_per_item_and_cleared_one_at_a_time() {
+        let mut records = Records::default();
+        records.set_field(114, "addressed", Some(addressed("partly")));
+        records.set_field(114, "effort", Some(addressed("3")));
+        records.set_field(81, "effort", Some(addressed("2")));
+        let text = serde_json::to_string_pretty(&records).unwrap();
+        assert!(
+            text.contains(
+                r#""fields": {
+    "81": {
+      "effort": {
+        "v": "2",
+        "by": "me",
+        "at": "2026-12-04T12:00:00Z",
+        "basis": "a1b2c3d.1765706400",
+        "until": "change",
+        "why": "The deadline point has no reply"
+      }
+    },"#
+            ),
+            "{text}"
+        );
+        let mut back: Records = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, records);
+        assert_eq!(back.field(114, "addressed").unwrap().v, "partly");
+        back.set_field(114, "addressed", None);
+        assert_eq!(back.field(114, "addressed"), None);
+        assert!(back.field(114, "effort").is_some(), "the other field stays");
+        back.set_field(114, "effort", None);
+        back.set_field(81, "effort", None);
+        assert!(!serde_json::to_string(&back).unwrap().contains("fields"));
+    }
+
+    #[test]
+    fn a_records_file_from_before_fields_or_from_after_loads() {
+        let old = r#"{"records": {}, "inbox": {}}"#;
+        assert!(
+            serde_json::from_str::<Records>(old)
+                .unwrap()
+                .fields
+                .is_empty()
+        );
+        let later = r#"{"fields": {"104": {"status": {
+            "v": "changes_requested", "by": "me", "at": "2026-12-14T10:00:00Z",
+            "basis": "a1b2c3d.1765706400", "rules_said": "review_addressed",
+            "seen": {"last_word": "outside", "latest_words": 1}
+        }}}}"#;
+        let later: Records = serde_json::from_str(later).unwrap();
+        let value = later.field(104, "status").unwrap();
+        assert_eq!(
+            (&value.v, value.until.as_str()),
+            (&"changes_requested".into(), "change")
+        );
+        let text = serde_json::to_string(&later).unwrap();
+        assert!(
+            !text.contains("rules_said") && !text.contains("seen"),
+            "{text}"
+        );
+        assert!(is_issue_basis("issue.1765706400") && !is_issue_basis("a1b2c3d.0"));
     }
 
     #[test]

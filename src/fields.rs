@@ -1,15 +1,18 @@
 //! Fields: what a column, a filter, a sort key or a tile count reads from an item. A field
 //! has a key, a name, a type, and a way to get its value from an item. The [`Registry`]
-//! holds the built-in fields, which cover every column of the two tables, and one field
-//! for the marks of each plugin. Nothing here draws.
+//! holds the built-in fields, which cover every column of the two tables and what the
+//! status rules read, one field for the marks of each plugin, and the fields of your own.
+//! Nothing here draws.
 
 use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 
+use crate::model::{Checks, Decision, ReviewState};
 use crate::plugins::Shown;
 use crate::records::{Records, Standing};
-use crate::rules::{IssueRow, IssueStatus, Row, Status};
+use crate::rules::{ChangesAsked, IssueRow, IssueStatus, Row, Status};
+use crate::stored::{self, StoredField};
 
 const PLUGIN: &str = "plugin.";
 
@@ -159,6 +162,7 @@ pub struct Field {
 enum Source {
     Builtin(fn(Item, &Context) -> Option<Value>),
     Mark(String),
+    Stored,
 }
 
 impl Field {
@@ -168,6 +172,7 @@ impl Field {
         let value = match &self.source {
             Source::Builtin(get) => get(item, cx),
             Source::Mark(plugin) => mark(plugin, item, cx),
+            Source::Stored => self.stored(item, cx),
         }?;
         (!value.is_empty()).then_some(value)
     }
@@ -175,12 +180,20 @@ impl Field {
     pub fn plugin(&self) -> Option<&str> {
         match &self.source {
             Source::Mark(plugin) => Some(plugin),
-            Source::Builtin(_) => None,
+            Source::Builtin(_) | Source::Stored => None,
         }
     }
 
     pub fn is_whole(&self) -> bool {
         self.key == "base" || self.plugin().is_some()
+    }
+
+    fn stored(&self, item: Item, cx: &Context) -> Option<Value> {
+        if self.only.is_some_and(|only| only != item.kind()) {
+            return None;
+        }
+        let kept = cx.records.field(item.number(), &self.key)?;
+        stored::value(&self.ty, &kept.v)
     }
 
     fn is_named(&self, key: &str) -> bool {
@@ -207,6 +220,7 @@ impl Registry {
     /// name and its heading. A plugin's field is `plugin.` and its name.
     pub fn new<'p>(plugins: impl IntoIterator<Item = (&'p str, char)>) -> Self {
         let mut fields = builtin();
+        fields.extend(signals());
         fields.extend(plugins.into_iter().map(|(name, heading)| Field {
             key: format!("{PLUGIN}{name}"),
             aliases: &[],
@@ -218,12 +232,25 @@ impl Registry {
         Self { fields }
     }
 
+    pub fn with_stored(mut self, stored: &[StoredField]) -> Self {
+        self.fields.extend(stored.iter().map(|field| Field {
+            key: field.key.clone(),
+            aliases: &[],
+            name: field.name.clone(),
+            ty: field.ty.clone(),
+            only: field.only,
+            source: Source::Stored,
+        }));
+        self
+    }
+
     /// The field that `key`, or one of its aliases, names, ignoring case.
     pub fn get(&self, key: &str) -> Option<&Field> {
         self.fields.iter().find(|field| field.is_named(key))
     }
 
-    /// Every field: the built-in ones, then the plugins' in their order.
+    /// Every field: the built-in ones, then the plugins' in their order, then those of your
+    /// own.
     pub fn fields(&self) -> &[Field] {
         &self.fields
     }
@@ -378,6 +405,97 @@ fn builtin() -> Vec<Field> {
     ]
 }
 
+fn signals() -> Vec<Field> {
+    vec![
+        field(
+            "responded",
+            "Responded",
+            Type::YesNo,
+            Some(Kind::Pr),
+            |item, _| {
+                let asked = item.pr()?.changes_asked.as_ref();
+                Some(Value::YesNo(asked.is_some_and(ChangesAsked::responded)))
+            },
+        ),
+        field(
+            "comment_review",
+            "Commented",
+            Type::People,
+            Some(Kind::Pr),
+            |item, _| {
+                let standing = &item.pr()?.standing;
+                Some(Value::People(
+                    standing
+                        .iter()
+                        .filter(|(_, state)| *state == ReviewState::Commented)
+                        .map(|(login, _)| login.clone())
+                        .collect(),
+                ))
+            },
+        ),
+        field(
+            "changes_by",
+            "Changes by",
+            Type::People,
+            Some(Kind::Pr),
+            |item, _| {
+                let asked = item.pr()?.changes_asked.as_ref()?;
+                Some(Value::People(vec![asked.by.clone()]))
+            },
+        ),
+        field(
+            "decision",
+            "Decision",
+            Type::Select(decisions()),
+            Some(Kind::Pr),
+            |item, _| {
+                let id = decision_id(item.pr()?.pr.decision?);
+                Some(Value::Select(id.to_owned()))
+            },
+        ),
+        field(
+            "checks",
+            "Checks",
+            Type::Select(checks()),
+            Some(Kind::Pr),
+            |item, _| {
+                let checks = item.pr()?.pr.checks?;
+                Some(Value::Select(checks.words().to_owned()))
+            },
+        ),
+        field(
+            "last_word",
+            "Last word",
+            Type::Select(sides()),
+            Some(Kind::Issue),
+            |item, _| {
+                let team = item.issue()?.last_word_on_team()?;
+                Some(Value::Select(side_id(team).to_owned()))
+            },
+        ),
+        field(
+            "team_commented",
+            "Team commented",
+            Type::YesNo,
+            Some(Kind::Issue),
+            |item, _| {
+                let team = item.issue()?.last_from_team().is_some();
+                Some(Value::YesNo(team))
+            },
+        ),
+        field(
+            "latest_words",
+            "Latest words",
+            Type::Number,
+            Some(Kind::Issue),
+            |item, _| {
+                let words = item.issue()?.latest_words()?;
+                i64::try_from(words).ok().map(Value::Number)
+            },
+        ),
+    ]
+}
+
 fn standing<'c>(item: Item, cx: &Context<'c>) -> Option<Standing<'c>> {
     match item {
         Item::Pr(row) => cx.records.standing(&row.pr),
@@ -440,6 +558,57 @@ fn notes() -> Vec<Choice> {
         .collect()
 }
 
+fn decisions() -> Vec<Choice> {
+    [
+        Decision::Approved,
+        Decision::ChangesRequested,
+        Decision::ReviewRequired,
+    ]
+    .map(|decision| (decision_id(decision), decision_name(decision)))
+    .into_iter()
+    .map(choice)
+    .collect()
+}
+
+fn decision_id(decision: Decision) -> &'static str {
+    match decision {
+        Decision::Approved => "approved",
+        Decision::ChangesRequested => "changes_requested",
+        Decision::ReviewRequired => "review_required",
+    }
+}
+
+fn decision_name(decision: Decision) -> &'static str {
+    match decision {
+        Decision::Approved => "Approved",
+        Decision::ChangesRequested => "Changes Requested",
+        Decision::ReviewRequired => "Review Required",
+    }
+}
+
+fn checks() -> Vec<Choice> {
+    [
+        (Checks::Success, "Passing"),
+        (Checks::Failure, "Failing"),
+        (Checks::Pending, "Running"),
+    ]
+    .map(|(checks, name)| (checks.words(), name))
+    .into_iter()
+    .map(choice)
+    .collect()
+}
+
+fn sides() -> Vec<Choice> {
+    [(side_id(true), "Team"), (side_id(false), "Outside")]
+        .into_iter()
+        .map(choice)
+        .collect()
+}
+
+fn side_id(team: bool) -> &'static str {
+    if team { "team" } else { "outside" }
+}
+
 fn choice((id, name): (&str, &str)) -> Choice {
     Choice {
         id: id.to_owned(),
@@ -470,7 +639,7 @@ fn issue_status_id(status: IssueStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Issue, Pr, ReviewState, Threads};
+    use crate::model::{Issue, Pr, Threads};
     use crate::records::{Record, basis, issue_basis};
 
     fn at(day: i8) -> Timestamp {
@@ -721,6 +890,151 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), count);
+    }
+
+    #[test]
+    fn a_pull_request_gives_what_its_status_rests_on() {
+        let mut row = pr_row();
+        row.pr.decision = Some(Decision::ChangesRequested);
+        row.pr.checks = Some(Checks::Failure);
+        row.standing.push(("fay".into(), ReviewState::Commented));
+        row.changes_asked = Some(ChangesAsked {
+            by: "dan".into(),
+            at: at(2),
+            pushed: true,
+            replied: false,
+        });
+        let records = Records::default();
+        let marks = BTreeMap::new();
+        let registry = Registry::new([]);
+        let cx = context(&records, &marks);
+        let value = |row: &Row, key: &str| registry.get(key).unwrap().value(Item::Pr(row), &cx);
+        assert_eq!(value(&row, "decision"), select("changes_requested"));
+        assert_eq!(value(&row, "checks"), select("failing"));
+        assert_eq!(value(&row, "changes_by"), people(&["dan"]));
+        assert_eq!(value(&row, "comment_review"), people(&["fay"]));
+        assert_eq!(value(&row, "responded"), Some(Value::YesNo(false)));
+        row.changes_asked.as_mut().unwrap().replied = true;
+        assert_eq!(value(&row, "responded"), Some(Value::YesNo(true)));
+
+        row.pr.decision = None;
+        row.pr.checks = None;
+        row.changes_asked = None;
+        row.standing.clear();
+        assert_eq!(value(&row, "decision"), None);
+        assert_eq!(value(&row, "checks"), None);
+        assert_eq!(value(&row, "changes_by"), None);
+        assert_eq!(value(&row, "comment_review"), None);
+        assert_eq!(
+            value(&row, "responded"),
+            Some(Value::YesNo(false)),
+            "no request for changes to respond to"
+        );
+        for key in ["last_word", "team_commented", "latest_words"] {
+            assert_eq!(value(&row, key), None, "{key} is on issues");
+        }
+    }
+
+    #[test]
+    fn an_issue_gives_who_spoke_last_and_how_much() {
+        use crate::model::IssueComment;
+        let said = |author: &str, on_team: bool, is_bot: bool| IssueComment {
+            author: author.into(),
+            on_team,
+            is_bot,
+            at: at(3),
+        };
+        let mut row = issue_row();
+        let records = Records::default();
+        let marks = BTreeMap::new();
+        let registry = Registry::new([]);
+        let cx = context(&records, &marks);
+        let value =
+            |row: &IssueRow, key: &str| registry.get(key).unwrap().value(Item::Issue(row), &cx);
+        assert_eq!(value(&row, "last_word"), None, "nobody has commented");
+        assert_eq!(value(&row, "team_commented"), Some(Value::YesNo(false)));
+        assert_eq!(value(&row, "latest_words"), None);
+
+        row.issue.comments = vec![said("ann", true, false), said("kai", false, false)];
+        row.issue.latest = Some("Thanks, works now!".into());
+        assert_eq!(value(&row, "last_word"), select("outside"));
+        assert_eq!(value(&row, "team_commented"), Some(Value::YesNo(true)));
+        assert_eq!(value(&row, "latest_words"), Some(Value::Number(3)));
+
+        row.issue.comments.push(said("ci", false, true));
+        row.issue.latest = Some("Coverage went down by 0.2%".into());
+        assert_eq!(
+            value(&row, "last_word"),
+            select("outside"),
+            "bots do not count"
+        );
+        assert_eq!(value(&row, "latest_words"), None, "a bot wrote the latest");
+
+        row.issue.comments.push(said("ann", true, false));
+        row.issue.latest = None;
+        assert_eq!(value(&row, "last_word"), select("team"));
+        assert_eq!(value(&row, "latest_words"), None, "a comment with no text");
+        for key in [
+            "responded",
+            "decision",
+            "checks",
+            "changes_by",
+            "comment_review",
+        ] {
+            assert_eq!(value(&row, key), None, "{key} is on pull requests");
+        }
+    }
+
+    #[test]
+    fn a_field_of_your_own_reads_its_value_from_the_records_file() {
+        use crate::config::Config;
+        use crate::records::FieldValue;
+        let config: Config = toml::from_str(
+            r#"
+            [field.addressed]
+            on = "pr"
+            options = ["yes", "partly", "no"]
+            [field.effort]
+            type = "scale"
+            min = 1
+            max = 5
+            "#,
+        )
+        .unwrap();
+        let stored = stored::fields(&config, "acme/rocket").unwrap();
+        let registry = Registry::new([("ci", 'c')]).with_stored(&stored);
+        let kept = |v: serde_json::Value| FieldValue {
+            v,
+            by: "me".into(),
+            at: at(4),
+            basis: String::new(),
+            until: "change".into(),
+            why: None,
+        };
+        let mut records = Records::default();
+        records.set_field(7, "addressed", Some(kept("partly".into())));
+        records.set_field(7, "effort", Some(kept(4.into())));
+        records.set_field(9, "addressed", Some(kept("yes".into())));
+        records.set_field(9, "effort", Some(kept(9.into())));
+        let marks = BTreeMap::new();
+        let cx = context(&records, &marks);
+        let (pr, issue) = (pr_row(), issue_row());
+        let value = |item: Item, key: &str| registry.get(key).unwrap().value(item, &cx);
+        assert_eq!(value(Item::Pr(&pr), "addressed"), select("partly"));
+        assert_eq!(value(Item::Pr(&pr), "Effort"), Some(Value::Number(4)));
+        assert_eq!(
+            value(Item::Issue(&issue), "addressed"),
+            None,
+            "a value on an item of the wrong kind"
+        );
+        assert_eq!(value(Item::Issue(&issue), "effort"), None, "off the scale");
+        let addressed = registry.get("addressed").unwrap();
+        assert_eq!(
+            (addressed.name.as_str(), addressed.only),
+            ("Addressed", Some(Kind::Pr))
+        );
+        let last = registry.fields().last().unwrap();
+        assert_eq!(last.key, "effort", "after the plugins' fields");
     }
 
     #[test]

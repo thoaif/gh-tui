@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::github;
 use crate::model::{Issues, Snapshot};
@@ -57,7 +57,7 @@ impl Worker {
                 wake();
                 sent
             };
-            let mut records_seen = records::modified(&records_path);
+            let mut records_watch = RecordsWatch::new(records_path);
             let mut fetched: Option<Instant> = None;
             let mut read_prs = true;
             // Issues are read only once the Issues tab has asked for them.
@@ -91,13 +91,10 @@ impl Worker {
                         return;
                     }
                 }
-                let modified = records::modified(&records_path);
-                if modified != records_seen {
-                    records_seen = modified;
-                    let records = Records::load(&records_path).map_err(|e| format!("{e:#}"));
-                    if !emit(Event::Records(records)) {
-                        return;
-                    }
+                if let Some(records) = records_watch.changed()
+                    && !emit(Event::Records(records))
+                {
+                    return;
                 }
                 let first = match wanted.recv_timeout(RECORDS_CHECK) {
                     Ok(request) => Some(request),
@@ -142,5 +139,66 @@ impl Worker {
     /// The events that have arrived since the last call.
     pub fn events(&self) -> impl Iterator<Item = Event> + '_ {
         self.events.try_iter()
+    }
+}
+
+struct RecordsWatch {
+    path: PathBuf,
+    seen: Option<SystemTime>,
+}
+
+impl RecordsWatch {
+    fn new(path: PathBuf) -> Self {
+        let seen = records::modified(&path);
+        Self { path, seen }
+    }
+
+    fn changed(&mut self) -> Option<Result<Records, String>> {
+        let modified = records::modified(&self.path);
+        if modified == self.seen {
+            return None;
+        }
+        self.seen = modified;
+        Some(Records::load(&self.path).map_err(|e| format!("{e:#}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::stored::{self, Setting};
+
+    #[test]
+    fn a_value_set_from_the_command_line_reaches_the_tui() {
+        let dir = std::env::temp_dir().join(format!("gh-tui-watch-{}", std::process::id()));
+        let path = dir.join("acme/rocket.json");
+        let mut watch = RecordsWatch::new(path.clone());
+        assert!(watch.changed().is_none(), "no file yet");
+
+        let config: Config = toml::from_str(
+            r#"
+            [field.addressed]
+            on = "pr"
+            options = ["yes", "partly", "no"]
+            "#,
+        )
+        .unwrap();
+        let fields = stored::fields(&config, "acme/rocket").unwrap();
+        let setting = Setting {
+            assignment: "addressed=partly",
+            basis: Some("a1b2c3d.1765706400".into()),
+            by: "me".into(),
+            until: None,
+            why: None,
+            at: "2026-12-14T10:00:00Z".parse().unwrap(),
+        };
+        let (key, value) = stored::assign(&fields, 114, setting).unwrap();
+        Records::update(&path, |records| records.set_field(114, &key, value)).unwrap();
+
+        let records = watch.changed().expect("the file was written").unwrap();
+        assert_eq!(records.field(114, "addressed").unwrap().v, "partly");
+        assert!(watch.changed().is_none(), "once for each write");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
