@@ -11,15 +11,15 @@ use ratatui::widgets::{
 
 use super::text::{fit, pad, spans_width, width};
 use super::theme::Palette;
-use super::{App, Hit, ago};
+use super::{App, GUTTER, Hit, ago, unread_dot};
 use crate::model::ReviewState;
 use crate::records::Standing;
 use crate::rules::Row;
 
 /// Columns between two columns.
 const SPACING: usize = 2;
-/// The columns of the selection mark.
-const MARK: usize = 2;
+/// The columns of the selection mark and the unread dot.
+const MARK: usize = 3;
 /// The width of the Notes column when it says only `noted` or `stale`.
 pub(super) const NOTES: usize = 5;
 /// The width of the Notes column when the start of the note follows.
@@ -198,7 +198,7 @@ impl App {
         )
         .header(header)
         .column_spacing(SPACING as u16)
-        .highlight_symbol(Text::from(Span::styled("▌ ", p.lavender)))
+        .highlight_symbol(Text::from(Span::styled(GUTTER, p.lavender)))
         .highlight_spacing(HighlightSpacing::Always)
         .row_highlight_style(Style::new().bg(p.surface0))
         .block(block);
@@ -217,6 +217,9 @@ impl App {
                 },
                 Hit::Row(*number),
             );
+            if self.records.is_unread(*number) {
+                unread_dot(frame, inner, y, p.blue);
+            }
         }
         if numbers.len() > body {
             let mut state = ScrollbarState::new(numbers.len().saturating_sub(body))

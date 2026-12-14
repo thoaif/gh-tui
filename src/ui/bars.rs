@@ -7,9 +7,9 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
 
-use super::text::{self, spans_width, truncate};
+use super::text::{self, fit, spans_width, truncate};
 use super::theme::{self, Palette};
-use super::{Action, App, Hit, IssueShow, Show, Tone, View, ago};
+use super::{Action, App, Hit, IssueShow, Moved, Notice, Show, Tone, UNREAD, View, ago};
 use crate::rules::{IssueStatus, Status};
 
 /// A key, what it does in words, and the action a click on it takes.
@@ -413,6 +413,11 @@ impl App {
             frame.render_widget(Line::styled(text, color), inner);
             return;
         }
+        if let Some(notice) = self.notice.as_ref().filter(|_| !self.searching) {
+            let line = notice_spans(notice, &p);
+            frame.render_widget(Line::from(fit(line, inner.width as usize)), inner);
+            return;
+        }
         if self.searching {
             let room = inner.width.saturating_sub(24) as usize;
             let shown = truncate(&self.search, room);
@@ -440,6 +445,11 @@ impl App {
         }
         let detail = self.detail_open && self.selected_number().is_some();
         let issues = self.view == View::Issues;
+        // What `u` would make the selected item.
+        let unread = self
+            .selected_number()
+            .is_some_and(|number| self.records.is_unread(number));
+        let mark = if unread { "read" } else { "unread" };
         // A plugin's keys are named after the plugin. They come after the note's key,
         // as actions on the selected pull request that someone installed to use.
         let plugin_keys: Vec<(String, String, Action)> = self
@@ -495,6 +505,7 @@ impl App {
                     ("p", "preview", Some(Action::Preview)),
                     ("n", "note", Some(Action::Note)),
                     ("a", "assign", Some(Action::Assign)),
+                    ("u", mark, Some(Action::ToggleRead)),
                     ("/", "search", Some(Action::Search)),
                     ("1-6", "status", None),
                     ("l", "label", Some(Action::Label)),
@@ -512,6 +523,7 @@ impl App {
                     ("p", "preview", Some(Action::Preview)),
                     ("n", "note", Some(Action::Note)),
                     ("a", "assign", Some(Action::Assign)),
+                    ("u", mark, Some(Action::ToggleRead)),
                     ("/", "search", Some(Action::Search)),
                     ("1-5", "status", None),
                     ("t", "target", Some(Action::Target)),
@@ -576,7 +588,7 @@ impl App {
 
     pub(super) fn help(&mut self, frame: &mut Frame, area: Rect) {
         let p = self.palette;
-        const KEYS: [(&str, &str); 20] = [
+        const KEYS: [(&str, &str); 21] = [
             ("j k ↑ ↓", "Move the selection"),
             ("g G", "First and last"),
             ("enter", "Open or close details"),
@@ -593,12 +605,13 @@ impl App {
             ("y", "Copy the link"),
             ("n", "Note"),
             ("a", "Assign yourself, after a yes"),
+            ("u", "Mark read, or unread again"),
             ("i", "Go to the issue it will close"),
             ("r", "Read GitHub again"),
             ("?", "This list"),
             ("q", "Quit"),
         ];
-        const ISSUE_KEYS: [(&str, &str); 21] = [
+        const ISSUE_KEYS: [(&str, &str); 22] = [
             ("j k ↑ ↓", "Move the selection"),
             ("g G", "First and last"),
             ("enter", "Open or close details"),
@@ -616,6 +629,7 @@ impl App {
             ("o", "Open in the browser"),
             ("y", "Copy the link"),
             ("a", "Assign yourself, after a yes"),
+            ("u", "Mark read, or unread again"),
             ("f", "Go to the pull request fixing it"),
             ("r", "Read GitHub again"),
             ("?", "This list"),
@@ -689,6 +703,43 @@ pub(super) fn put_line(frame: &mut Frame, area: Rect, x: u16, line: Line<'static
     .intersection(area);
     frame.render_widget(line, at);
     at
+}
+
+/// The bottom row's notice: `● #105 Changes Requested → Author Responded`, or
+/// `● 3 status changes` followed by each one.
+fn notice_spans(notice: &Notice, p: &Palette) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(format!("{UNREAD} "), p.blue)];
+    let several = notice.moves.len() > 1;
+    if several {
+        spans.push(Span::styled(
+            format!("{} status changes", notice.moves.len()),
+            Style::new().fg(p.text).bold(),
+        ));
+    }
+    for moved in &notice.moves {
+        let (number, (from, from_color), (to, to_color)) = match *moved {
+            Moved::Pr(number, from, to) => (
+                number,
+                (from.name(), p.status(from)),
+                (to.name(), p.status(to)),
+            ),
+            Moved::Issue(number, from, to) => (
+                number,
+                (from.name(), p.issue_status(from)),
+                (to.name(), p.issue_status(to)),
+            ),
+        };
+        if several {
+            spans.push(Span::raw("   "));
+        }
+        spans.extend([
+            Span::styled(format!("#{number} "), Style::new().fg(p.text).bold()),
+            Span::styled(from, from_color),
+            Span::styled(" → ", p.overlay1),
+            Span::styled(to, to_color),
+        ]);
+    }
+    spans
 }
 
 fn hint_spans(p: &Palette, hints: &[(&str, &str)]) -> Vec<Span<'static>> {

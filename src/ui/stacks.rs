@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, HighlightSpacing, List, ListItem};
 
 use super::text::{fit, spans_width, width};
-use super::{App, Hit, ago};
+use super::{App, GUTTER, Hit, ago, unread_dot};
 use crate::rules::Node;
 
 /// One line of the stacks view.
@@ -152,7 +152,7 @@ impl App {
             return;
         }
 
-        let room = (inner.width as usize).saturating_sub(2);
+        let room = (inner.width as usize).saturating_sub(GUTTER.chars().count());
         let author_width = self
             .rows
             .iter()
@@ -244,7 +244,7 @@ impl App {
         self.list.select(selected);
         let list = List::new(items)
             .block(block)
-            .highlight_symbol(Line::from(Span::styled("▌ ", p.lavender)))
+            .highlight_symbol(Line::from(Span::styled(GUTTER, p.lavender)))
             .highlight_spacing(HighlightSpacing::Always)
             .highlight_style(Style::new().bg(p.surface0))
             .scroll_padding(1);
@@ -257,8 +257,14 @@ impl App {
             .skip(offset)
             .take(inner.height as usize)
         {
+            let y = inner.y + (i - offset) as u16;
+            // A row the filters leave out has a faint dot.
+            if let StackLine::Pr { number, faint, .. } = line
+                && self.records.is_unread(*number)
+            {
+                unread_dot(frame, inner, y, if *faint { p.overlay0 } else { p.blue });
+            }
             if let Some(number) = line.selectable() {
-                let y = inner.y + (i - offset) as u16;
                 self.hit(
                     Rect {
                         y,

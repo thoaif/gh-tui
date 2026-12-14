@@ -32,6 +32,8 @@ pub struct Config {
     pub repo: BTreeMap<String, RepoRules>,
     /// Settings per plugin, keyed by the plugin's name.
     pub plugin: BTreeMap<String, PluginSettings>,
+    /// How items are read, and whether a change is told of.
+    pub unread: Unread,
 }
 
 impl Default for Config {
@@ -43,8 +45,37 @@ impl Default for Config {
             quiet_days: 30,
             repo: BTreeMap::new(),
             plugin: BTreeMap::new(),
+            unread: Unread::default(),
         }
     }
+}
+
+/// The `[unread]` section: when an item counts as read, and whether the bottom row says
+/// what a read of GitHub changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Unread {
+    pub read_when: ReadWhen,
+    pub notify: bool,
+}
+
+impl Default for Unread {
+    fn default() -> Self {
+        Self {
+            read_when: ReadWhen::Details,
+            notify: true,
+        }
+    }
+}
+
+/// What reads an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReadWhen {
+    /// Opening its details or its preview, or `u`.
+    Details,
+    /// Only `u`.
+    Key,
 }
 
 /// What the config file changes about one plugin.
@@ -209,5 +240,17 @@ mod tests {
         assert_eq!(config.plugin["herdr"].keys["go"], "H");
         assert!(!config.plugin["other"].enabled);
         assert!(toml::from_str::<Config>("[plugin.x]\nenable = false").is_err());
+    }
+
+    #[test]
+    fn opening_reads_an_item_and_a_change_is_told_unless_the_config_says_not() {
+        assert_eq!(Config::default().unread.read_when, ReadWhen::Details);
+        assert!(Config::default().unread.notify);
+        let config: Config = toml::from_str("[unread]\nread_when = \"key\"").unwrap();
+        assert_eq!(config.unread.read_when, ReadWhen::Key);
+        assert!(config.unread.notify, "the default stays");
+        let config: Config = toml::from_str("[unread]\nnotify = false").unwrap();
+        assert!(!config.unread.notify);
+        assert!(toml::from_str::<Config>("[unread]\nread_when = \"open\"").is_err());
     }
 }

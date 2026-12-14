@@ -50,6 +50,22 @@ impl Status {
         }
     }
 
+    /// The name the records file keeps it by: `changes_requested`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::NotReviewed => "not_reviewed",
+            Self::ReviewRequested => "review_requested",
+            Self::ChangesRequested => "changes_requested",
+            Self::AuthorResponded => "author_responded",
+            Self::Reviewed => "reviewed",
+        }
+    }
+
+    /// The status the records file keeps by `id`.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|status| status.id() == id)
+    }
+
     /// The name where there is no room for the whole one.
     pub fn short_name(self) -> &'static str {
         match self {
@@ -296,6 +312,22 @@ impl IssueStatus {
             Self::NeedsReply => "Needs Reply",
             Self::FixOpen => "Fix Open",
         }
+    }
+
+    /// The name the records file keeps it by: `needs_reply`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Assigned => "assigned",
+            Self::Answered => "answered",
+            Self::NeedsReply => "needs_reply",
+            Self::FixOpen => "fix_open",
+        }
+    }
+
+    /// The status the records file keeps by `id`.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|status| status.id() == id)
     }
 
     /// The name where there is no room for the whole one.
@@ -686,6 +718,21 @@ mod tests {
         assert_eq!(
             (stacks[0].base.as_str(), &stacks[0].singles[..]),
             ("branch-1", &[2][..])
+        );
+    }
+
+    #[test]
+    fn every_status_comes_back_from_its_id() {
+        for status in Status::ALL {
+            assert_eq!(Status::from_id(status.id()), Some(status));
+        }
+        for status in IssueStatus::ALL {
+            assert_eq!(IssueStatus::from_id(status.id()), Some(status));
+        }
+        assert_eq!(
+            Status::from_id("Changes Requested"),
+            None,
+            "a name is not an id"
         );
     }
 }

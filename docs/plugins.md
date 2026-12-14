@@ -49,7 +49,8 @@ A plugin that cannot be loaded is left out, and why is shown in red under the ta
 | `keys` | Each key is one character and runs one action. `help` is its line in the `?` list. |
 
 A key that gh-tui uses on the pull request tabs, or that an earlier plugin has, is left out,
-with a message. Plugins act on pull requests, so their keys and columns are not on the
+with a message. A later gh-tui can take a key for itself, as it took `u` to mark a pull
+request read or unread: a plugin that had the key loses it in the same way. Plugins act on pull requests, so their keys and columns are not on the
 Issues tab. Unknown fields are an error, so that a misspelt one is not quietly ignored.
 
 The config file can turn a plugin off or move its keys:

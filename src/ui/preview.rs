@@ -83,6 +83,13 @@ pub(super) struct Preview {
     rows: usize,
 }
 
+impl Preview {
+    /// The number of the pull request or issue it shows.
+    pub(super) fn number(&self) -> u64 {
+        self.subject.number()
+    }
+}
+
 /// What a preview shows, as the list had it when the preview opened, and its text once
 /// read.
 enum Subject {
@@ -360,6 +367,7 @@ impl App {
             KeyCode::Char('t') => self.act(Action::PreviewTheme),
             KeyCode::Char('z') => self.act(Action::Unfold),
             KeyCode::Char('n') => self.act(Action::Note),
+            KeyCode::Char('u') => self.act(Action::ToggleRead),
             KeyCode::Char('o') => self.act(Action::Open),
             KeyCode::Char('y') => self.act(Action::Copy),
             KeyCode::Esc | KeyCode::Char('p' | 'q') => self.act(Action::ClosePreview),
