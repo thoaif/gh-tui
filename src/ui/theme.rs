@@ -1,8 +1,8 @@
-//! Catppuccin colors, and the glyph and color of each status.
+//! Catppuccin colors, and the color of each status.
 //!
-//! Each status has its own color and its own glyph, and its name is printed beside it.
-//! The colors alone do not hold up for color-blind readers (no five hues do), so the
-//! glyph and the name carry the status as well.
+//! Each status has its own color, and its name is always printed in it. The colors alone
+//! do not hold up for color-blind readers (no five hues do), so the name, not the color,
+//! carries the status. No status has a glyph, so a plugin may use any mark.
 
 use ratatui::style::Color;
 
@@ -10,27 +10,13 @@ use crate::config::Theme;
 use crate::plugins::Hue;
 use crate::rules::{IssueStatus, Status};
 
-/// The glyph of a quiet issue: a clock. Not `◌`, which means checks are running.
+/// The glyph of a quiet issue: a clock. Not `◌`, which means checks are running. Quiet is
+/// a flag on top of the status, not a status.
 pub const QUIET_GLYPH: &str = "◷";
 
-/// True for the glyph of a status or of "quiet". A plugin's mark may not be one, so that a
-/// mark is never taken for a status.
-pub fn is_status_glyph(c: char) -> bool {
-    Status::ALL
-        .into_iter()
-        .map(glyph)
-        .chain(IssueStatus::ALL.into_iter().map(issue_glyph))
-        .chain([QUIET_GLYPH])
-        .any(|glyph| glyph.chars().eq([c]))
-}
-
-/// The glyph of the pull request status that means the same move.
-pub fn issue_glyph(status: IssueStatus) -> &'static str {
-    glyph(same_move(status))
-}
-
-/// The pull request status whose glyph, color and key an issue status borrows: ○ still
-/// means nobody has acted, and ▲ that the other side has the next move.
+/// The pull request status whose color and key an issue status borrows: the color of Not
+/// Reviewed still means nobody has acted, and that of Changes Requested that the other side
+/// has the next move.
 fn same_move(status: IssueStatus) -> Status {
     match status {
         IssueStatus::New => Status::NotReviewed,
@@ -38,17 +24,6 @@ fn same_move(status: IssueStatus) -> Status {
         IssueStatus::Answered => Status::ChangesRequested,
         IssueStatus::NeedsReply => Status::AuthorResponded,
         IssueStatus::FixOpen => Status::Reviewed,
-    }
-}
-
-/// A ring, a disc, a triangle, a diamond or a tick, as the egui build drew them.
-pub fn glyph(status: Status) -> &'static str {
-    match status {
-        Status::NotReviewed => "○",
-        Status::ReviewRequested => "●",
-        Status::ChangesRequested => "▲",
-        Status::AuthorResponded => "◆",
-        Status::Reviewed => "✓",
     }
 }
 
@@ -238,21 +213,13 @@ mod tests {
     }
 
     #[test]
-    fn every_status_has_its_own_glyph_and_color() {
+    fn every_status_has_its_own_color() {
         let palette = Palette::new(Theme::Dark, true);
         for (i, a) in Status::ALL.into_iter().enumerate() {
             for b in Status::ALL.into_iter().skip(i + 1) {
-                assert_ne!(glyph(a), glyph(b));
                 assert_ne!(palette.status(a), palette.status(b));
             }
-            assert!(is_status_glyph(glyph(a).chars().next().unwrap()));
         }
-        assert!(is_status_glyph('◷'));
-        assert!(!is_status_glyph('»'));
-        assert!(
-            !is_status_glyph('◌'),
-            "running checks are not a status, and quiet is not ◌"
-        );
     }
 
     #[test]
@@ -260,11 +227,16 @@ mod tests {
         let palette = Palette::new(Theme::Dark, true);
         for (i, a) in IssueStatus::ALL.into_iter().enumerate() {
             for b in IssueStatus::ALL.into_iter().skip(i + 1) {
-                assert_ne!(issue_glyph(a), issue_glyph(b));
                 assert_ne!(palette.issue_status(a), palette.issue_status(b));
             }
         }
-        assert_eq!(issue_glyph(IssueStatus::New), "○");
-        assert_eq!(issue_glyph(IssueStatus::FixOpen), "✓");
+        assert_eq!(
+            palette.issue_status(IssueStatus::New),
+            palette.status(Status::NotReviewed)
+        );
+        assert_eq!(
+            palette.issue_status(IssueStatus::FixOpen),
+            palette.status(Status::Reviewed)
+        );
     }
 }

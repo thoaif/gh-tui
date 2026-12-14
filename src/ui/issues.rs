@@ -22,6 +22,8 @@ const SPACING: usize = 2;
 const MARK: usize = 2;
 /// The width of the names in front of the facts in the details.
 const LABEL: usize = 12;
+/// The width of the Status column: the longest name, Needs Reply.
+const STATUS: usize = 11;
 /// The most rows of the latest comment the details show.
 const LATEST_ROWS: usize = 6;
 
@@ -91,10 +93,10 @@ fn columns(rows: &[&IssueRow], room: usize) -> Vec<(Column, usize)> {
     let assignees = widest(&|row| width(&row.issue.assignees.join(", ")), 9, 20);
     let mut picked = vec![
         (Column::Number, number),
-        (Column::Status, 13),
+        (Column::Status, STATUS),
         (Column::Updated, 7),
     ];
-    let mut used = number + 13 + 7 + 3 * SPACING;
+    let mut used = number + STATUS + 7 + 3 * SPACING;
     for (column, size, title_keeps) in [
         (Column::Fix, fix, 24),
         (Column::Labels, 14, 24),
@@ -116,7 +118,7 @@ fn columns(rows: &[&IssueRow], room: usize) -> Vec<(Column, usize)> {
         .collect()
 }
 
-/// The width of the Fix cell: `#108 ○`, and `+1` for each further pull request.
+/// The width of the Fix cell: `#108`, and ` +1` for the further pull requests.
 fn fix_width(row: &IssueRow) -> usize {
     match row.issue.fixes.as_slice() {
         [] => 0,
@@ -124,9 +126,9 @@ fn fix_width(row: &IssueRow) -> usize {
             let more = if rest.is_empty() {
                 0
             } else {
-                3 + rest.len().to_string().len()
+                2 + rest.len().to_string().len()
             };
-            first.to_string().len() + 3 + more
+            1 + first.to_string().len() + more
         }
     }
 }
@@ -268,13 +270,7 @@ impl App {
         match column {
             Column::Number => vec![Span::styled(issue.number.to_string(), p.overlay1)],
             Column::Title => self.title_spans(&issue.title, selected),
-            Column::Status => {
-                let color = p.issue_status(row.status);
-                vec![
-                    Span::styled(format!("{} ", theme::issue_glyph(row.status)), color),
-                    Span::styled(row.status.name(), color),
-                ]
-            }
+            Column::Status => vec![Span::styled(row.status.name(), p.issue_status(row.status))],
             Column::Fix => self.fix_spans(row),
             Column::Labels => vec![Span::styled(issue.labels.join(", "), p.subtext0)],
             Column::Notes => notes_spans(self.records.issue_standing(issue), size, &p),
@@ -310,19 +306,19 @@ impl App {
         }
     }
 
-    /// The pull request that will close the issue, with its own status glyph: `#102 ●` is
-    /// a fix waiting on review. `+1` counts any further one.
+    /// The pull request that will close the issue, its number in the color of its own
+    /// status: `#102` in blue is a fix waiting on review. `+1` counts any further one.
     fn fix_spans(&self, row: &IssueRow) -> Vec<Span<'static>> {
         let p = self.palette;
         let Some((&first, rest)) = row.issue.fixes.split_first() else {
             return Vec::new();
         };
-        let mut spans = vec![Span::styled(format!("#{first} "), p.subtext1)];
-        match self.row(first) {
-            Some(pr) => spans.push(Span::styled(theme::glyph(pr.status), p.status(pr.status))),
+        let color = match self.row(first) {
+            Some(pr) => p.status(pr.status),
             // A draft, or one the config leaves out.
-            None => spans.push(Span::styled("·", p.overlay0)),
-        }
+            None => p.overlay0,
+        };
+        let mut spans = vec![Span::styled(format!("#{first}"), color)];
         if !rest.is_empty() {
             spans.push(Span::styled(format!(" +{}", rest.len()), p.overlay1));
         }
@@ -382,7 +378,7 @@ impl App {
 
         lines.push(Line::default());
         lines.push(Line::styled(
-            format!("{} {}", theme::issue_glyph(row.status), row.status.name()),
+            row.status.name(),
             Style::new().fg(p.issue_status(row.status)).bold(),
         ));
         para(&mut lines, row.status.meaning(), Style::new().fg(p.text));
@@ -408,10 +404,7 @@ impl App {
             ];
             match self.row(number) {
                 Some(pr) => {
-                    spans.push(Span::styled(
-                        format!("{} {}", theme::glyph(pr.status), pr.status.name()),
-                        p.status(pr.status),
-                    ));
+                    spans.push(Span::styled(pr.status.name(), p.status(pr.status)));
                     lines.push(Line::from(fit(spans, width)));
                     for text in wrap(&pr.pr.title, width.saturating_sub(LABEL).max(8)) {
                         lines.push(Line::from(vec![label(""), Span::styled(text, p.subtext0)]));

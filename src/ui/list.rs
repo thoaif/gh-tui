@@ -11,7 +11,7 @@ use ratatui::widgets::{
 
 use super::text::{fit, pad, spans_width, width};
 use super::theme::Palette;
-use super::{App, Hit, ago, theme};
+use super::{App, Hit, ago};
 use crate::model::ReviewState;
 use crate::records::Standing;
 use crate::rules::Row;
@@ -24,6 +24,8 @@ const MARK: usize = 2;
 pub(super) const NOTES: usize = 5;
 /// The width of the Notes column when the start of the note follows.
 pub(super) const NOTES_WIDE: usize = 32;
+/// The width of the Status column: the longest name, Changes Requested.
+const STATUS: usize = 17;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Column {
@@ -89,10 +91,10 @@ fn columns(rows: &[&Row], room: usize, plugins: usize) -> Vec<(Column, usize)> {
     let target = widest(&|row| width(&row.pr.base), 6, 20);
     let mut picked = vec![
         (Column::Number, number),
-        (Column::Status, 19),
+        (Column::Status, STATUS),
         (Column::Updated, 7),
     ];
-    let mut used = number + 19 + 7 + 3 * SPACING + plugins * (1 + SPACING);
+    let mut used = number + STATUS + 7 + 3 * SPACING + plugins * (1 + SPACING);
     for (column, size, title_keeps) in [
         (Column::Notes, NOTES, 24),
         (Column::Target, target, 24),
@@ -244,13 +246,7 @@ impl App {
         match column {
             Column::Number => vec![Span::styled(pr.number.to_string(), p.overlay1)],
             Column::Title => self.title_spans(&pr.title, selected),
-            Column::Status => vec![
-                Span::styled(
-                    format!("{} ", theme::glyph(row.status)),
-                    p.status(row.status),
-                ),
-                Span::styled(row.status.name(), p.status(row.status)),
-            ],
+            Column::Status => vec![Span::styled(row.status.name(), p.status(row.status))],
             Column::Notes => notes_spans(self.records.standing(pr), size, &p),
             Column::Author => {
                 let color = if pr.author == self.viewer {

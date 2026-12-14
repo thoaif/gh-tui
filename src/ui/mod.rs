@@ -1168,15 +1168,6 @@ impl App {
         let show = action == plugins::SHOW;
         let name = self.plugins[index].plugin.name.clone();
         let reply = reply.and_then(|reply| {
-            let glyph = reply.show.iter().find_map(|(number, shown)| {
-                let mark = shown.mark?;
-                theme::is_status_glyph(mark).then_some((number, mark))
-            });
-            if let Some((number, mark)) = glyph {
-                return Err(format!(
-                    "the mark {mark} for #{number} is a status glyph, which a plugin cannot use"
-                ));
-            }
             if !reply.items.is_empty() {
                 return Err("only the reply to a pick's load can have items".to_owned());
             }

@@ -876,7 +876,7 @@ fn pull_header(pen: &Pen, row: &Row, talk: &Conversation, closes: &[u64]) -> Vec
     ];
     lines.push(Line::from(fit(about, width)));
     let mut status = vec![Span::styled(
-        format!("{} {}", theme::glyph(row.status), row.status.name()),
+        row.status.name(),
         Style::new().fg(p.status(row.status)).bold(),
     )];
     if pr.is_draft {
@@ -1271,7 +1271,7 @@ fn header(
     }
     lines.push(Line::from(fit(about, width)));
     let mut status = vec![Span::styled(
-        format!("{} {}", theme::issue_glyph(row.status), row.status.name()),
+        row.status.name(),
         Style::new().fg(p.issue_status(row.status)).bold(),
     )];
     if let Some(fix) = issue.fixes.first() {

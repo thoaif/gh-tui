@@ -67,8 +67,8 @@ panel sits beside the list; on a narrower terminal it covers the list.
 ![Stacks: a chain of three pull requests on main drawn as a tree, then the ones with nothing stacked on them](docs/screenshots/stacks.png)
 
 **Issues** is a table of the open issues, with its own tiles: whose move each issue waits
-for, the pull request that will close it (with that pull request's own status glyph), its
-labels and your note. The issues are read the first time the tab opens, then with every
+for, the pull request that will close it (its number in the color of that pull request's
+status), its labels and your note. The issues are read the first time the tab opens, then with every
 read. The details give the evidence for the status: who spoke last, and when, and how many
 comments came from the team and how many from others.
 
@@ -78,29 +78,30 @@ comments came from the team and how many from others.
 
 The first rule that matches gives the status:
 
-| Status | Glyph | Rule |
-|---|---|---|
-| Author Responded | `◆` | GitHub's review decision is "changes requested", and since the last request for changes the author has both pushed a commit and replied. Nothing has said yet whether that deals with the request. |
-| Changes Requested | `▲` | GitHub's review decision is "changes requested", and the author has not done both. |
-| Review Requested | `●` | A review is requested and still open. |
-| Reviewed | `✓` | Someone other than the author has a standing review. |
-| Not Reviewed | `○` | None of the above. |
+| Status | Rule |
+|---|---|
+| Author Responded | GitHub's review decision is "changes requested", and since the last request for changes the author has both pushed a commit and replied. Nothing has said yet whether that deals with the request. |
+| Changes Requested | GitHub's review decision is "changes requested", and the author has not done both. |
+| Review Requested | A review is requested and still open. |
+| Reviewed | Someone other than the author has a standing review. |
+| Not Reviewed | None of the above. |
 
-Each status has its own color and its own glyph, and its name is always printed. The colors
-alone do not hold up for color-blind readers.
+Each status has its own color, and its name is always printed in it. The colors alone do
+not hold up for color-blind readers, so the name carries the status. Where a name does not
+fit, a short one takes its place, such as Changes for Changes Requested.
 
-An issue status borrows the glyph, color and number key of the pull request status that
-means the same move, so `○` still means nobody has acted and `▲` that the other side has
-the next move. The team is anyone GitHub calls an owner, member or collaborator of the
-repository. Bots count for neither side, and labels do not count as acting.
+An issue status borrows the color and number key of the pull request status that means the
+same move, so gray still means nobody has acted and peach that the other side has the next
+move. The team is anyone GitHub calls an owner, member or collaborator of the repository.
+Bots count for neither side, and labels do not count as acting.
 
-| Issue status | Glyph | Rule |
-|---|---|---|
-| Fix Open | `✓` | An open pull request here will close it when it merges: `Closes #95`, or the link in GitHub's sidebar. |
-| Needs Reply | `◆` | Someone outside the team commented after the team's last comment. |
-| Assigned | `●` | Someone is assigned. |
-| Answered | `▲` | Someone on the team commented last. |
-| New | `○` | None of the above. An issue the team filed itself is New until someone comments or is assigned. |
+| Issue status | Rule |
+|---|---|
+| Fix Open | An open pull request here will close it when it merges: `Closes #95`, or the link in GitHub's sidebar. |
+| Needs Reply | Someone outside the team commented after the team's last comment. |
+| Assigned | Someone is assigned. |
+| Answered | Someone on the team commented last. |
+| New | None of the above. An issue the team filed itself is New until someone comments or is assigned. |
 
 **Quiet** (`◷`) is a flag on top of the status: no comment or change in 30 days
 (`quiet_days`). Answered cannot tell a question to the reporter from "thanks, we will look

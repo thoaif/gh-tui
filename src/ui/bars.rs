@@ -26,7 +26,8 @@ pub(super) struct Counts {
 struct Tile {
     action: Action,
     key: &'static str,
-    glyph: &'static str,
+    /// Quiet's clock. A status has no glyph: its name says it.
+    glyph: Option<&'static str>,
     name: &'static str,
     short: &'static str,
     color: Color,
@@ -245,37 +246,29 @@ impl App {
         let p = self.palette;
         const KEYS: [&str; 5] = ["1", "2", "3", "4", "5"];
         let mut tiles: Vec<Tile> = if self.view == View::Issues {
-            const SHORT: [&str; 5] = ["New", "Assigned", "Answered", "Reply", "Fix open"];
             IssueStatus::ALL
                 .into_iter()
                 .enumerate()
                 .map(|(i, status)| Tile {
                     action: Action::ShowIssues(IssueShow::Status(status)),
                     key: KEYS[i],
-                    glyph: theme::issue_glyph(status),
+                    glyph: None,
                     name: status.name(),
-                    short: SHORT[i],
+                    short: status.short_name(),
                     color: p.issue_status(status),
                     count: counts.status[i],
                 })
                 .collect()
         } else {
-            const SHORT: [&str; 5] = [
-                "Not reviewed",
-                "Requested",
-                "Changes",
-                "Responded",
-                "Reviewed",
-            ];
             Status::ALL
                 .into_iter()
                 .enumerate()
                 .map(|(i, status)| Tile {
                     action: Action::Show(Show::Status(status)),
                     key: KEYS[i],
-                    glyph: theme::glyph(status),
+                    glyph: None,
                     name: status.name(),
-                    short: SHORT[i],
+                    short: status.short_name(),
                     color: p.status(status),
                     count: counts.status[i],
                 })
@@ -285,7 +278,7 @@ impl App {
             tiles.push(Tile {
                 action: Action::ShowIssues(IssueShow::Quiet),
                 key: "6",
-                glyph: theme::QUIET_GLYPH,
+                glyph: Some(theme::QUIET_GLYPH),
                 name: "Quiet",
                 short: "Quiet",
                 color: p.yellow,
@@ -295,7 +288,8 @@ impl App {
         tiles
     }
 
-    /// The tiles as bordered boxes: glyph, count, key and name.
+    /// The tiles as bordered boxes: count, key and name, in the tile's color. Quiet's has
+    /// its clock before the count.
     pub(super) fn tiles(
         &mut self,
         frame: &mut Frame,
@@ -324,13 +318,11 @@ impl App {
                 frame.render_widget(Block::new().style(Style::new().bg(p.surface0)), inside);
             }
             let content = inside.inner(Margin::new(1, 0));
-            let count = Line::from(vec![
-                Span::styled(
-                    format!("{} ", tile.glyph),
-                    Style::new().fg(tile.color).bold(),
-                ),
-                Span::styled(tile.count.to_string(), Style::new().fg(tile.color).bold()),
-            ]);
+            let count = match tile.glyph {
+                Some(glyph) => format!("{glyph} {}", tile.count),
+                None => tile.count.to_string(),
+            };
+            let count = Line::from(Span::styled(count, Style::new().fg(tile.color).bold()));
             frame.render_widget(
                 count,
                 Rect {
@@ -338,17 +330,18 @@ impl App {
                     ..content
                 },
             );
+            // A styled span, not a styled line, which would color the count too.
             frame.render_widget(
-                Line::styled(tile.key, p.overlay0).right_aligned(),
+                Line::from(Span::styled(tile.key, p.overlay0)).right_aligned(),
                 Rect {
                     height: 1,
                     ..content
                 },
             );
             let name_style = if on {
-                Style::new().fg(p.text).bold()
+                Style::new().fg(tile.color).bold()
             } else {
-                Style::new().fg(p.subtext1)
+                Style::new().fg(tile.color)
             };
             // The name may run up to the border: "Changes Requested" just fits a tile of
             // the narrowest width.
@@ -365,24 +358,19 @@ impl App {
         }
     }
 
-    /// The tiles folded into one line: glyph, count and a short name, or only glyph and
-    /// count where the names do not fit.
+    /// The tiles folded into one line: the count and a short name of each, in its color.
+    /// What does not fit is cut at the right edge.
     pub(super) fn tile_line(&mut self, frame: &mut Frame, area: Rect, counts: &Counts) {
         let p = self.palette;
         let tiles = self.tile_items(counts, true);
-        let full: Vec<String> = tiles
+        let labels: Vec<String> = tiles
             .iter()
-            .map(|t| format!("{} {} {}", t.glyph, t.count, t.short))
-            .collect();
-        let short: Vec<String> = tiles
-            .iter()
-            .map(|t| format!("{} {}", t.glyph, t.count))
+            .map(|t| match t.glyph {
+                Some(glyph) => format!("{glyph} {} {}", t.count, t.short),
+                None => format!("{} {}", t.count, t.short),
+            })
             .collect();
         let room = area.width.saturating_sub(2) as usize;
-        let need = |labels: &[String]| -> usize {
-            labels.iter().map(|l| text::width(l) + 1).sum::<usize>() + labels.len() - 1
-        };
-        let labels = if need(&full) <= room { full } else { short };
         let used: usize = labels.iter().map(|l| text::width(l) + 1).sum();
         let gap = ((room.saturating_sub(used)) / (labels.len() - 1)).clamp(1, 3) as u16;
         let mut x = area.x + 1;
@@ -394,16 +382,14 @@ impl App {
                 Some(bg) => s.bg(bg),
                 None => s,
             };
-            let (glyph, rest) = label.split_at(tile.glyph.len());
-            let rest_style = if on {
-                Style::new().fg(p.text).bold()
+            let label_style = if on {
+                Style::new().fg(tile.color).bold()
             } else {
-                Style::new().fg(p.subtext1)
+                Style::new().fg(tile.color)
             };
             let line = Line::from(vec![
                 Span::styled(" ", style(Style::new())),
-                Span::styled(glyph.to_owned(), style(Style::new().fg(tile.color).bold())),
-                Span::styled(format!("{rest} "), style(rest_style)),
+                Span::styled(format!("{label} "), style(label_style)),
             ]);
             let at = Rect { x, width, ..area }.intersection(area);
             frame.render_widget(line, at);

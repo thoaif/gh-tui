@@ -50,6 +50,17 @@ impl Status {
         }
     }
 
+    /// The name where there is no room for the whole one.
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::NotReviewed => "Not reviewed",
+            Self::ReviewRequested => "Requested",
+            Self::ChangesRequested => "Changes",
+            Self::AuthorResponded => "Responded",
+            Self::Reviewed => "Reviewed",
+        }
+    }
+
     pub fn meaning(self) -> &'static str {
         match self {
             Self::NotReviewed => "Nobody has reviewed it and no review is requested.",
@@ -257,9 +268,8 @@ fn node(number: u64, children: &HashMap<u64, Vec<u64>>) -> Node {
     }
 }
 
-/// Whose move an open issue waits for. Each borrows the glyph, color and number key of
-/// the pull request status that means the same move. In the order the tiles and the number
-/// keys use.
+/// Whose move an open issue waits for. Each borrows the color and number key of the pull
+/// request status that means the same move. In the order the tiles and the number keys use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum IssueStatus {
     New,
@@ -285,6 +295,17 @@ impl IssueStatus {
             Self::Answered => "Answered",
             Self::NeedsReply => "Needs Reply",
             Self::FixOpen => "Fix Open",
+        }
+    }
+
+    /// The name where there is no room for the whole one.
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::New => "New",
+            Self::Assigned => "Assigned",
+            Self::Answered => "Answered",
+            Self::NeedsReply => "Reply",
+            Self::FixOpen => "Fix open",
         }
     }
 

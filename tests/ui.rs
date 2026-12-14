@@ -14,6 +14,11 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::style::Color;
+
+/// Catppuccin Mocha's colors of Not Reviewed and of Author Responded.
+const OVERLAY2: Color = Color::Rgb(0x93, 0x99, 0xb2);
+const MAUVE: Color = Color::Rgb(0xcb, 0xa6, 0xf7);
 
 struct Screen {
     app: App,
@@ -142,6 +147,12 @@ impl Screen {
         self.text().contains(needle)
     }
 
+    /// The color of the first character of `needle` where it first shows.
+    fn color(&self, needle: &str) -> Color {
+        let (x, y) = self.find(needle);
+        self.terminal.backend().buffer()[(x, y)].fg
+    }
+
     /// Where `needle` first shows, as a column and a row.
     fn find(&self, needle: &str) -> (u16, u16) {
         for (y, line) in self.lines().iter().enumerate() {
@@ -194,8 +205,13 @@ fn a_wide_screen_shows_five_tiles_every_column_and_details_beside_the_list() {
 #[test]
 fn a_narrow_screen_folds_the_tiles_and_covers_the_list_with_details() {
     let mut screen = Screen::new("narrow", 80, 24);
-    assert!(screen.has("○ 4 Not reviewed"), "{}", screen.text());
-    assert!(screen.has("◆ 2 Responded"));
+    assert!(screen.has(" 4 Not reviewed "), "{}", screen.text());
+    assert!(screen.has(" 2 Responded "));
+    assert_eq!(
+        screen.color("2 Responded"),
+        MAUVE,
+        "in the color of Author Responded"
+    );
     screen.press(KeyCode::Enter);
     assert!(screen.has(" Details "));
     assert!(!screen.has(" Pull requests "), "{}", screen.text());
@@ -207,10 +223,11 @@ fn a_narrow_screen_folds_the_tiles_and_covers_the_list_with_details() {
 fn stacks_draw_the_fusion_chain_as_a_tree() {
     let mut screen = Screen::new("stacks", 132, 36);
     screen.press(KeyCode::Tab);
-    assert!(screen.has("✓ #107 Stage 1"), "{}", screen.text());
-    assert!(screen.has("├─○ #108"));
-    assert!(screen.has("│ └─● #109"));
-    assert!(screen.has("└─○ #110"));
+    assert!(screen.has("    #107 Stage 1"), "{}", screen.text());
+    assert!(screen.has("├─#108"));
+    assert!(screen.has("│ └─#109"));
+    assert!(screen.has("└─#110"));
+    assert!(screen.has("Review Requested"), "the status by name");
     assert!(screen.has("release/1.x"));
     // j moves through the stacks in their order: 107 is first, then 108.
     screen.keys("gj");
@@ -441,12 +458,12 @@ fn a_plugin_marks_its_column_and_fills_a_row_of_the_details() {
     );
     screen.press(KeyCode::Esc);
     screen.press(KeyCode::Tab);
-    assert!(
-        screen.has("○ » #101 Parse launch windows"),
-        "{}",
-        screen.text()
+    let marked = screen.find("» #101 Parse launch windows");
+    assert_eq!(
+        screen.find("#107 Stage 1").0,
+        marked.0 + 2,
+        "the numbers line up"
     );
-    assert!(screen.has("✓   #107 Stage 1"), "the numbers line up");
     screen.keys("?");
     assert!(screen.has("Poke the fake plugin"));
 }
@@ -495,6 +512,27 @@ fn a_plugin_that_takes_a_key_of_gh_tuis_loses_it_and_says_so() {
     assert!(screen.has("x clash"));
     screen.keys("n");
     assert!(screen.has(" Note on #101 "), "n still writes a note");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_plugin_may_use_any_mark_one_cell_wide() {
+    let dir = std::env::temp_dir().join(format!("gh-tui-ui-marks-{}", std::process::id()));
+    let folder = dir.join("marks");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("plugin.json"),
+        r#"{"protocol": 1, "name": "marks", "heading": "M", "run": ["sh", "-c",
+            "cat >/dev/null; printf '{\"show\": {\"101\": {\"mark\": \"○\"}}}'"]}"#,
+    )
+    .unwrap();
+    let screen = Screen::with_plugins("plugin-marks", 132, 36, &dir);
+    assert!(
+        screen.has("101  ○  Parse launch windows"),
+        "{}",
+        screen.text()
+    );
+    assert!(!screen.has("plugin marks"), "no complaint");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -582,7 +620,7 @@ fn issues(screen: &mut Screen) {
 }
 
 #[test]
-fn the_issues_tab_borrows_the_pull_request_glyphs_for_the_same_move() {
+fn the_issues_tab_borrows_the_pull_request_colors_for_the_same_move() {
     let mut screen = Screen::new("issues", 132, 36);
     issues(&mut screen);
     for tile in [
@@ -595,15 +633,21 @@ fn the_issues_tab_borrows_the_pull_request_glyphs_for_the_same_move() {
     ] {
         assert!(screen.has(tile), "{tile}");
     }
-    assert!(screen.has("○ 4"), "{}", screen.text());
-    assert!(screen.has("◷ 2"));
+    assert!(screen.has("│ 4    "), "{}", screen.text());
+    assert!(screen.has("◷ 2"), "quiet keeps its clock");
     assert!(screen.has(" Issues "));
     assert!(screen.has(" 15 of 15 "));
     assert!(screen.has("15 open"), "the title bar counts issues");
-    assert!(
-        screen.has("✓ Fix Open     #108 ○"),
-        "the fix shows the pull request's own status: {}",
-        screen.text()
+    assert!(screen.has("Fix Open     #108 "), "{}", screen.text());
+    assert_eq!(
+        screen.color("#108 "),
+        OVERLAY2,
+        "the fix is in the color of its own status, Not Reviewed"
+    );
+    assert_eq!(
+        screen.color("#114 "),
+        MAUVE,
+        "and this one Author Responded"
     );
     assert!(screen.has("◷ 47 d"), "a quiet issue's age");
     assert!(screen.has("l any label"));
@@ -649,7 +693,7 @@ fn issue_details_give_the_evidence_and_the_latest_comment() {
     issues(&mut screen);
     screen.keys("jjj");
     screen.press(KeyCode::Enter);
-    assert!(screen.has("● Assigned"), "{}", screen.text());
+    assert!(screen.has("│ Assigned "), "{}", screen.text());
     assert!(screen.has("ann is assigned. The team last commented"));
     assert!(screen.has("2: 1 from the team, 1 from"));
     assert!(screen.has("ann, on the team, 4 d ago"));
@@ -660,7 +704,7 @@ fn issue_details_give_the_evidence_and_the_latest_comment() {
         "{}",
         screen.text()
     );
-    assert!(screen.has("Fixed by    #108 ○ Not Reviewed"));
+    assert!(screen.has("Fixed by    #108 Not Reviewed"));
 }
 
 #[test]
@@ -744,7 +788,7 @@ fn p_previews_an_issue_rendered_with_its_comments() {
     screen.keys("jjjjjp");
     assert!(screen.has(" Issue #88 "), "{}", screen.text());
     assert!(screen.has("#88  kai opened 12 d ago  ·  2 comments  ·  bug, fusion"));
-    assert!(screen.has("✓ Fix Open   #108 will close it   assigned to cy"));
+    assert!(screen.has("Fix Open   #108 will close it   assigned to cy"));
     assert!(screen.has("What happens"));
     assert!(
         !screen.has("## What"),
@@ -813,7 +857,7 @@ fn p_previews_a_pull_request_with_its_reviews_and_threads() {
     screen.keys("jjjp");
     assert!(screen.has(" Pull request #104 "), "{}", screen.text());
     assert!(screen.has("#104  ann opened 9 d ago  ·  feature/104 → main  ·  +118 −12 in 3 files"));
-    assert!(screen.has("◆ Author Responded   ✓ checks passing"));
+    assert!(screen.has("Author Responded   ✓ checks passing"));
     assert!(screen.has("On the bench this saves about 3.2 ms per fix."));
     assert!(screen.has("↑ ann pushed 2 commits · 9 d ago  2222222 Reuse frames"));
     assert!(screen.has("bob · team · ▲ changes requested · 4 d ago ─"));

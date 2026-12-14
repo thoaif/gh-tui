@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, HighlightSpacing, List, ListItem};
 
 use super::text::{fit, spans_width, width};
-use super::{App, Hit, ago, theme};
+use super::{App, Hit, ago};
 use crate::rules::Node;
 
 /// One line of the stacks view.
@@ -160,7 +160,8 @@ impl App {
             .max()
             .unwrap_or(0)
             .clamp(4, 14);
-        let with_status = room >= 84;
+        // The whole status name where there is room, and the short one where there is not.
+        let full_status = room >= 84;
         let with_author = room >= 66;
         let now = self.now();
         let items: Vec<ListItem> = lines
@@ -189,10 +190,12 @@ impl App {
                         let dim = |color| if *faint { p.overlay0 } else { color };
                         let selected = self.selected == Some(*number) && !faint;
                         let mut right = Vec::new();
-                        if with_status {
-                            let name = format!("{:<19}  ", row.status.name());
-                            right.push(Span::styled(name, dim(p.status(row.status))));
-                        }
+                        let status = if full_status {
+                            format!("{:<17}  ", row.status.name())
+                        } else {
+                            format!("{:<12}  ", row.status.short_name())
+                        };
+                        right.push(Span::styled(status, dim(p.status(row.status))));
                         if with_author {
                             let author = format!("{:<author_width$}  ", row.pr.author);
                             right.push(Span::styled(author, dim(p.subtext1)));
@@ -201,13 +204,7 @@ impl App {
                             format!("{:>6}", ago(row.pr.updated_at, now)),
                             p.overlay1,
                         ));
-                        let mut left = vec![
-                            Span::styled(format!("  {prefix}"), p.surface2),
-                            Span::styled(
-                                format!("{} ", theme::glyph(row.status)),
-                                dim(p.status(row.status)),
-                            ),
-                        ];
+                        let mut left = vec![Span::styled(format!("  {prefix}"), p.surface2)];
                         // Each plugin's mark, or a space, so that the numbers line up.
                         if !self.plugins.is_empty() {
                             for index in 0..self.plugins.len() {

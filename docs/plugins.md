@@ -144,7 +144,7 @@ What to draw for one pull request:
 
 | Field | Meaning |
 |---|---|
-| `mark` | One character one cell wide, in the plugin's column. It cannot be one of the status glyphs `○ ● ▲ ◆ ✓` or the quiet mark `◷`, so that a mark is never taken for a status. |
+| `mark` | One character one cell wide, in the plugin's column. Any character will do: statuses have no glyphs, so a mark is never taken for one. |
 | `color` | The mark's color, by Catppuccin name, so that it suits both themes: `rosewater`, `pink`, `mauve`, `red`, `peach`, `yellow`, `green`, `teal`, `sky`, `blue`, `lavender`, `text`, `subtext` or `overlay`. The default is `text`. |
 | `line` | The plugin's row in the details. It is cut to fit, and line breaks become spaces. |
 
