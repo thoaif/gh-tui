@@ -2,136 +2,21 @@
 //! the selected one.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Margin, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{
-    Block, BorderType, Cell, HighlightSpacing, Row as TableRow, Scrollbar, ScrollbarOrientation,
-    ScrollbarState, Table,
-};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType};
 
 use super::detail::PanelAction;
-use super::list::{NOTES, notes_spans, widen_notes};
-use super::text::{fit, pad, spans_width, width, wrap};
-use super::{Action, App, GUTTER, Hit, ago, theme, unread_dot};
+use super::text::{fit, wrap};
+use super::{Action, App, View, ago, table, theme};
+use crate::fields::Item;
 use crate::rules::{IssueRow, IssueStatus};
 
-/// Columns between two columns.
-const SPACING: usize = 2;
-/// The columns of the selection mark and the unread dot.
-const MARK: usize = 3;
 /// The width of the names in front of the facts in the details.
 const LABEL: usize = 12;
-/// The width of the Status column: the longest name, Needs Reply.
-const STATUS: usize = 11;
 /// The most rows of the latest comment the details show.
 const LATEST_ROWS: usize = 6;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Column {
-    Number,
-    Title,
-    Status,
-    Fix,
-    Labels,
-    Notes,
-    Author,
-    Assignees,
-    Comments,
-    Updated,
-}
-
-impl Column {
-    const ORDER: [Self; 10] = [
-        Self::Number,
-        Self::Title,
-        Self::Status,
-        Self::Fix,
-        Self::Labels,
-        Self::Notes,
-        Self::Author,
-        Self::Assignees,
-        Self::Comments,
-        Self::Updated,
-    ];
-
-    fn heading(self) -> &'static str {
-        match self {
-            Self::Number => "#",
-            Self::Title => "Title",
-            Self::Status => "Status",
-            Self::Fix => "Fix",
-            Self::Labels => "Labels",
-            Self::Notes => "Notes",
-            Self::Author => "Author",
-            Self::Assignees => "Assignees",
-            Self::Comments => "Comments",
-            Self::Updated => "Updated",
-        }
-    }
-
-    /// Counts and ages line up on the right.
-    fn right(self) -> bool {
-        matches!(self, Self::Comments | Self::Updated)
-    }
-}
-
-/// The columns that fit in `room` columns, with their widths. Number, title, status and
-/// age always show. Fix, labels, notes and author join while the title keeps 24 columns;
-/// assignees, comments and the start of the note need 40 for it.
-fn columns(rows: &[&IssueRow], room: usize) -> Vec<(Column, usize)> {
-    let widest = |of: &dyn Fn(&IssueRow) -> usize, least: usize, most: usize| {
-        rows.iter()
-            .map(|row| of(row))
-            .max()
-            .unwrap_or(0)
-            .clamp(least, most)
-    };
-    let number = widest(&|row| row.issue.number.to_string().len(), 1, 8);
-    let fix = widest(&|row| fix_width(row), 3, 12);
-    let author = widest(&|row| width(&row.issue.author), 6, 14);
-    let assignees = widest(&|row| width(&row.issue.assignees.join(", ")), 9, 20);
-    let mut picked = vec![
-        (Column::Number, number),
-        (Column::Status, STATUS),
-        (Column::Updated, 7),
-    ];
-    let mut used = number + STATUS + 7 + 3 * SPACING;
-    for (column, size, title_keeps) in [
-        (Column::Fix, fix, 24),
-        (Column::Labels, 14, 24),
-        (Column::Notes, NOTES, 24),
-        (Column::Author, author, 24),
-        (Column::Assignees, assignees, 40),
-        (Column::Comments, 8, 40),
-    ] {
-        if room.saturating_sub(used + size + SPACING) >= title_keeps {
-            picked.push((column, size));
-            used += size + SPACING;
-        }
-    }
-    used += widen_notes(&mut picked, Column::Notes, room.saturating_sub(used));
-    picked.push((Column::Title, room.saturating_sub(used).max(8)));
-    Column::ORDER
-        .into_iter()
-        .filter_map(|column| picked.iter().find(|(c, _)| *c == column).copied())
-        .collect()
-}
-
-/// The width of the Fix cell: `#108`, and ` +1` for the further pull requests.
-fn fix_width(row: &IssueRow) -> usize {
-    match row.issue.fixes.as_slice() {
-        [] => 0,
-        [first, rest @ ..] => {
-            let more = if rest.is_empty() {
-                0
-            } else {
-                2 + rest.len().to_string().len()
-            };
-            1 + first.to_string().len() + more
-        }
-    }
-}
 
 impl App {
     pub(super) fn issue_list(&mut self, frame: &mut Frame, area: Rect, focus: bool) {
@@ -171,85 +56,10 @@ impl App {
             return;
         }
 
-        let room = (inner.width as usize).saturating_sub(MARK);
-        let columns = columns(&visible, room);
-        let header = TableRow::new(columns.iter().map(|&(column, size)| {
-            let heading = column.heading();
-            let text = if column.right() {
-                format!("{heading:>size$}")
-            } else {
-                heading.to_owned()
-            };
-            Cell::from(Span::raw(text))
-        }))
-        .style(Style::new().fg(p.subtext1).bold());
-        let now = self.now();
-        let rows: Vec<TableRow> = visible
-            .iter()
-            .map(|row| {
-                let selected = self.selected_issue == Some(row.issue.number);
-                TableRow::new(columns.iter().map(|&(column, size)| {
-                    let spans = self.issue_cell(row, (column, size), selected, now);
-                    let spans = if column.right() {
-                        let used = spans_width(&spans).min(size);
-                        let mut padded = vec![Span::raw(" ".repeat(size - used))];
-                        padded.extend(spans);
-                        padded
-                    } else {
-                        pad(spans, size)
-                    };
-                    Cell::from(Line::from(fit(spans, size)))
-                }))
-            })
-            .collect();
-        let selected = visible
-            .iter()
-            .position(|row| Some(row.issue.number) == self.selected_issue);
-        self.issue_table.select(selected);
-        let table = Table::new(
-            rows,
-            columns
-                .iter()
-                .map(|&(_, size)| Constraint::Length(size as u16)),
-        )
-        .header(header)
-        .column_spacing(SPACING as u16)
-        .highlight_symbol(Text::from(Span::styled(GUTTER, p.lavender)))
-        .highlight_spacing(HighlightSpacing::Always)
-        .row_highlight_style(Style::new().bg(p.surface0))
-        .block(block);
-        frame.render_stateful_widget(table, area, &mut self.issue_table);
-
-        let body = inner.height.saturating_sub(1) as usize;
-        let offset = self.issue_table.offset();
-        let numbers: Vec<u64> = visible.iter().map(|row| row.issue.number).collect();
-        for (i, number) in numbers.iter().enumerate().skip(offset).take(body) {
-            let y = inner.y + 1 + (i - offset) as u16;
-            self.hit(
-                Rect {
-                    y,
-                    height: 1,
-                    ..inner
-                },
-                Hit::Issue(*number),
-            );
-            if self.records.is_unread(*number) {
-                unread_dot(frame, inner, y, p.blue);
-            }
-        }
-        if numbers.len() > body {
-            let mut state = ScrollbarState::new(numbers.len().saturating_sub(body))
-                .position(offset)
-                .viewport_content_length(body);
-            let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .track_symbol(None)
-                .thumb_symbol("┃")
-                .thumb_style(Style::new().fg(p.overlay1));
-            let track = area.inner(Margin::new(0, 2));
-            frame.render_stateful_widget(bar, track, &mut state);
-        }
+        let items: Vec<Item> = visible.into_iter().map(Item::Issue).collect();
+        let columns = table::issues(&self.fields);
+        let laid = self.lay_table(&items, &columns, inner.width, self.selected_issue);
+        self.draw_table(frame, area, block, laid, View::Issues);
     }
 
     /// The color of a login: lavender for the viewer.
@@ -259,73 +69,6 @@ impl App {
         } else {
             self.palette.subtext1
         }
-    }
-
-    fn issue_cell(
-        &self,
-        row: &IssueRow,
-        (column, size): (Column, usize),
-        selected: bool,
-        now: jiff::Timestamp,
-    ) -> Vec<Span<'static>> {
-        let p = self.palette;
-        let issue = &row.issue;
-        match column {
-            Column::Number => vec![Span::styled(issue.number.to_string(), p.overlay1)],
-            Column::Title => self.title_spans(&issue.title, selected),
-            Column::Status => vec![Span::styled(row.status.name(), p.issue_status(row.status))],
-            Column::Fix => self.fix_spans(row),
-            Column::Labels => vec![Span::styled(issue.labels.join(", "), p.subtext0)],
-            Column::Notes => notes_spans(self.records.issue_standing(issue), size, &p),
-            Column::Author => vec![Span::styled(
-                issue.author.clone(),
-                self.login_color(&issue.author),
-            )],
-            Column::Assignees => {
-                let mut spans = Vec::new();
-                for (i, login) in issue.assignees.iter().enumerate() {
-                    if i > 0 {
-                        spans.push(Span::styled(", ", p.overlay1));
-                    }
-                    spans.push(Span::styled(login.clone(), self.login_color(login)));
-                }
-                spans
-            }
-            Column::Comments => match issue.comment_count {
-                0 => Vec::new(),
-                n => vec![Span::styled(n.to_string(), p.overlay1)],
-            },
-            Column::Updated => {
-                let age = ago(issue.updated_at, now);
-                if row.quiet {
-                    vec![Span::styled(
-                        format!("{} {age}", theme::QUIET_GLYPH),
-                        p.yellow,
-                    )]
-                } else {
-                    vec![Span::styled(age, p.overlay1)]
-                }
-            }
-        }
-    }
-
-    /// The pull request that will close the issue, its number in the color of its own
-    /// status: `#102` in blue is a fix waiting on review. `+1` counts any further one.
-    fn fix_spans(&self, row: &IssueRow) -> Vec<Span<'static>> {
-        let p = self.palette;
-        let Some((&first, rest)) = row.issue.fixes.split_first() else {
-            return Vec::new();
-        };
-        let color = match self.row(first) {
-            Some(pr) => p.status(pr.status),
-            // A draft, or one the config leaves out.
-            None => p.overlay0,
-        };
-        let mut spans = vec![Span::styled(format!("#{first}"), color)];
-        if !rest.is_empty() {
-            spans.push(Span::styled(format!(" +{}", rest.len()), p.overlay1));
-        }
-        spans
     }
 
     /// Draws the details of the selected issue. `over` is true when they cover the list
@@ -607,31 +350,4 @@ fn issue_evidence(row: &IssueRow, now: jiff::Timestamp) -> Vec<String> {
         }
     };
     vec![line]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_title_gives_up_optional_columns_first() {
-        let names = |room| -> Vec<Column> { columns(&[], room).iter().map(|(c, _)| *c).collect() };
-        assert_eq!(
-            names(50),
-            [
-                Column::Number,
-                Column::Title,
-                Column::Status,
-                Column::Updated
-            ]
-        );
-        let wide = names(200);
-        assert!(wide.contains(&Column::Comments) && wide.contains(&Column::Assignees));
-        assert!(
-            names(60).contains(&Column::Fix),
-            "the title keeps 24 beside it"
-        );
-        let total: usize = columns(&[], 50).iter().map(|(_, w)| w).sum::<usize>() + 3 * SPACING;
-        assert_eq!(total, 50);
-    }
 }

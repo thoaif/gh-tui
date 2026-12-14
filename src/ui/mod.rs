@@ -13,6 +13,7 @@ mod list;
 mod picker;
 mod preview;
 mod stacks;
+mod table;
 mod text;
 mod theme;
 
@@ -38,6 +39,7 @@ use ratatui::widgets::{Block, ListState, TableState};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::config::{Config, ReadWhen};
+use crate::fields::Registry;
 use crate::model::{Issues, Snapshot};
 use crate::plugins::{self, Answer, Host, Plugin, Reply, Shown};
 use crate::records::{self, Change, Kind, Record, Records, basis, issue_basis};
@@ -271,6 +273,8 @@ pub struct App {
     host: Option<Host>,
     /// What kept a plugin or a key out. They show in the error row.
     problems: Vec<String>,
+    /// The fields the tables' columns show: the built-in ones and one for each plugin.
+    fields: Registry,
 
     viewer: String,
     fetched_at: Option<Timestamp>,
@@ -369,6 +373,7 @@ impl App {
             plugin_keys: Vec::new(),
             host: None,
             problems: Vec::new(),
+            fields: Registry::new([]),
             viewer: String::new(),
             fetched_at: None,
             rate_remaining: None,
@@ -634,6 +639,11 @@ impl App {
                 self.show_plugin(index);
             }
         }
+        self.fields = Registry::new(
+            self.plugins
+                .iter()
+                .map(|installed| (installed.plugin.name.as_str(), installed.plugin.heading)),
+        );
     }
 
     /// True once the user has asked to quit.
@@ -1996,14 +2006,6 @@ impl App {
                     .map(|(rect, place)| (rect, Hit::Pick(place))),
             );
         }
-    }
-}
-
-/// Draws the dot of an unread item in its cell after the selection bar, on the row at `y`
-/// of `inner`, the inside of a list's border.
-fn unread_dot(frame: &mut Frame, inner: Rect, y: u16, color: Color) {
-    if inner.width > 1 && y >= inner.y && y < inner.bottom() {
-        frame.render_widget(Span::styled(UNREAD, color), Rect::new(inner.x + 1, y, 1, 1));
     }
 }
 

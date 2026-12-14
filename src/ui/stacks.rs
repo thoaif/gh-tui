@@ -7,8 +7,9 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, HighlightSpacing, List, ListItem};
 
+use super::table::unread_dot;
 use super::text::{fit, spans_width, width};
-use super::{App, GUTTER, Hit, ago, unread_dot};
+use super::{App, GUTTER, Hit, ago};
 use crate::rules::Node;
 
 /// One line of the stacks view.
