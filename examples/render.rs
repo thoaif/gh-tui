@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 use anyhow::{Context as _, bail};
 use gh_tui::config::{Config, Theme};
 use gh_tui::github;
-use gh_tui::records::{Record, Records, Verdict, basis, issue_basis};
+use gh_tui::records::{Record, Records, basis, issue_basis};
 use gh_tui::ui::App;
 use jiff::Timestamp;
 use ratatui::Terminal;
@@ -69,14 +69,13 @@ fn main() -> anyhow::Result<()> {
         now,
     )?;
 
-    // Records in a scratch file: a verdict, a note without one, and a stale verdict.
+    // Notes in a scratch file: three current ones and a stale one.
     let records_path =
         std::env::temp_dir().join(format!("gh-tui-render-{}.json", std::process::id()));
-    let record = |number: u64, verdict, note: &str, current: bool| {
+    let record = |number: u64, note: &str, current: bool| {
         let pr = snapshot.prs.iter().find(|pr| pr.number == number).unwrap();
         let record = Record {
             note: note.to_owned(),
-            verdict,
             by: "ann".to_owned(),
             at: now,
             basis: if current {
@@ -89,32 +88,16 @@ fn main() -> anyhow::Result<()> {
     };
     Records::update(&records_path, |records| {
         records.records.extend([
-            record(
-                114,
-                Some(Verdict::Nothing),
-                "Step responses are in the description now.",
-                true,
-            ),
-            record(
-                106,
-                Some(Verdict::Blocking),
-                "The dry run still writes the lock file.",
-                true,
-            ),
-            record(102, None, "Waiting on the uplink team's rate limits.", true),
-            record(
-                112,
-                Some(Verdict::Something),
-                "One question inline was open.",
-                false,
-            ),
+            record(114, "Step responses are in the description now.", true),
+            record(106, "The dry run still writes the lock file.", true),
+            record(102, "Waiting on the uplink team's rate limits.", true),
+            record(112, "One question inline was open.", false),
         ]);
         // Notes on issues: one current, and one written before the latest comment.
         let issue_note = |number: u64, note: &str, current: bool| {
             let issue = issues.issues.iter().find(|i| i.number == number).unwrap();
             let record = Record {
                 note: note.to_owned(),
-                verdict: None,
                 by: "ann".to_owned(),
                 at: now,
                 basis: if current {

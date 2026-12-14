@@ -1,7 +1,6 @@
-//! What someone found by reading a pull request's review: a note and a verdict; or a note
-//! on an issue, which has no verdict. Records are kept in one JSON file per repository,
-//! which the TUI and the `note` command both write. GitHub numbers issues and pull
-//! requests from one sequence, so a number never names both.
+//! Notes on pull requests and issues, each with the basis it was written on. Records are
+//! kept in one JSON file per repository, which the TUI and the `note` command both write.
+//! GitHub numbers issues and pull requests from one sequence, so a number never names both.
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -13,51 +12,13 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Issue, Pr};
-use crate::rules::Row;
 
-/// How the basis of an issue starts, so that the `note` command can tell an issue from a
-/// pull request without asking GitHub.
-pub const ISSUE_BASIS: &str = "issue.";
-
-/// What is still outstanding on the pull request, in the reader's judgment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
-pub enum Verdict {
-    #[serde(rename = "none")]
-    #[value(name = "none")]
-    Nothing,
-    #[serde(rename = "some")]
-    #[value(name = "some")]
-    Something,
-    #[serde(rename = "blocking")]
-    Blocking,
-}
-
-impl Verdict {
-    pub const ALL: [Self; 3] = [Self::Nothing, Self::Something, Self::Blocking];
-
-    pub fn words(self) -> &'static str {
-        match self {
-            Self::Nothing => "nothing outstanding",
-            Self::Something => "some points open",
-            Self::Blocking => "blocking point open",
-        }
-    }
-
-    /// The name `note --verdict` takes: `none`, `some` or `blocking`.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Nothing => "none",
-            Self::Something => "some",
-            Self::Blocking => "blocking",
-        }
-    }
-}
+const ISSUE_BASIS: &str = "issue.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
-    pub verdict: Option<Verdict>,
     pub by: String,
     pub at: Timestamp,
     /// The [`basis`] of the pull request as the reader saw it.
@@ -94,8 +55,8 @@ impl<'a> Standing<'a> {
     }
 }
 
-/// Names the state of a pull request that a reading is about: its head commit and the
-/// time of its latest review or comment. Comments by bots do not count.
+/// Names the state of a pull request that a note is about: its head commit and the time of
+/// its latest review or comment. Comments by bots do not count.
 pub fn basis(pr: &Pr) -> String {
     let reviews = pr.reviews.iter().filter_map(|review| review.at);
     let comments = pr.comments.iter().filter(|c| !c.is_bot).map(|c| c.at);
@@ -136,16 +97,6 @@ impl Records {
         } else {
             Standing::Stale(record)
         })
-    }
-
-    /// True when a rule only approximates the status and no current verdict says what a
-    /// reader found.
-    pub fn needs_reading(&self, row: &Row) -> bool {
-        let read = matches!(
-            self.standing(&row.pr),
-            Some(Standing::Current(record)) if record.verdict.is_some()
-        );
-        row.is_approximate() && !read
     }
 
     /// What `plugin` keeps about pull request `pr`.
@@ -221,7 +172,6 @@ pub fn path(repo: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use crate::model::{Comment, Review, ReviewState, Threads};
-    use crate::rules::{RepoRules, Status, rows};
 
     fn at(day: i8) -> Timestamp {
         format!("2026-12-{day:02}T12:00:00Z").parse().unwrap()
@@ -255,10 +205,9 @@ mod tests {
         }
     }
 
-    fn record(pr: &Pr, verdict: Option<Verdict>) -> Record {
+    fn record(pr: &Pr) -> Record {
         Record {
             note: "Read it.".into(),
-            verdict,
             by: "me".into(),
             at: at(3),
             basis: basis(pr),
@@ -270,7 +219,7 @@ mod tests {
         let mut pr = pr();
         assert_eq!(basis(&pr), format!("0123456.{}", at(2).as_second()));
         let mut records = Records::default();
-        records.records.insert(7, record(&pr, None));
+        records.records.insert(7, record(&pr));
         assert!(!records.standing(&pr).unwrap().is_stale());
 
         pr.comments.push(Comment {
@@ -327,7 +276,6 @@ mod tests {
             88,
             Record {
                 note: "Waiting on #108.".into(),
-                verdict: None,
                 by: "me".into(),
                 at: at(3),
                 basis: issue_basis(&issue),
@@ -341,56 +289,34 @@ mod tests {
     }
 
     #[test]
-    fn only_a_current_verdict_ends_the_need_for_reading() {
-        let mut pr = pr();
-        let snapshot = crate::model::Snapshot {
-            repo: "owner/name".into(),
-            viewer: "me".into(),
-            fetched_at: at(8),
-            rate_remaining: None,
-            prs: vec![pr.clone()],
-        };
-        let row = rows(&snapshot, &RepoRules::default()).remove(0);
-        assert_eq!(row.status, Status::Reviewed);
-
-        let mut records = Records::default();
-        assert!(records.needs_reading(&row));
-        records.records.insert(7, record(&pr, None));
-        assert!(records.needs_reading(&row), "a note alone is not a verdict");
-        records
-            .records
-            .insert(7, record(&pr, Some(Verdict::Nothing)));
-        assert!(!records.needs_reading(&row));
-
-        pr.head_oid = "fedcba9876543210".into();
-        records
-            .records
-            .insert(7, record(&pr, Some(Verdict::Nothing)));
-        assert!(
-            records.needs_reading(&row),
-            "the verdict is about another commit"
-        );
-    }
-
-    #[test]
     fn update_keeps_what_another_writer_added() {
         let dir = std::env::temp_dir().join(format!("gh-tui-test-{}", std::process::id()));
         let path = dir.join("owner/name.json");
         let pr = pr();
         Records::update(&path, |r| {
-            r.records.insert(1, record(&pr, None));
+            r.records.insert(1, record(&pr));
         })
         .unwrap();
         let both = Records::update(&path, |r| {
-            r.records.insert(2, record(&pr, Some(Verdict::Blocking)));
+            r.records.insert(2, record(&pr));
         })
         .unwrap();
         assert_eq!(both.records.len(), 2);
         assert_eq!(Records::load(&path).unwrap(), both);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("\"verdict\": \"blocking\""), "{text}");
+        assert!(text.contains("\"note\": \"Read it.\""), "{text}");
         assert!(!text.contains("plugins"), "no plugin has kept anything");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_this_version_does_not_know_loads_and_is_dropped_on_write() {
+        let old = r#"{"records": {"7": {"note": "Read it.", "outstanding": "blocking",
+            "by": "me", "at": "2026-12-03T12:00:00Z", "basis": "0123456.0"}}}"#;
+        let records: Records = serde_json::from_str(old).unwrap();
+        assert_eq!(records.records[&7].note, "Read it.");
+        let text = serde_json::to_string(&records).unwrap();
+        assert!(!text.contains("outstanding"), "{text}");
     }
 
     #[test]

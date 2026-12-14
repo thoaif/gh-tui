@@ -15,11 +15,11 @@ use crate::rules::{IssueStatus, Status};
 /// A key, what it does in words, and the action a click on it takes.
 pub(super) type Hint<'a> = (&'a str, &'a str, Option<Action>);
 
-/// How many pull requests or issues in scope have each status, and how many carry the
-/// flag: need reading, or are quiet.
+/// How many pull requests or issues in scope have each status, and how many issues are
+/// quiet.
 pub(super) struct Counts {
     status: [usize; 5],
-    flag: usize,
+    quiet: usize,
 }
 
 /// One filter tile, or one item of the folded tile line.
@@ -37,7 +37,7 @@ impl App {
     pub(super) fn counts(&self) -> Counts {
         let mut counts = Counts {
             status: [0; 5],
-            flag: 0,
+            quiet: 0,
         };
         if self.view == View::Issues {
             for row in self
@@ -46,15 +46,12 @@ impl App {
                 .filter(|row| self.issue_in_scope(row))
             {
                 counts.status[issue_status_index(row.status)] += 1;
-                counts.flag += usize::from(row.quiet);
+                counts.quiet += usize::from(row.quiet);
             }
             return counts;
         }
         for row in self.rows.iter().filter(|row| self.in_scope(row)) {
             counts.status[status_index(row.status)] += 1;
-            if self.records.needs_reading(row) {
-                counts.flag += 1;
-            }
         }
         counts
     }
@@ -121,13 +118,13 @@ impl App {
         }
     }
 
-    /// The tabs, then filter chips from the right edge. `flag_chip` is true when the tiles
-    /// leave out the flag's tile, so a chip counts it instead.
+    /// The tabs, then filter chips from the right edge. `quiet_chip` is true when the tiles
+    /// leave out Quiet's tile, so on the Issues tab a chip counts it instead.
     pub(super) fn tabs_row(
         &mut self,
         frame: &mut Frame,
         area: Rect,
-        flag_chip: bool,
+        quiet_chip: bool,
         counts: &Counts,
     ) {
         let p = self.palette;
@@ -157,14 +154,9 @@ impl App {
             )]
         };
         let mut chips: Vec<(&str, Vec<Span<'static>>, Action)> = Vec::new();
-        if flag_chip {
-            let (text, action) = if issues {
-                let text = format!("{} {} quiet", theme::QUIET_GLYPH, counts.flag);
-                (text, Action::ShowIssues(IssueShow::Quiet))
-            } else {
-                let text = format!("{} {} to read", theme::READING_GLYPH, counts.flag);
-                (text, Action::Show(Show::NeedsReading))
-            };
+        if quiet_chip && issues {
+            let text = format!("{} {} quiet", theme::QUIET_GLYPH, counts.quiet);
+            let action = Action::ShowIssues(IssueShow::Quiet);
             let spans = if self.tile_on(action) {
                 pill(text, p.yellow)
             } else {
@@ -247,8 +239,9 @@ impl App {
         }
     }
 
-    /// The tiles of the current tab: one per status, then the flag's when `with_flag`.
-    fn tile_items(&self, counts: &Counts, with_flag: bool) -> Vec<Tile> {
+    /// The tiles of the current tab: one per status, then on the Issues tab Quiet's when
+    /// `with_quiet`.
+    fn tile_items(&self, counts: &Counts, with_quiet: bool) -> Vec<Tile> {
         let p = self.palette;
         const KEYS: [&str; 5] = ["1", "2", "3", "4", "5"];
         let mut tiles: Vec<Tile> = if self.view == View::Issues {
@@ -271,7 +264,7 @@ impl App {
                 "Not reviewed",
                 "Requested",
                 "Changes",
-                "Addressed",
+                "Responded",
                 "Reviewed",
             ];
             Status::ALL
@@ -288,27 +281,15 @@ impl App {
                 })
                 .collect()
         };
-        if with_flag {
-            tiles.push(if self.view == View::Issues {
-                Tile {
-                    action: Action::ShowIssues(IssueShow::Quiet),
-                    key: "6",
-                    glyph: theme::QUIET_GLYPH,
-                    name: "Quiet",
-                    short: "Quiet",
-                    color: p.yellow,
-                    count: counts.flag,
-                }
-            } else {
-                Tile {
-                    action: Action::Show(Show::NeedsReading),
-                    key: "6",
-                    glyph: theme::READING_GLYPH,
-                    name: "Needs Reading",
-                    short: "To read",
-                    color: p.yellow,
-                    count: counts.flag,
-                }
+        if with_quiet && self.view == View::Issues {
+            tiles.push(Tile {
+                action: Action::ShowIssues(IssueShow::Quiet),
+                key: "6",
+                glyph: theme::QUIET_GLYPH,
+                name: "Quiet",
+                short: "Quiet",
+                color: p.yellow,
+                count: counts.quiet,
             });
         }
         tiles
@@ -320,10 +301,10 @@ impl App {
         frame: &mut Frame,
         area: Rect,
         counts: &Counts,
-        reading_tile: bool,
+        quiet_tile: bool,
     ) {
         let p = self.palette;
-        let tiles = self.tile_items(counts, reading_tile);
+        let tiles = self.tile_items(counts, quiet_tile);
         let inner = area.inner(Margin::new(1, 0));
         let areas = Layout::horizontal(vec![Constraint::Fill(1); tiles.len()])
             .spacing(1)
@@ -502,18 +483,11 @@ impl App {
             )
         } else if self.help_open {
             (vec![("esc", "close", Some(Action::Help))], Vec::new())
-        } else if let Some(editor) = &self.editor {
-            let hints = if editor.issue {
-                vec![("ctrl+s", "save", None), ("esc", "drop", None)]
-            } else {
-                vec![
-                    ("←/→", "verdict", None),
-                    ("tab", "switch", None),
-                    ("ctrl+s", "save", None),
-                    ("esc", "drop", None),
-                ]
-            };
-            (hints, Vec::new())
+        } else if self.editor.is_some() {
+            (
+                vec![("ctrl+s", "save", None), ("esc", "drop", None)],
+                Vec::new(),
+            )
         } else if let Some(hints) = self.preview_hints() {
             (hints, Vec::new())
         } else {
@@ -553,7 +527,7 @@ impl App {
                     ("n", "note", Some(Action::Note)),
                     ("a", "assign", Some(Action::Assign)),
                     ("/", "search", Some(Action::Search)),
-                    ("1-6", "status", None),
+                    ("1-5", "status", None),
                     ("t", "target", Some(Action::Target)),
                     ("m", "mine", Some(Action::Mine)),
                     ("tab", next, Some(Action::StepView(1))),
@@ -616,7 +590,7 @@ impl App {
 
     pub(super) fn help(&mut self, frame: &mut Frame, area: Rect) {
         let p = self.palette;
-        const KEYS: [(&str, &str); 21] = [
+        const KEYS: [(&str, &str); 20] = [
             ("j k ↑ ↓", "Move the selection"),
             ("g G", "First and last"),
             ("enter", "Open or close details"),
@@ -624,7 +598,6 @@ impl App {
             ("esc", "Close; then clear search, filters"),
             ("PgUp PgDn", "Scroll details"),
             ("1 to 5", "Show one status"),
-            ("6", "Show what needs reading"),
             ("0", "Show all"),
             ("m", "Only pull requests involving you"),
             ("t", "Next target branch"),
@@ -632,7 +605,7 @@ impl App {
             ("p", "Preview the pull request, rendered"),
             ("o", "Open in the browser"),
             ("y", "Copy the link"),
-            ("n", "Note and verdict"),
+            ("n", "Note"),
             ("a", "Assign yourself, after a yes"),
             ("i", "Go to the issue it will close"),
             ("r", "Read GitHub again"),

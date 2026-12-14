@@ -8,22 +8,19 @@ use ratatui::style::Color;
 
 use crate::config::Theme;
 use crate::plugins::Hue;
-use crate::records::Verdict;
 use crate::rules::{IssueStatus, Status};
 
-/// The glyph of "needs reading": half read.
-pub const READING_GLYPH: &str = "◐";
 /// The glyph of a quiet issue: a clock. Not `◌`, which means checks are running.
 pub const QUIET_GLYPH: &str = "◷";
 
-/// True for the glyph of a status, "needs reading" or "quiet". A plugin's mark may not be
-/// one, so that a mark is never taken for a status.
+/// True for the glyph of a status or of "quiet". A plugin's mark may not be one, so that a
+/// mark is never taken for a status.
 pub fn is_status_glyph(c: char) -> bool {
     Status::ALL
         .into_iter()
         .map(glyph)
         .chain(IssueStatus::ALL.into_iter().map(issue_glyph))
-        .chain([READING_GLYPH, QUIET_GLYPH])
+        .chain([QUIET_GLYPH])
         .any(|glyph| glyph.chars().eq([c]))
 }
 
@@ -39,7 +36,7 @@ fn same_move(status: IssueStatus) -> Status {
         IssueStatus::New => Status::NotReviewed,
         IssueStatus::Assigned => Status::ReviewRequested,
         IssueStatus::Answered => Status::ChangesRequested,
-        IssueStatus::NeedsReply => Status::ReviewAddressed,
+        IssueStatus::NeedsReply => Status::AuthorResponded,
         IssueStatus::FixOpen => Status::Reviewed,
     }
 }
@@ -50,7 +47,7 @@ pub fn glyph(status: Status) -> &'static str {
         Status::NotReviewed => "○",
         Status::ReviewRequested => "●",
         Status::ChangesRequested => "▲",
-        Status::ReviewAddressed => "◆",
+        Status::AuthorResponded => "◆",
         Status::Reviewed => "✓",
     }
 }
@@ -142,21 +139,13 @@ impl Palette {
             Status::NotReviewed => self.overlay2,
             Status::ReviewRequested => self.blue,
             Status::ChangesRequested => self.peach,
-            Status::ReviewAddressed => self.mauve,
+            Status::AuthorResponded => self.mauve,
             Status::Reviewed => self.green,
         }
     }
 
     pub fn issue_status(&self, status: IssueStatus) -> Color {
         self.status(same_move(status))
-    }
-
-    pub fn verdict(&self, verdict: Verdict) -> Color {
-        match verdict {
-            Verdict::Nothing => self.green,
-            Verdict::Something => self.peach,
-            Verdict::Blocking => self.red,
-        }
     }
 
     /// The color a plugin's mark asks for by name.
@@ -258,7 +247,6 @@ mod tests {
             }
             assert!(is_status_glyph(glyph(a).chars().next().unwrap()));
         }
-        assert!(is_status_glyph('◐'));
         assert!(is_status_glyph('◷'));
         assert!(!is_status_glyph('»'));
         assert!(

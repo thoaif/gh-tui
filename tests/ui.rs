@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use gh_tui::config::Config;
 use gh_tui::github;
 use gh_tui::plugins;
-use gh_tui::records::{Records, Verdict};
+use gh_tui::records::Records;
 use gh_tui::ui::App;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -161,20 +161,19 @@ impl Drop for Screen {
 }
 
 #[test]
-fn a_wide_screen_shows_six_tiles_every_column_and_details_beside_the_list() {
+fn a_wide_screen_shows_five_tiles_every_column_and_details_beside_the_list() {
     let mut screen = Screen::new("wide", 180, 40);
     for tile in [
         "Not Reviewed",
         "Review Requested",
         "Changes Requested",
-        "Review Addressed",
+        "Author Responded",
         "Reviewed",
-        "Needs Reading",
     ] {
         assert!(screen.has(tile), "{tile}");
     }
     for heading in [
-        "Reading",
+        "Notes",
         "Author",
         "Target",
         "Reviewed by",
@@ -195,9 +194,8 @@ fn a_wide_screen_shows_six_tiles_every_column_and_details_beside_the_list() {
 #[test]
 fn a_narrow_screen_folds_the_tiles_and_covers_the_list_with_details() {
     let mut screen = Screen::new("narrow", 80, 24);
-    assert!(!screen.has("Needs Reading"));
-    assert!(screen.has("○ 4"), "{}", screen.text());
-    assert!(screen.has("◐ 4"), "four need reading");
+    assert!(screen.has("○ 4 Not reviewed"), "{}", screen.text());
+    assert!(screen.has("◆ 2 Responded"));
     screen.press(KeyCode::Enter);
     assert!(screen.has(" Details "));
     assert!(!screen.has(" Pull requests "), "{}", screen.text());
@@ -262,8 +260,10 @@ fn a_note_written_in_the_popup_is_saved_to_the_records_file() {
     screen.keys("jjj");
     screen.keys("n");
     assert!(screen.has(" Note on #104 "), "{}", screen.text());
-    screen.press(KeyCode::Right);
-    screen.press(KeyCode::Tab);
+    assert!(
+        screen.has("ctrl+s save   esc drop"),
+        "the note has the keys"
+    );
     screen.keys("Fixed.");
     screen.send(Event::Key(KeyEvent::new(
         KeyCode::Char('s'),
@@ -271,12 +271,10 @@ fn a_note_written_in_the_popup_is_saved_to_the_records_file() {
     )));
     assert!(screen.has("Saved the note on #104"), "{}", screen.text());
     let records = Records::load(&screen.records).unwrap();
-    let record = &records.records[&104];
-    assert_eq!(
-        (record.verdict, record.note.as_str()),
-        (Some(Verdict::Nothing), "Fixed.")
-    );
-    assert!(screen.has("Nothing outstanding"), "the details show it");
+    assert_eq!(records.records[&104].note, "Fixed.");
+    assert!(screen.has("Notes ─"), "{}", screen.text());
+    assert!(screen.has("Fixed."), "the details show it");
+    assert!(screen.has("noted"), "and the Notes column");
 }
 
 #[test]
@@ -666,13 +664,12 @@ fn issue_details_give_the_evidence_and_the_latest_comment() {
 }
 
 #[test]
-fn a_note_on_an_issue_has_no_verdict_and_shows_as_noted() {
+fn a_note_on_an_issue_shows_as_noted() {
     let mut screen = Screen::new("issue-note", 132, 36);
     issues(&mut screen);
     screen.keys("jjjjj");
     screen.keys("n");
     assert!(screen.has(" Note on issue #88 "), "{}", screen.text());
-    assert!(!screen.has("What is still outstanding?"));
     assert!(screen.has("Reads the issue and its 2 comments. A new one makes it stale."));
     screen.keys("Waiting on #108.");
     screen.send(Event::Key(KeyEvent::new(
@@ -682,10 +679,7 @@ fn a_note_on_an_issue_has_no_verdict_and_shows_as_noted() {
     assert!(screen.has("Saved the note on #88"), "{}", screen.text());
     let records = Records::load(&screen.records).unwrap();
     let record = &records.records[&88];
-    assert_eq!(
-        (record.verdict, record.note.as_str()),
-        (None, "Waiting on #108.")
-    );
+    assert_eq!(record.note, "Waiting on #108.");
     assert!(record.basis.starts_with("issue."));
     screen.press(KeyCode::PageDown);
     assert!(screen.has("Waiting on #108."), "the details end with it");
@@ -819,7 +813,7 @@ fn p_previews_a_pull_request_with_its_reviews_and_threads() {
     screen.keys("jjjp");
     assert!(screen.has(" Pull request #104 "), "{}", screen.text());
     assert!(screen.has("#104  ann opened 9 d ago  ·  feature/104 → main  ·  +118 −12 in 3 files"));
-    assert!(screen.has("◆ Review Addressed   ✓ checks passing   ◐ needs reading"));
+    assert!(screen.has("◆ Author Responded   ✓ checks passing"));
     assert!(screen.has("On the bench this saves about 3.2 ms per fix."));
     assert!(screen.has("↑ ann pushed 2 commits · 9 d ago  2222222 Reuse frames"));
     assert!(screen.has("bob · team · ▲ changes requested · 4 d ago ─"));
@@ -908,9 +902,6 @@ fn a_note_written_in_a_pull_requests_preview_ends_it() {
     screen.keys("jjjp");
     screen.keys("n");
     assert!(screen.has(" Note on #104 "), "{}", screen.text());
-    screen.press(KeyCode::Right);
-    screen.press(KeyCode::Right);
-    screen.press(KeyCode::Tab);
     screen.keys("The key still ignores gain.");
     screen.send(Event::Key(KeyEvent::new(
         KeyCode::Char('s'),
@@ -918,13 +909,12 @@ fn a_note_written_in_a_pull_requests_preview_ends_it() {
     )));
     assert!(screen.has(" Pull request #104 "), "the preview stays open");
     assert!(
-        screen.has("· some points open"),
+        screen.has("▌ Note by ann"),
         "the note is on the page now: {}",
         screen.text()
     );
     assert!(screen.has("▌ The key still ignores gain."));
     assert!(screen.has("▌ Nothing has changed since."));
-    assert!(!screen.has("◐ needs reading"), "a verdict reads it");
     let text = screen.text();
     assert!(
         text.find("Nothing has changed since.") > text.find("Codecov Report"),
@@ -939,7 +929,6 @@ fn a_stale_note_sits_where_it_was_written_and_what_came_since_is_new() {
         104,
         gh_tui::records::Record {
             note: "Waiting for a bound on the cache.".to_owned(),
-            verdict: Some(Verdict::Blocking),
             by: "ann".to_owned(),
             at: "2026-12-03T12:00:00Z".parse().unwrap(),
             // The second commit, and bob's review on 3 Dec at 09:30.
@@ -948,7 +937,7 @@ fn a_stale_note_sits_where_it_was_written_and_what_came_since_is_new() {
     );
     let mut screen = Screen::with_records("pull-preview-stale", 132, 80, &records);
     screen.keys("jjjp");
-    assert!(screen.has("· blocking point open"), "{}", screen.text());
+    assert!(screen.has("▌ Note by ann"), "{}", screen.text());
     assert!(screen.has("▌ Waiting for a bound on the cache."));
     assert!(screen.has("▌ Stale: what came after it is below."));
     let text = screen.text();
