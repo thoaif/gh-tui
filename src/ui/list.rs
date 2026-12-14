@@ -11,19 +11,21 @@ use ratatui::widgets::{
 
 use super::text::{fit, pad, spans_width, width};
 use super::theme::Palette;
-use super::{App, Hit, ago, theme};
+use super::{App, GUTTER, Hit, ago, unread_dot};
 use crate::model::ReviewState;
 use crate::records::Standing;
 use crate::rules::Row;
 
 /// Columns between two columns.
 const SPACING: usize = 2;
-/// The columns of the selection mark.
-const MARK: usize = 2;
+/// The columns of the selection mark and the unread dot.
+const MARK: usize = 3;
 /// The width of the Notes column when it says only `noted` or `stale`.
 pub(super) const NOTES: usize = 5;
 /// The width of the Notes column when the start of the note follows.
 pub(super) const NOTES_WIDE: usize = 32;
+/// The width of the Status column: the longest name, Changes Requested.
+const STATUS: usize = 17;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Column {
@@ -89,10 +91,10 @@ fn columns(rows: &[&Row], room: usize, plugins: usize) -> Vec<(Column, usize)> {
     let target = widest(&|row| width(&row.pr.base), 6, 20);
     let mut picked = vec![
         (Column::Number, number),
-        (Column::Status, 19),
+        (Column::Status, STATUS),
         (Column::Updated, 7),
     ];
-    let mut used = number + 19 + 7 + 3 * SPACING + plugins * (1 + SPACING);
+    let mut used = number + STATUS + 7 + 3 * SPACING + plugins * (1 + SPACING);
     for (column, size, title_keeps) in [
         (Column::Notes, NOTES, 24),
         (Column::Target, target, 24),
@@ -196,7 +198,7 @@ impl App {
         )
         .header(header)
         .column_spacing(SPACING as u16)
-        .highlight_symbol(Text::from(Span::styled("▌ ", p.lavender)))
+        .highlight_symbol(Text::from(Span::styled(GUTTER, p.lavender)))
         .highlight_spacing(HighlightSpacing::Always)
         .row_highlight_style(Style::new().bg(p.surface0))
         .block(block);
@@ -215,6 +217,9 @@ impl App {
                 },
                 Hit::Row(*number),
             );
+            if self.records.is_unread(*number) {
+                unread_dot(frame, inner, y, p.blue);
+            }
         }
         if numbers.len() > body {
             let mut state = ScrollbarState::new(numbers.len().saturating_sub(body))
@@ -244,13 +249,7 @@ impl App {
         match column {
             Column::Number => vec![Span::styled(pr.number.to_string(), p.overlay1)],
             Column::Title => self.title_spans(&pr.title, selected),
-            Column::Status => vec![
-                Span::styled(
-                    format!("{} ", theme::glyph(row.status)),
-                    p.status(row.status),
-                ),
-                Span::styled(row.status.name(), p.status(row.status)),
-            ],
+            Column::Status => vec![Span::styled(row.status.name(), p.status(row.status))],
             Column::Notes => notes_spans(self.records.standing(pr), size, &p),
             Column::Author => {
                 let color = if pr.author == self.viewer {

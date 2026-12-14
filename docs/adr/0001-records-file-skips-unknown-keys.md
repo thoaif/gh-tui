@@ -8,3 +8,7 @@ leaves the unknown keys out the next time it writes the file. The cost is that a
 gh-tui running beside a newer one, such as an old `note` command next to a new TUI, drops
 the newer keys when it writes. The test
 `a_key_this_version_does_not_know_loads_and_is_dropped_on_write` keeps this behaviour.
+
+The `inbox` map is such a key. An older gh-tui drops it, and the next read starts it again
+with everything read, so only what was unread is lost. Its `seen` and `was` hold JSON
+values by field name, so a file in which a later version keeps more fields still loads.

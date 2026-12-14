@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use super::text::{fit, truncate, wrap};
-use super::{Action, App, Hit, day, put_line, theme};
+use super::{Action, App, Hit, day, put_line};
 use crate::model::Checks;
 use crate::rules::{Row, Status};
 
@@ -169,7 +169,7 @@ impl App {
         lines.push(Line::default());
         let color = p.status(row.status);
         lines.push(Line::styled(
-            format!("{} {}", theme::glyph(row.status), row.status.name()),
+            row.status.name(),
             Style::new().fg(color).bold(),
         ));
         para(&mut lines, row.status.meaning(), Style::new().fg(p.text));

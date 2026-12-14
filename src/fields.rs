@@ -1,0 +1,694 @@
+//! Fields: what a column, a filter, a sort key or a tile count reads from an item. A field
+//! has a key, a name, a type, and a way to get its value from an item. The [`Registry`]
+//! holds the built-in fields, which cover every column of the two tables, and one field
+//! for the marks of each plugin. Nothing here draws.
+
+use std::collections::BTreeMap;
+
+use jiff::Timestamp;
+
+use crate::plugins::Shown;
+use crate::records::{Records, Standing};
+use crate::rules::{IssueRow, IssueStatus, Row, Status};
+
+const PLUGIN: &str = "plugin.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Pr,
+    Issue,
+    /// An issue with the pull requests that close it. No item is a unit yet.
+    Unit,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Item<'a> {
+    Pr(&'a Row),
+    Issue(&'a IssueRow),
+}
+
+impl<'a> Item<'a> {
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::Pr(_) => Kind::Pr,
+            Self::Issue(_) => Kind::Issue,
+        }
+    }
+
+    /// GitHub numbers pull requests and issues from one sequence, so the number names the
+    /// item.
+    pub fn number(self) -> u64 {
+        match self {
+            Self::Pr(row) => row.pr.number,
+            Self::Issue(row) => row.issue.number,
+        }
+    }
+
+    pub fn pr(self) -> Option<&'a Row> {
+        match self {
+            Self::Pr(row) => Some(row),
+            Self::Issue(_) => None,
+        }
+    }
+
+    pub fn issue(self) -> Option<&'a IssueRow> {
+        match self {
+            Self::Issue(row) => Some(row),
+            Self::Pr(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    Text(String),
+    /// Logins. A review request can name a team too.
+    People(Vec<String>),
+    /// The id of one of the field's options.
+    Select(String),
+    Tags(Vec<String>),
+    /// A number, or a place on a scale.
+    Number(i64),
+    Time(Timestamp),
+    YesNo(bool),
+    /// Pull requests or issues, by number.
+    Refs(Vec<u64>),
+}
+
+impl Value {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Text(text) | Self::Select(text) => text.is_empty(),
+            Self::People(list) | Self::Tags(list) => list.is_empty(),
+            Self::Refs(numbers) => numbers.is_empty(),
+            Self::Number(_) | Self::Time(_) | Self::YesNo(_) => false,
+        }
+    }
+}
+
+/// What the values of a field are, which decides how a filter compares them and how a
+/// column draws them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Type {
+    Text,
+    People,
+    Select(Vec<Choice>),
+    Tags,
+    /// A whole number from `min` to `max`, held as a [`Value::Number`].
+    Scale {
+        min: i64,
+        max: i64,
+    },
+    Number,
+    Time,
+    YesNo,
+    Refs,
+}
+
+impl Type {
+    /// What a config and a message call it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::People => "people",
+            Self::Select(_) => "select",
+            Self::Tags => "tags",
+            Self::Scale { .. } => "scale",
+            Self::Number => "number",
+            Self::Time => "time",
+            Self::YesNo => "yes/no",
+            Self::Refs => "refs",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// What a filter writes, such as `changes_requested`.
+    pub id: String,
+    /// What the table prints, such as `Changes Requested`.
+    pub name: String,
+}
+
+/// What some fields read besides the item, and what a filter needs to compare values.
+#[derive(Clone, Debug)]
+pub struct Context<'a> {
+    /// The login gh-tui is signed in as, whom `@me` means.
+    pub viewer: &'a str,
+    /// The time that ages, and times such as `<7d`, count back from.
+    pub now: Timestamp,
+    pub records: &'a Records,
+    /// What each plugin shows for each pull request, by plugin name.
+    pub marks: Vec<(&'a str, &'a BTreeMap<u64, Shown>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Field {
+    /// What filters, columns and sort keys call it, such as `reviewed_by`.
+    pub key: String,
+    pub aliases: &'static [&'static str],
+    /// The heading of its column, such as `Reviewed by`.
+    pub name: String,
+    pub ty: Type,
+    /// The kind of item it is on, or `None` when every kind has it.
+    pub only: Option<Kind>,
+    source: Source,
+}
+
+#[derive(Clone, Debug)]
+enum Source {
+    Builtin(fn(Item, &Context) -> Option<Value>),
+    Mark(String),
+}
+
+impl Field {
+    /// Its value on `item`, or `None` when it has none: the field is not on that kind of
+    /// item, the item has no value for it, or the value is empty text or an empty list.
+    pub fn value(&self, item: Item, cx: &Context) -> Option<Value> {
+        let value = match &self.source {
+            Source::Builtin(get) => get(item, cx),
+            Source::Mark(plugin) => mark(plugin, item, cx),
+        }?;
+        (!value.is_empty()).then_some(value)
+    }
+
+    pub fn plugin(&self) -> Option<&str> {
+        match &self.source {
+            Source::Mark(plugin) => Some(plugin),
+            Source::Builtin(_) => None,
+        }
+    }
+
+    fn is_named(&self, key: &str) -> bool {
+        self.key.eq_ignore_ascii_case(key)
+            || self
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(key))
+    }
+
+    fn also_named(mut self, aliases: &'static [&'static str]) -> Self {
+        self.aliases = aliases;
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Registry {
+    fields: Vec<Field>,
+}
+
+impl Registry {
+    /// The built-in fields, and a field for the marks of each of `plugins`, given by its
+    /// name and its heading. A plugin's field is `plugin.` and its name.
+    pub fn new<'p>(plugins: impl IntoIterator<Item = (&'p str, char)>) -> Self {
+        let mut fields = builtin();
+        fields.extend(plugins.into_iter().map(|(name, heading)| Field {
+            key: format!("{PLUGIN}{name}"),
+            aliases: &[],
+            name: heading.to_string(),
+            ty: Type::Text,
+            only: Some(Kind::Pr),
+            source: Source::Mark(name.to_owned()),
+        }));
+        Self { fields }
+    }
+
+    /// The field that `key`, or one of its aliases, names, ignoring case.
+    pub fn get(&self, key: &str) -> Option<&Field> {
+        self.fields.iter().find(|field| field.is_named(key))
+    }
+
+    /// Every field: the built-in ones, then the plugins' in their order.
+    pub fn fields(&self) -> &[Field] {
+        &self.fields
+    }
+}
+
+fn field(
+    key: &str,
+    name: &str,
+    ty: Type,
+    only: Option<Kind>,
+    get: fn(Item, &Context) -> Option<Value>,
+) -> Field {
+    Field {
+        key: key.to_owned(),
+        aliases: &[],
+        name: name.to_owned(),
+        ty,
+        only,
+        source: Source::Builtin(get),
+    }
+}
+
+/// One field for each column of the two tables, and one for each other fact those columns
+/// draw: `note` is the text the Notes column starts with, `depends_on` colors the target,
+/// and `quiet` marks the age of an issue. The aliases are the singulars a GitHub search
+/// writes, as in `label:bug`, and `fix`, the name of the Fix column.
+fn builtin() -> Vec<Field> {
+    vec![
+        field("number", "#", Type::Number, None, |item, _| {
+            i64::try_from(item.number()).ok().map(Value::Number)
+        }),
+        field("title", "Title", Type::Text, None, |item, _| {
+            Some(Value::Text(match item {
+                Item::Pr(row) => row.pr.title.clone(),
+                Item::Issue(row) => row.issue.title.clone(),
+            }))
+        }),
+        field(
+            "status",
+            "Status",
+            Type::Select(statuses()),
+            None,
+            |item, _| {
+                let id = match item {
+                    Item::Pr(row) => status_id(row.status),
+                    Item::Issue(row) => issue_status_id(row.status),
+                };
+                Some(Value::Select(id.to_owned()))
+            },
+        ),
+        field("notes", "Notes", Type::Select(notes()), None, |item, cx| {
+            let word = if standing(item, cx)?.is_stale() {
+                "stale"
+            } else {
+                "noted"
+            };
+            Some(Value::Select(word.to_owned()))
+        }),
+        field("note", "Note", Type::Text, None, |item, cx| {
+            Some(Value::Text(standing(item, cx)?.record().note.clone()))
+        }),
+        field("author", "Author", Type::People, None, |item, _| {
+            let author = match item {
+                Item::Pr(row) => &row.pr.author,
+                Item::Issue(row) => &row.issue.author,
+            };
+            Some(Value::People(vec![author.clone()]))
+        }),
+        field("base", "Target", Type::Text, Some(Kind::Pr), |item, _| {
+            Some(Value::Text(item.pr()?.pr.base.clone()))
+        }),
+        field(
+            "depends_on",
+            "Depends on",
+            Type::Refs,
+            Some(Kind::Pr),
+            |item, _| Some(Value::Refs(vec![item.pr()?.depends_on?])),
+        ),
+        field(
+            "reviewed_by",
+            "Reviewed by",
+            Type::People,
+            Some(Kind::Pr),
+            |item, _| {
+                let standing = &item.pr()?.standing;
+                Some(Value::People(
+                    standing.iter().map(|(login, _)| login.clone()).collect(),
+                ))
+            },
+        ),
+        field(
+            "requested",
+            "Requested",
+            Type::People,
+            Some(Kind::Pr),
+            |item, _| Some(Value::People(item.pr()?.pr.requested.clone())),
+        ),
+        field("assignees", "Assignees", Type::People, None, |item, _| {
+            Some(Value::People(match item {
+                Item::Pr(row) => row.pr.assignees.clone(),
+                Item::Issue(row) => row.issue.assignees.clone(),
+            }))
+        })
+        .also_named(&["assignee"]),
+        field("labels", "Labels", Type::Tags, None, |item, _| {
+            Some(Value::Tags(match item {
+                Item::Pr(row) => row.pr.labels.clone(),
+                Item::Issue(row) => row.issue.labels.clone(),
+            }))
+        })
+        .also_named(&["label"]),
+        field("fixes", "Fix", Type::Refs, Some(Kind::Issue), |item, _| {
+            Some(Value::Refs(item.issue()?.issue.fixes.clone()))
+        })
+        .also_named(&["fix"]),
+        field(
+            "comments",
+            "Comments",
+            Type::Number,
+            Some(Kind::Issue),
+            |item, _| Some(Value::Number(item.issue()?.issue.comment_count.into())),
+        ),
+        field("updated", "Updated", Type::Time, None, |item, _| {
+            Some(Value::Time(match item {
+                Item::Pr(row) => row.pr.updated_at,
+                Item::Issue(row) => row.issue.updated_at,
+            }))
+        }),
+        field(
+            "quiet",
+            "Quiet",
+            Type::YesNo,
+            Some(Kind::Issue),
+            |item, _| Some(Value::YesNo(item.issue()?.quiet)),
+        ),
+    ]
+}
+
+fn standing<'c>(item: Item, cx: &Context<'c>) -> Option<Standing<'c>> {
+    match item {
+        Item::Pr(row) => cx.records.standing(&row.pr),
+        Item::Issue(row) => cx.records.issue_standing(&row.issue),
+    }
+}
+
+fn mark(plugin: &str, item: Item, cx: &Context) -> Option<Value> {
+    let (_, shown) = cx.marks.iter().find(|(name, _)| *name == plugin)?;
+    let mark = shown.get(&item.pr()?.pr.number)?.mark?;
+    Some(Value::Text(mark.to_string()))
+}
+
+fn statuses() -> Vec<Choice> {
+    let prs = Status::ALL.map(|status| (status_id(status), status.name()));
+    let issues = IssueStatus::ALL.map(|status| (issue_status_id(status), status.name()));
+    prs.into_iter().chain(issues).map(choice).collect()
+}
+
+fn notes() -> Vec<Choice> {
+    [("noted", "noted"), ("stale", "stale")]
+        .into_iter()
+        .map(choice)
+        .collect()
+}
+
+fn choice((id, name): (&str, &str)) -> Choice {
+    Choice {
+        id: id.to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+fn status_id(status: Status) -> &'static str {
+    match status {
+        Status::NotReviewed => "not_reviewed",
+        Status::ReviewRequested => "review_requested",
+        Status::ChangesRequested => "changes_requested",
+        Status::AuthorResponded => "author_responded",
+        Status::Reviewed => "reviewed",
+    }
+}
+
+fn issue_status_id(status: IssueStatus) -> &'static str {
+    match status {
+        IssueStatus::New => "new",
+        IssueStatus::Assigned => "assigned",
+        IssueStatus::Answered => "answered",
+        IssueStatus::NeedsReply => "needs_reply",
+        IssueStatus::FixOpen => "fix_open",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Issue, Pr, ReviewState, Threads};
+    use crate::records::{Record, basis, issue_basis};
+
+    fn at(day: i8) -> Timestamp {
+        format!("2026-12-{day:02}T12:00:00Z").parse().unwrap()
+    }
+
+    fn pr_row() -> Row {
+        Row {
+            pr: Pr {
+                number: 7,
+                title: "Fix the login".into(),
+                url: String::new(),
+                author: "ann".into(),
+                base: "feature".into(),
+                head: "fix-login".into(),
+                head_oid: "0123456789abcdef".into(),
+                is_draft: false,
+                is_fork: false,
+                updated_at: at(3),
+                decision: None,
+                labels: vec!["ui".into()],
+                assignees: vec!["cat".into()],
+                requested: vec!["bob".into()],
+                reviews: Vec::new(),
+                pushed_at: None,
+                checks: None,
+                comments: Vec::new(),
+                threads: Threads::default(),
+                closes: Vec::new(),
+            },
+            status: Status::ChangesRequested,
+            standing: vec![
+                ("dan".into(), ReviewState::ChangesRequested),
+                ("eve".into(), ReviewState::Approved),
+            ],
+            changes_asked: None,
+            depends_on: Some(5),
+        }
+    }
+
+    fn issue_row() -> IssueRow {
+        IssueRow {
+            issue: Issue {
+                number: 9,
+                title: "Login fails".into(),
+                url: String::new(),
+                author: "ann".into(),
+                author_on_team: false,
+                created_at: at(1),
+                updated_at: at(2),
+                milestone: None,
+                labels: vec!["bug".into(), "ui".into()],
+                assignees: Vec::new(),
+                thumbs_up: 0,
+                comment_count: 4,
+                comments: Vec::new(),
+                latest: None,
+                fixes: vec![7, 8],
+            },
+            status: IssueStatus::FixOpen,
+            quiet: true,
+        }
+    }
+
+    fn record(note: &str, basis: String) -> Record {
+        Record {
+            note: note.into(),
+            by: "me".into(),
+            at: at(4),
+            basis,
+        }
+    }
+
+    fn context<'a>(records: &'a Records, marks: &'a BTreeMap<u64, Shown>) -> Context<'a> {
+        Context {
+            viewer: "me",
+            now: at(10),
+            records,
+            marks: vec![("ci", marks)],
+        }
+    }
+
+    fn people(logins: &[&str]) -> Option<Value> {
+        Some(Value::People(
+            logins.iter().map(|&s| s.to_owned()).collect(),
+        ))
+    }
+
+    fn text(text: &str) -> Option<Value> {
+        Some(Value::Text(text.to_owned()))
+    }
+
+    fn select(id: &str) -> Option<Value> {
+        Some(Value::Select(id.to_owned()))
+    }
+
+    #[test]
+    fn every_column_of_both_tables_has_a_field_on_its_kind() {
+        let registry = Registry::new([]);
+        let prs = [
+            "number",
+            "title",
+            "status",
+            "notes",
+            "author",
+            "base",
+            "reviewed_by",
+            "requested",
+            "assignees",
+            "updated",
+        ];
+        let issues = [
+            "number",
+            "title",
+            "status",
+            "fixes",
+            "labels",
+            "notes",
+            "author",
+            "assignees",
+            "comments",
+            "updated",
+        ];
+        for (kind, keys) in [(Kind::Pr, prs), (Kind::Issue, issues)] {
+            for key in keys {
+                let field = registry.get(key).unwrap_or_else(|| panic!("no {key}"));
+                assert!(field.only.is_none_or(|only| only == kind), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pull_request_gives_what_its_row_shows() {
+        let row = pr_row();
+        let mut records = Records::default();
+        records
+            .records
+            .insert(7, record("Reads well", basis(&row.pr)));
+        let marks = BTreeMap::from([(
+            7,
+            Shown {
+                mark: Some('✓'),
+                ..Shown::default()
+            },
+        )]);
+        let registry = Registry::new([("ci", 'c')]);
+        let cx = context(&records, &marks);
+        let value = |key: &str| registry.get(key).unwrap().value(Item::Pr(&row), &cx);
+        assert_eq!(value("number"), Some(Value::Number(7)));
+        assert_eq!(value("title"), text("Fix the login"));
+        assert_eq!(value("status"), select("changes_requested"));
+        assert_eq!(value("notes"), select("noted"));
+        assert_eq!(value("note"), text("Reads well"));
+        assert_eq!(value("author"), people(&["ann"]));
+        assert_eq!(value("base"), text("feature"));
+        assert_eq!(value("depends_on"), Some(Value::Refs(vec![5])));
+        assert_eq!(value("reviewed_by"), people(&["dan", "eve"]));
+        assert_eq!(value("requested"), people(&["bob"]));
+        assert_eq!(value("assignees"), people(&["cat"]));
+        assert_eq!(value("labels"), Some(Value::Tags(vec!["ui".into()])));
+        assert_eq!(value("updated"), Some(Value::Time(at(3))));
+        assert_eq!(value("plugin.ci"), text("✓"));
+        for key in ["fixes", "comments", "quiet"] {
+            assert_eq!(value(key), None, "{key} is on issues");
+        }
+    }
+
+    #[test]
+    fn an_issue_gives_what_its_row_shows() {
+        let row = issue_row();
+        let mut records = Records::default();
+        let older = format!("{}0", issue_basis(&row.issue));
+        records.records.insert(9, record("Asked for steps", older));
+        let marks = BTreeMap::new();
+        let registry = Registry::new([("ci", 'c')]);
+        let cx = context(&records, &marks);
+        let value = |key: &str| registry.get(key).unwrap().value(Item::Issue(&row), &cx);
+        assert_eq!(value("number"), Some(Value::Number(9)));
+        assert_eq!(value("title"), text("Login fails"));
+        assert_eq!(value("status"), select("fix_open"));
+        assert_eq!(value("notes"), select("stale"));
+        assert_eq!(value("note"), text("Asked for steps"));
+        assert_eq!(value("author"), people(&["ann"]));
+        let tags = Value::Tags(vec!["bug".into(), "ui".into()]);
+        assert_eq!(value("labels"), Some(tags));
+        assert_eq!(value("fixes"), Some(Value::Refs(vec![7, 8])));
+        assert_eq!(value("comments"), Some(Value::Number(4)));
+        assert_eq!(value("updated"), Some(Value::Time(at(2))));
+        assert_eq!(value("quiet"), Some(Value::YesNo(true)));
+        for key in [
+            "base",
+            "depends_on",
+            "reviewed_by",
+            "requested",
+            "plugin.ci",
+        ] {
+            assert_eq!(value(key), None, "{key} is on pull requests");
+        }
+    }
+
+    #[test]
+    fn empty_text_and_empty_lists_are_no_value() {
+        let mut row = pr_row();
+        row.pr.assignees.clear();
+        row.depends_on = None;
+        let mut records = Records::default();
+        records.records.insert(7, record("", basis(&row.pr)));
+        let marks = BTreeMap::new();
+        let registry = Registry::new([("ci", 'c')]);
+        let cx = context(&records, &marks);
+        let value = |key: &str| registry.get(key).unwrap().value(Item::Pr(&row), &cx);
+        assert_eq!(value("assignees"), None);
+        assert_eq!(value("depends_on"), None);
+        assert_eq!(value("note"), None, "a note with no text");
+        assert_eq!(value("notes"), select("noted"));
+        assert_eq!(value("plugin.ci"), None, "the plugin showed nothing");
+    }
+
+    #[test]
+    fn a_field_is_found_by_an_alias_and_in_any_case() {
+        let registry = Registry::new([("ci", 'c')]);
+        let key = |name: &str| registry.get(name).map(|field| field.key.as_str());
+        assert_eq!(key("label"), Some("labels"));
+        assert_eq!(key("Assignee"), Some("assignees"));
+        assert_eq!(key("fix"), Some("fixes"));
+        assert_eq!(key("REVIEWED_BY"), Some("reviewed_by"));
+        assert_eq!(key("plugin.ci"), Some("plugin.ci"));
+        assert_eq!(key("ci"), None, "a plugin's field has the prefix");
+        assert_eq!(key("reviewed-by"), None);
+        let ci = registry.get("plugin.ci").unwrap();
+        assert_eq!((ci.plugin(), ci.name.as_str()), (Some("ci"), "c"));
+        assert_eq!(registry.get("status").unwrap().plugin(), None);
+    }
+
+    #[test]
+    fn no_two_fields_share_a_name() {
+        let registry = Registry::new([("ci", 'c'), ("lint", 'l')]);
+        let mut names: Vec<String> = registry
+            .fields()
+            .iter()
+            .flat_map(|field| {
+                std::iter::once(field.key.clone())
+                    .chain(field.aliases.iter().map(|&alias| String::from(alias)))
+            })
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        let count = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), count);
+    }
+
+    #[test]
+    fn the_status_options_are_the_ids_the_plan_gives() {
+        let registry = Registry::new([]);
+        let Type::Select(options) = &registry.get("status").unwrap().ty else {
+            panic!("status is a select field");
+        };
+        let ids: Vec<&str> = options.iter().map(|option| option.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "not_reviewed",
+                "review_requested",
+                "changes_requested",
+                "author_responded",
+                "reviewed",
+                "new",
+                "assigned",
+                "answered",
+                "needs_reply",
+                "fix_open",
+            ]
+        );
+        assert_eq!(options[3].name, "Author Responded");
+    }
+}

@@ -50,6 +50,31 @@ impl Status {
         }
     }
 
+    /// The name the records file keeps it by: `changes_requested`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::NotReviewed => "not_reviewed",
+            Self::ReviewRequested => "review_requested",
+            Self::ChangesRequested => "changes_requested",
+            Self::AuthorResponded => "author_responded",
+            Self::Reviewed => "reviewed",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|status| status.id() == id)
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::NotReviewed => "Not reviewed",
+            Self::ReviewRequested => "Requested",
+            Self::ChangesRequested => "Changes",
+            Self::AuthorResponded => "Responded",
+            Self::Reviewed => "Reviewed",
+        }
+    }
+
     pub fn meaning(self) -> &'static str {
         match self {
             Self::NotReviewed => "Nobody has reviewed it and no review is requested.",
@@ -257,9 +282,8 @@ fn node(number: u64, children: &HashMap<u64, Vec<u64>>) -> Node {
     }
 }
 
-/// Whose move an open issue waits for. Each borrows the glyph, color and number key of
-/// the pull request status that means the same move. In the order the tiles and the number
-/// keys use.
+/// Whose move an open issue waits for. Each borrows the color and number key of the pull
+/// request status that means the same move. In the order the tiles and the number keys use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum IssueStatus {
     New,
@@ -285,6 +309,31 @@ impl IssueStatus {
             Self::Answered => "Answered",
             Self::NeedsReply => "Needs Reply",
             Self::FixOpen => "Fix Open",
+        }
+    }
+
+    /// The name the records file keeps it by: `needs_reply`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Assigned => "assigned",
+            Self::Answered => "answered",
+            Self::NeedsReply => "needs_reply",
+            Self::FixOpen => "fix_open",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|status| status.id() == id)
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::New => "New",
+            Self::Assigned => "Assigned",
+            Self::Answered => "Answered",
+            Self::NeedsReply => "Reply",
+            Self::FixOpen => "Fix open",
         }
     }
 
@@ -666,6 +715,21 @@ mod tests {
         assert_eq!(
             (stacks[0].base.as_str(), &stacks[0].singles[..]),
             ("branch-1", &[2][..])
+        );
+    }
+
+    #[test]
+    fn every_status_comes_back_from_its_id() {
+        for status in Status::ALL {
+            assert_eq!(Status::from_id(status.id()), Some(status));
+        }
+        for status in IssueStatus::ALL {
+            assert_eq!(IssueStatus::from_id(status.id()), Some(status));
+        }
+        assert_eq!(
+            Status::from_id("Changes Requested"),
+            None,
+            "a name is not an id"
         );
     }
 }

@@ -4,16 +4,22 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use gh_tui::config::Config;
+use gh_tui::config::{Config, ReadWhen, Unread};
 use gh_tui::github;
+use gh_tui::model::{Issues, Snapshot};
 use gh_tui::plugins;
-use gh_tui::records::Records;
+use gh_tui::records::{Kind, Records};
 use gh_tui::ui::App;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::style::Color;
+
+/// Catppuccin Mocha's colors of Not Reviewed and of Author Responded.
+const OVERLAY2: Color = Color::Rgb(0x93, 0x99, 0xb2);
+const MAUVE: Color = Color::Rgb(0xcb, 0xa6, 0xf7);
 
 struct Screen {
     app: App,
@@ -24,6 +30,16 @@ struct Screen {
 /// The plugins in `tests/fixtures/plugins`.
 fn fixture_plugins() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugins")
+}
+
+fn fixture_pulls() -> Snapshot {
+    let now = "2026-12-08T09:00:00Z".parse().unwrap();
+    github::parse("acme/rocket", include_str!("fixtures/rocket.json"), now).unwrap()
+}
+
+fn fixture_issues() -> Issues {
+    let now = "2026-12-08T09:00:00Z".parse().unwrap();
+    github::parse_issues("acme/rocket", include_str!("fixtures/issues.json"), now).unwrap()
 }
 
 impl Screen {
@@ -38,11 +54,15 @@ impl Screen {
 
     /// A screen whose records file holds `records` from the start.
     fn with_records(name: &str, width: u16, height: u16, records: &Records) -> Self {
-        Self::build_with(name, width, height, None, Some(records))
+        Self::build_with(name, width, height, None, Some(records), &Config::default())
+    }
+
+    fn with_config(name: &str, width: u16, height: u16, config: &Config) -> Self {
+        Self::build_with(name, width, height, None, None, config)
     }
 
     fn build(name: &str, width: u16, height: u16, plugins: Option<&Path>) -> Self {
-        Self::build_with(name, width, height, plugins, None)
+        Self::build_with(name, width, height, plugins, None, &Config::default())
     }
 
     fn build_with(
@@ -51,6 +71,7 @@ impl Screen {
         height: u16,
         plugins: Option<&Path>,
         kept: Option<&Records>,
+        config: &Config,
     ) -> Self {
         let records =
             std::env::temp_dir().join(format!("gh-tui-ui-{name}-{}.json", std::process::id()));
@@ -59,23 +80,14 @@ impl Screen {
             Records::update(&records, |records| *records = kept.clone()).unwrap();
         }
         let now = "2026-12-08T09:00:00Z".parse().unwrap();
-        let pages = include_str!("fixtures/rocket.json");
-        let snapshot = github::parse("acme/rocket", pages, now).unwrap();
-        let issues =
-            github::parse_issues("acme/rocket", include_str!("fixtures/issues.json"), now).unwrap();
-        let mut app = App::new(
-            "acme/rocket".to_owned(),
-            &Config::default(),
-            records.clone(),
-        )
-        .unwrap();
+        let mut app = App::new("acme/rocket".to_owned(), config, records.clone()).unwrap();
         app.set_headless(now);
         if let Some(dir) = plugins {
             let (plugins, problems) = plugins::load(dir, &BTreeMap::new());
             app.use_plugins(plugins, problems);
         }
-        app.load(snapshot);
-        app.load_issues(issues);
+        app.load(fixture_pulls());
+        app.load_issues(fixture_issues());
         let thread =
             github::parse_thread("acme/rocket", 88, include_str!("fixtures/issue-88.json"))
                 .unwrap();
@@ -138,8 +150,42 @@ impl Screen {
         self.lines().join("\n")
     }
 
+    /// The numbers of the rows with the unread dot, which has a cell of its own after the
+    /// selection bar.
+    fn unread(&self) -> Vec<u64> {
+        self.lines()
+            .iter()
+            .filter_map(|line| {
+                let mut chars = line.chars().skip(2);
+                if chars.next() != Some('●') {
+                    return None;
+                }
+                let number: String = chars
+                    .skip_while(|c| !c.is_ascii_digit())
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                number.parse().ok()
+            })
+            .collect()
+    }
+
+    fn read(&mut self, snapshot: Snapshot) {
+        self.app.load(snapshot);
+        self.draw();
+    }
+
+    fn read_issues(&mut self, issues: Issues) {
+        self.app.load_issues(issues);
+        self.draw();
+    }
+
     fn has(&self, needle: &str) -> bool {
         self.text().contains(needle)
+    }
+
+    fn color(&self, needle: &str) -> Color {
+        let (x, y) = self.find(needle);
+        self.terminal.backend().buffer()[(x, y)].fg
     }
 
     /// Where `needle` first shows, as a column and a row.
@@ -194,8 +240,13 @@ fn a_wide_screen_shows_five_tiles_every_column_and_details_beside_the_list() {
 #[test]
 fn a_narrow_screen_folds_the_tiles_and_covers_the_list_with_details() {
     let mut screen = Screen::new("narrow", 80, 24);
-    assert!(screen.has("○ 4 Not reviewed"), "{}", screen.text());
-    assert!(screen.has("◆ 2 Responded"));
+    assert!(screen.has(" 4 Not reviewed "), "{}", screen.text());
+    assert!(screen.has(" 2 Responded "));
+    assert_eq!(
+        screen.color("2 Responded"),
+        MAUVE,
+        "in the color of Author Responded"
+    );
     screen.press(KeyCode::Enter);
     assert!(screen.has(" Details "));
     assert!(!screen.has(" Pull requests "), "{}", screen.text());
@@ -207,10 +258,11 @@ fn a_narrow_screen_folds_the_tiles_and_covers_the_list_with_details() {
 fn stacks_draw_the_fusion_chain_as_a_tree() {
     let mut screen = Screen::new("stacks", 132, 36);
     screen.press(KeyCode::Tab);
-    assert!(screen.has("✓ #107 Stage 1"), "{}", screen.text());
-    assert!(screen.has("├─○ #108"));
-    assert!(screen.has("│ └─● #109"));
-    assert!(screen.has("└─○ #110"));
+    assert!(screen.has("    #107 Stage 1"), "{}", screen.text());
+    assert!(screen.has("├─#108"));
+    assert!(screen.has("│ └─#109"));
+    assert!(screen.has("└─#110"));
+    assert!(screen.has("Review Requested"), "the status by name");
     assert!(screen.has("release/1.x"));
     // j moves through the stacks in their order: 107 is first, then 108.
     screen.keys("gj");
@@ -423,7 +475,7 @@ fn a_plugin_marks_its_column_and_fills_a_row_of_the_details() {
     assert!(screen.has("102  !  Retry telemetry"));
     assert!(screen.has("103     Split the guidance loop"), "no mark");
     assert!(
-        screen.has("p preview   n note   h fake   w fake   a assign   / search"),
+        screen.has("p preview   n note   h fake   w fake   a assign   u unread"),
         "the key bar has the plugin's key after the note's"
     );
     screen.press(KeyCode::Enter);
@@ -441,12 +493,12 @@ fn a_plugin_marks_its_column_and_fills_a_row_of_the_details() {
     );
     screen.press(KeyCode::Esc);
     screen.press(KeyCode::Tab);
-    assert!(
-        screen.has("○ » #101 Parse launch windows"),
-        "{}",
-        screen.text()
+    let marked = screen.find("» #101 Parse launch windows");
+    assert_eq!(
+        screen.find("#107 Stage 1").0,
+        marked.0 + 2,
+        "the numbers line up"
     );
-    assert!(screen.has("✓   #107 Stage 1"), "the numbers line up");
     screen.keys("?");
     assert!(screen.has("Poke the fake plugin"));
 }
@@ -483,6 +535,7 @@ fn a_plugin_that_takes_a_key_of_gh_tuis_loses_it_and_says_so() {
         folder.join("plugin.json"),
         r#"{"protocol": 1, "name": "clash", "run": ["true"], "keys": [
             {"key": "n", "action": "note", "help": "Not this one"},
+            {"key": "u", "action": "u", "help": "Nor this, which came later"},
             {"key": "x", "action": "x", "help": "This one"}]}"#,
     )
     .unwrap();
@@ -492,9 +545,31 @@ fn a_plugin_that_takes_a_key_of_gh_tuis_loses_it_and_says_so() {
         "{}",
         screen.text()
     );
+    assert!(screen.has("plugin clash: the key u is gh-tui's"));
     assert!(screen.has("x clash"));
     screen.keys("n");
     assert!(screen.has(" Note on #101 "), "n still writes a note");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_plugin_may_use_any_mark_one_cell_wide() {
+    let dir = std::env::temp_dir().join(format!("gh-tui-ui-marks-{}", std::process::id()));
+    let folder = dir.join("marks");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("plugin.json"),
+        r#"{"protocol": 1, "name": "marks", "heading": "M", "run": ["sh", "-c",
+            "cat >/dev/null; printf '{\"show\": {\"101\": {\"mark\": \"○\"}}}'"]}"#,
+    )
+    .unwrap();
+    let screen = Screen::with_plugins("plugin-marks", 132, 36, &dir);
+    assert!(
+        screen.has("101  ○  Parse launch windows"),
+        "{}",
+        screen.text()
+    );
+    assert!(!screen.has("plugin marks"), "no complaint");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -582,7 +657,7 @@ fn issues(screen: &mut Screen) {
 }
 
 #[test]
-fn the_issues_tab_borrows_the_pull_request_glyphs_for_the_same_move() {
+fn the_issues_tab_borrows_the_pull_request_colors_for_the_same_move() {
     let mut screen = Screen::new("issues", 132, 36);
     issues(&mut screen);
     for tile in [
@@ -595,15 +670,21 @@ fn the_issues_tab_borrows_the_pull_request_glyphs_for_the_same_move() {
     ] {
         assert!(screen.has(tile), "{tile}");
     }
-    assert!(screen.has("○ 4"), "{}", screen.text());
-    assert!(screen.has("◷ 2"));
+    assert!(screen.has("│ 4    "), "{}", screen.text());
+    assert!(screen.has("◷ 2"), "quiet keeps its clock");
     assert!(screen.has(" Issues "));
     assert!(screen.has(" 15 of 15 "));
     assert!(screen.has("15 open"), "the title bar counts issues");
-    assert!(
-        screen.has("✓ Fix Open     #108 ○"),
-        "the fix shows the pull request's own status: {}",
-        screen.text()
+    assert!(screen.has("Fix Open     #108 "), "{}", screen.text());
+    assert_eq!(
+        screen.color("#108 "),
+        OVERLAY2,
+        "the fix is in the color of its own status, Not Reviewed"
+    );
+    assert_eq!(
+        screen.color("#114 "),
+        MAUVE,
+        "and this one Author Responded"
     );
     assert!(screen.has("◷ 47 d"), "a quiet issue's age");
     assert!(screen.has("l any label"));
@@ -649,7 +730,7 @@ fn issue_details_give_the_evidence_and_the_latest_comment() {
     issues(&mut screen);
     screen.keys("jjj");
     screen.press(KeyCode::Enter);
-    assert!(screen.has("● Assigned"), "{}", screen.text());
+    assert!(screen.has("│ Assigned "), "{}", screen.text());
     assert!(screen.has("ann is assigned. The team last commented"));
     assert!(screen.has("2: 1 from the team, 1 from"));
     assert!(screen.has("ann, on the team, 4 d ago"));
@@ -660,7 +741,7 @@ fn issue_details_give_the_evidence_and_the_latest_comment() {
         "{}",
         screen.text()
     );
-    assert!(screen.has("Fixed by    #108 ○ Not Reviewed"));
+    assert!(screen.has("Fixed by    #108 Not Reviewed"));
 }
 
 #[test]
@@ -744,7 +825,7 @@ fn p_previews_an_issue_rendered_with_its_comments() {
     screen.keys("jjjjjp");
     assert!(screen.has(" Issue #88 "), "{}", screen.text());
     assert!(screen.has("#88  kai opened 12 d ago  ·  2 comments  ·  bug, fusion"));
-    assert!(screen.has("✓ Fix Open   #108 will close it   assigned to cy"));
+    assert!(screen.has("Fix Open   #108 will close it   assigned to cy"));
     assert!(screen.has("What happens"));
     assert!(
         !screen.has("## What"),
@@ -813,7 +894,7 @@ fn p_previews_a_pull_request_with_its_reviews_and_threads() {
     screen.keys("jjjp");
     assert!(screen.has(" Pull request #104 "), "{}", screen.text());
     assert!(screen.has("#104  ann opened 9 d ago  ·  feature/104 → main  ·  +118 −12 in 3 files"));
-    assert!(screen.has("◆ Author Responded   ✓ checks passing"));
+    assert!(screen.has("Author Responded   ✓ checks passing"));
     assert!(screen.has("On the bench this saves about 3.2 ms per fix."));
     assert!(screen.has("↑ ann pushed 2 commits · 9 d ago  2222222 Reuse frames"));
     assert!(screen.has("bob · team · ▲ changes requested · 4 d ago ─"));
@@ -955,4 +1036,206 @@ fn a_stale_note_sits_where_it_was_written_and_what_came_since_is_new() {
         "a reply in an older thread is marked new"
     );
     assert!(!screen.has("bob · team · 4 d ago · new"));
+}
+
+fn requested_on_101_and(more: &[u64]) -> Snapshot {
+    let mut snapshot = fixture_pulls();
+    for pr in &mut snapshot.prs {
+        if pr.number == 101 || more.contains(&pr.number) {
+            pr.requested = vec!["bob".to_owned()];
+        }
+    }
+    snapshot
+}
+
+#[test]
+fn the_first_read_reads_everything() {
+    let screen = Screen::new("unread-first", 132, 36);
+    assert_eq!(screen.unread(), Vec::<u64>::new(), "{}", screen.text());
+    assert!(!screen.has("●"), "no dot and no notice");
+    let records = Records::load(&screen.records).unwrap();
+    assert_eq!(records.inbox[&101].kind, Kind::Pr);
+    assert_eq!(records.inbox[&88].kind, Kind::Issue);
+}
+
+#[test]
+fn a_change_of_status_makes_a_row_unread_and_the_bottom_row_says_so() {
+    let mut screen = Screen::new("unread-change", 132, 36);
+    screen.read(requested_on_101_and(&[]));
+    assert_eq!(screen.unread(), [101], "{}", screen.text());
+    assert!(
+        screen.has("▌● 101  Parse launch windows"),
+        "a cell of its own"
+    );
+    assert!(
+        screen.has("● #101 Not Reviewed → Review Requested"),
+        "{}",
+        screen.text()
+    );
+    screen.keys("j");
+    assert!(!screen.has("● #101"), "a key ends the notice");
+    assert!(screen.has("j/k move"));
+    assert_eq!(screen.unread(), [101], "the dot stays");
+    assert!(Records::load(&screen.records).unwrap().is_unread(101));
+
+    screen.press(KeyCode::Tab);
+    assert_eq!(screen.unread(), [101], "in Stacks too: {}", screen.text());
+    assert!(screen.has(" ●   #101 Parse launch windows"));
+}
+
+#[test]
+fn several_changes_are_counted_then_listed() {
+    let mut screen = Screen::new("unread-several", 132, 36);
+    screen.read(requested_on_101_and(&[113]));
+    assert_eq!(screen.unread(), [101, 113]);
+    assert!(
+        screen.has(
+            "● 2 status changes   #101 Not Reviewed → Review Requested   \
+             #113 Not Reviewed → Review Requested"
+        ),
+        "{}",
+        screen.text()
+    );
+}
+
+#[test]
+fn a_change_and_back_before_reading_stays_unread() {
+    let mut screen = Screen::new("unread-back", 132, 36);
+    screen.read(requested_on_101_and(&[]));
+    screen.keys("j");
+    screen.read(fixture_pulls());
+    assert_eq!(screen.unread(), [101], "{}", screen.text());
+    assert!(screen.has("● #101 Review Requested → Not Reviewed"));
+}
+
+#[test]
+fn a_new_pull_request_is_unread() {
+    let mut screen = Screen::new("unread-new", 132, 36);
+    let mut snapshot = fixture_pulls();
+    let mut new = snapshot.prs[0].clone();
+    new.number = 120;
+    new.title = "Log the launch window".to_owned();
+    snapshot.prs.push(new);
+    screen.read(snapshot);
+    assert_eq!(screen.unread(), [120], "{}", screen.text());
+    assert!(
+        !screen.has("status change"),
+        "a new one has no status change to tell"
+    );
+}
+
+#[test]
+fn u_marks_read_and_unread_again() {
+    let mut screen = Screen::new("unread-u", 132, 36);
+    screen.read(requested_on_101_and(&[]));
+    screen.press(KeyCode::Esc);
+    assert!(screen.has("u read"), "the key bar says what u does");
+    screen.keys("u");
+    assert_eq!(screen.unread(), Vec::<u64>::new(), "{}", screen.text());
+    assert!(screen.has("Marked #101 read"));
+    assert!(!Records::load(&screen.records).unwrap().is_unread(101));
+    screen.keys("ju");
+    assert_eq!(screen.unread(), [102], "{}", screen.text());
+    assert!(screen.has("Marked #102 unread"));
+    let records = Records::load(&screen.records).unwrap();
+    assert!(records.is_unread(102), "a read one can be unread again");
+    screen.keys("?");
+    assert!(screen.has("Mark read, or unread again"));
+}
+
+#[test]
+fn opening_the_details_reads_an_item_once() {
+    let mut screen = Screen::new("unread-details", 132, 36);
+    screen.read(requested_on_101_and(&[]));
+    screen.press(KeyCode::Enter);
+    assert!(screen.has(" Details "));
+    assert_eq!(screen.unread(), Vec::<u64>::new(), "{}", screen.text());
+    screen.keys("u");
+    assert_eq!(screen.unread(), [101], "u on an open item sticks");
+    screen.press(KeyCode::PageDown);
+    screen.read(requested_on_101_and(&[]));
+    assert_eq!(screen.unread(), [101], "while the details stay on it");
+    screen.press(KeyCode::Esc);
+    screen.press(KeyCode::Enter);
+    assert_eq!(
+        screen.unread(),
+        Vec::<u64>::new(),
+        "opening them again reads it"
+    );
+
+    screen.press(KeyCode::Esc);
+    screen.read(requested_on_101_and(&[113]));
+    screen.keys("G");
+    assert_eq!(screen.unread(), [113]);
+    screen.keys("p");
+    assert!(screen.has(" Pull request #114 "), "{}", screen.text());
+    screen.press(KeyCode::Esc);
+    screen.keys("kp");
+    assert!(screen.has(" Pull request #113 "), "{}", screen.text());
+    screen.press(KeyCode::Esc);
+    assert_eq!(screen.unread(), Vec::<u64>::new(), "so does the preview");
+}
+
+#[test]
+fn with_read_when_key_only_u_reads() {
+    let config = Config {
+        unread: Unread {
+            read_when: ReadWhen::Key,
+            notify: false,
+        },
+        ..Config::default()
+    };
+    let mut screen = Screen::with_config("unread-key", 132, 36, &config);
+    screen.read(requested_on_101_and(&[]));
+    assert!(!screen.has("● #101"), "no notice: {}", screen.text());
+    screen.press(KeyCode::Enter);
+    assert_eq!(screen.unread(), [101], "{}", screen.text());
+    screen.keys("u");
+    assert_eq!(screen.unread(), Vec::<u64>::new());
+}
+
+#[test]
+fn a_change_gh_tui_list_saw_first_is_still_told() {
+    let mut screen = Screen::new("unread-list-first", 132, 36);
+    let changed = requested_on_101_and(&[]);
+    // `gh-tui list`, in another terminal, reads GitHub first.
+    let open: Vec<u64> = changed.prs.iter().map(|pr| pr.number).collect();
+    let rows = gh_tui::rules::rows(&changed, &Default::default());
+    let statuses: Vec<(u64, &str)> = rows
+        .iter()
+        .map(|row| (row.pr.number, row.status.id()))
+        .collect();
+    Records::update(&screen.records, |records| {
+        records.observe(
+            Kind::Pr,
+            &open,
+            &statuses,
+            "2026-12-08T09:01:00Z".parse().unwrap(),
+        );
+    })
+    .unwrap();
+    screen.read(changed);
+    assert_eq!(screen.unread(), [101]);
+    assert!(
+        screen.has("● #101 Not Reviewed → Review Requested"),
+        "{}",
+        screen.text()
+    );
+}
+
+#[test]
+fn an_issue_that_changed_is_unread_on_the_issues_tab() {
+    let mut screen = Screen::new("unread-issue", 132, 36);
+    issues(&mut screen);
+    let mut changed = fixture_issues();
+    for issue in &mut changed.issues {
+        if issue.number == 78 {
+            issue.assignees = vec!["dee".to_owned()];
+        }
+    }
+    screen.read_issues(changed);
+    assert_eq!(screen.unread(), [78], "{}", screen.text());
+    assert!(screen.has("● #78 New → Assigned"));
+    screen.read(fixture_pulls());
+    assert_eq!(screen.unread(), [78], "a read of pull requests keeps it");
 }

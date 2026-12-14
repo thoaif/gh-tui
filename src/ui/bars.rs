@@ -7,9 +7,9 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
 
-use super::text::{self, spans_width, truncate};
+use super::text::{self, fit, spans_width, truncate};
 use super::theme::{self, Palette};
-use super::{Action, App, Hit, IssueShow, Show, Tone, View, ago};
+use super::{Action, App, Hit, IssueShow, Moved, Notice, Show, Tone, UNREAD, View, ago};
 use crate::rules::{IssueStatus, Status};
 
 /// A key, what it does in words, and the action a click on it takes.
@@ -26,7 +26,8 @@ pub(super) struct Counts {
 struct Tile {
     action: Action,
     key: &'static str,
-    glyph: &'static str,
+    /// Quiet's clock, and `None` for a status.
+    glyph: Option<&'static str>,
     name: &'static str,
     short: &'static str,
     color: Color,
@@ -245,37 +246,29 @@ impl App {
         let p = self.palette;
         const KEYS: [&str; 5] = ["1", "2", "3", "4", "5"];
         let mut tiles: Vec<Tile> = if self.view == View::Issues {
-            const SHORT: [&str; 5] = ["New", "Assigned", "Answered", "Reply", "Fix open"];
             IssueStatus::ALL
                 .into_iter()
                 .enumerate()
                 .map(|(i, status)| Tile {
                     action: Action::ShowIssues(IssueShow::Status(status)),
                     key: KEYS[i],
-                    glyph: theme::issue_glyph(status),
+                    glyph: None,
                     name: status.name(),
-                    short: SHORT[i],
+                    short: status.short_name(),
                     color: p.issue_status(status),
                     count: counts.status[i],
                 })
                 .collect()
         } else {
-            const SHORT: [&str; 5] = [
-                "Not reviewed",
-                "Requested",
-                "Changes",
-                "Responded",
-                "Reviewed",
-            ];
             Status::ALL
                 .into_iter()
                 .enumerate()
                 .map(|(i, status)| Tile {
                     action: Action::Show(Show::Status(status)),
                     key: KEYS[i],
-                    glyph: theme::glyph(status),
+                    glyph: None,
                     name: status.name(),
-                    short: SHORT[i],
+                    short: status.short_name(),
                     color: p.status(status),
                     count: counts.status[i],
                 })
@@ -285,7 +278,7 @@ impl App {
             tiles.push(Tile {
                 action: Action::ShowIssues(IssueShow::Quiet),
                 key: "6",
-                glyph: theme::QUIET_GLYPH,
+                glyph: Some(theme::QUIET_GLYPH),
                 name: "Quiet",
                 short: "Quiet",
                 color: p.yellow,
@@ -295,7 +288,7 @@ impl App {
         tiles
     }
 
-    /// The tiles as bordered boxes: glyph, count, key and name.
+    /// The tiles as bordered boxes: count, key and name, in the tile's color.
     pub(super) fn tiles(
         &mut self,
         frame: &mut Frame,
@@ -324,13 +317,11 @@ impl App {
                 frame.render_widget(Block::new().style(Style::new().bg(p.surface0)), inside);
             }
             let content = inside.inner(Margin::new(1, 0));
-            let count = Line::from(vec![
-                Span::styled(
-                    format!("{} ", tile.glyph),
-                    Style::new().fg(tile.color).bold(),
-                ),
-                Span::styled(tile.count.to_string(), Style::new().fg(tile.color).bold()),
-            ]);
+            let count = match tile.glyph {
+                Some(glyph) => format!("{glyph} {}", tile.count),
+                None => tile.count.to_string(),
+            };
+            let count = Line::from(Span::styled(count, Style::new().fg(tile.color).bold()));
             frame.render_widget(
                 count,
                 Rect {
@@ -338,17 +329,18 @@ impl App {
                     ..content
                 },
             );
+            // A styled span, not a styled line, which would color the count too.
             frame.render_widget(
-                Line::styled(tile.key, p.overlay0).right_aligned(),
+                Line::from(Span::styled(tile.key, p.overlay0)).right_aligned(),
                 Rect {
                     height: 1,
                     ..content
                 },
             );
             let name_style = if on {
-                Style::new().fg(p.text).bold()
+                Style::new().fg(tile.color).bold()
             } else {
-                Style::new().fg(p.subtext1)
+                Style::new().fg(tile.color)
             };
             // The name may run up to the border: "Changes Requested" just fits a tile of
             // the narrowest width.
@@ -365,24 +357,19 @@ impl App {
         }
     }
 
-    /// The tiles folded into one line: glyph, count and a short name, or only glyph and
-    /// count where the names do not fit.
+    /// The tiles folded into one line: the count and a short name of each, in its color.
+    /// What does not fit is cut at the right edge.
     pub(super) fn tile_line(&mut self, frame: &mut Frame, area: Rect, counts: &Counts) {
         let p = self.palette;
         let tiles = self.tile_items(counts, true);
-        let full: Vec<String> = tiles
+        let labels: Vec<String> = tiles
             .iter()
-            .map(|t| format!("{} {} {}", t.glyph, t.count, t.short))
-            .collect();
-        let short: Vec<String> = tiles
-            .iter()
-            .map(|t| format!("{} {}", t.glyph, t.count))
+            .map(|t| match t.glyph {
+                Some(glyph) => format!("{glyph} {} {}", t.count, t.short),
+                None => format!("{} {}", t.count, t.short),
+            })
             .collect();
         let room = area.width.saturating_sub(2) as usize;
-        let need = |labels: &[String]| -> usize {
-            labels.iter().map(|l| text::width(l) + 1).sum::<usize>() + labels.len() - 1
-        };
-        let labels = if need(&full) <= room { full } else { short };
         let used: usize = labels.iter().map(|l| text::width(l) + 1).sum();
         let gap = ((room.saturating_sub(used)) / (labels.len() - 1)).clamp(1, 3) as u16;
         let mut x = area.x + 1;
@@ -394,16 +381,14 @@ impl App {
                 Some(bg) => s.bg(bg),
                 None => s,
             };
-            let (glyph, rest) = label.split_at(tile.glyph.len());
-            let rest_style = if on {
-                Style::new().fg(p.text).bold()
+            let label_style = if on {
+                Style::new().fg(tile.color).bold()
             } else {
-                Style::new().fg(p.subtext1)
+                Style::new().fg(tile.color)
             };
             let line = Line::from(vec![
                 Span::styled(" ", style(Style::new())),
-                Span::styled(glyph.to_owned(), style(Style::new().fg(tile.color).bold())),
-                Span::styled(format!("{rest} "), style(rest_style)),
+                Span::styled(format!("{label} "), style(label_style)),
             ]);
             let at = Rect { x, width, ..area }.intersection(area);
             frame.render_widget(line, at);
@@ -425,6 +410,11 @@ impl App {
             };
             let text = truncate(&toast.text, inner.width as usize);
             frame.render_widget(Line::styled(text, color), inner);
+            return;
+        }
+        if let Some(notice) = self.notice.as_ref().filter(|_| !self.searching) {
+            let line = notice_spans(notice, &p);
+            frame.render_widget(Line::from(fit(line, inner.width as usize)), inner);
             return;
         }
         if self.searching {
@@ -454,6 +444,11 @@ impl App {
         }
         let detail = self.detail_open && self.selected_number().is_some();
         let issues = self.view == View::Issues;
+        // What `u` would make the selected item.
+        let unread = self
+            .selected_number()
+            .is_some_and(|number| self.records.is_unread(number));
+        let mark = if unread { "read" } else { "unread" };
         // A plugin's keys are named after the plugin. They come after the note's key,
         // as actions on the selected pull request that someone installed to use.
         let plugin_keys: Vec<(String, String, Action)> = self
@@ -509,6 +504,7 @@ impl App {
                     ("p", "preview", Some(Action::Preview)),
                     ("n", "note", Some(Action::Note)),
                     ("a", "assign", Some(Action::Assign)),
+                    ("u", mark, Some(Action::ToggleRead)),
                     ("/", "search", Some(Action::Search)),
                     ("1-6", "status", None),
                     ("l", "label", Some(Action::Label)),
@@ -526,6 +522,7 @@ impl App {
                     ("p", "preview", Some(Action::Preview)),
                     ("n", "note", Some(Action::Note)),
                     ("a", "assign", Some(Action::Assign)),
+                    ("u", mark, Some(Action::ToggleRead)),
                     ("/", "search", Some(Action::Search)),
                     ("1-5", "status", None),
                     ("t", "target", Some(Action::Target)),
@@ -590,7 +587,7 @@ impl App {
 
     pub(super) fn help(&mut self, frame: &mut Frame, area: Rect) {
         let p = self.palette;
-        const KEYS: [(&str, &str); 20] = [
+        const KEYS: [(&str, &str); 21] = [
             ("j k ↑ ↓", "Move the selection"),
             ("g G", "First and last"),
             ("enter", "Open or close details"),
@@ -607,12 +604,13 @@ impl App {
             ("y", "Copy the link"),
             ("n", "Note"),
             ("a", "Assign yourself, after a yes"),
+            ("u", "Mark read, or unread again"),
             ("i", "Go to the issue it will close"),
             ("r", "Read GitHub again"),
             ("?", "This list"),
             ("q", "Quit"),
         ];
-        const ISSUE_KEYS: [(&str, &str); 21] = [
+        const ISSUE_KEYS: [(&str, &str); 22] = [
             ("j k ↑ ↓", "Move the selection"),
             ("g G", "First and last"),
             ("enter", "Open or close details"),
@@ -630,6 +628,7 @@ impl App {
             ("o", "Open in the browser"),
             ("y", "Copy the link"),
             ("a", "Assign yourself, after a yes"),
+            ("u", "Mark read, or unread again"),
             ("f", "Go to the pull request fixing it"),
             ("r", "Read GitHub again"),
             ("?", "This list"),
@@ -703,6 +702,43 @@ pub(super) fn put_line(frame: &mut Frame, area: Rect, x: u16, line: Line<'static
     .intersection(area);
     frame.render_widget(line, at);
     at
+}
+
+/// The bottom row's notice: `● #105 Changes Requested → Author Responded`, or
+/// `● 3 status changes` followed by each one.
+fn notice_spans(notice: &Notice, p: &Palette) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(format!("{UNREAD} "), p.blue)];
+    let several = notice.moves.len() > 1;
+    if several {
+        spans.push(Span::styled(
+            format!("{} status changes", notice.moves.len()),
+            Style::new().fg(p.text).bold(),
+        ));
+    }
+    for moved in &notice.moves {
+        let (number, (from, from_color), (to, to_color)) = match *moved {
+            Moved::Pr(number, from, to) => (
+                number,
+                (from.name(), p.status(from)),
+                (to.name(), p.status(to)),
+            ),
+            Moved::Issue(number, from, to) => (
+                number,
+                (from.name(), p.issue_status(from)),
+                (to.name(), p.issue_status(to)),
+            ),
+        };
+        if several {
+            spans.push(Span::raw("   "));
+        }
+        spans.extend([
+            Span::styled(format!("#{number} "), Style::new().fg(p.text).bold()),
+            Span::styled(from, from_color),
+            Span::styled(" → ", p.overlay1),
+            Span::styled(to, to_color),
+        ]);
+    }
+    spans
 }
 
 fn hint_spans(p: &Palette, hints: &[(&str, &str)]) -> Vec<Span<'static>> {

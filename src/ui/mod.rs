@@ -16,7 +16,7 @@ mod stacks;
 mod text;
 mod theme;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -37,10 +37,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, ListState, TableState};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::config::Config;
+use crate::config::{Config, ReadWhen};
 use crate::model::{Issues, Snapshot};
 use crate::plugins::{self, Answer, Host, Plugin, Reply, Shown};
-use crate::records::{self, Record, Records, basis, issue_basis};
+use crate::records::{self, Change, Kind, Record, Records, basis, issue_basis};
 use crate::rules::{self, IssueRow, IssueStatus, RepoRules, Row, Stack, Status};
 use crate::worker::{self, Worker};
 use bars::{centered, put_line};
@@ -103,6 +103,12 @@ fn teardown_input(enhanced: bool) {
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// How long a message in the key bar stays.
 const TOAST: Duration = Duration::from_millis(2800);
+/// How long the bottom row tells of status changes, unless a key comes first.
+const NOTICE: Duration = Duration::from_secs(10);
+const UNREAD: &str = "●";
+/// The selection bar, then the cell for the unread dot, then a space: the left of every
+/// row of a list.
+const GUTTER: &str = "▌  ";
 /// Below this many columns, the five status tiles fold into one line.
 const TILES_FROM: u16 = 106;
 /// From this many columns, Quiet gets a tile of its own on the Issues tab.
@@ -188,6 +194,7 @@ enum Action {
     GoToFix,
     /// Goes from a pull request to the issue it will close.
     GoToIssue,
+    ToggleRead,
     Help,
     Quit,
     /// Esc: closes what is open, then clears the search, then the filters.
@@ -231,6 +238,19 @@ enum Tone {
 struct Toast {
     text: String,
     tone: Tone,
+    until: Instant,
+}
+
+/// A status that a read of GitHub changed: the number, then the status before and after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moved {
+    Pr(u64, Status, Status),
+    Issue(u64, IssueStatus, IssueStatus),
+}
+
+/// The status changes the bottom row tells of, until a key or `until`.
+struct Notice {
+    moves: Vec<Moved>,
     until: Instant,
 }
 
@@ -309,6 +329,13 @@ pub struct App {
     last_tag: u64,
     help_open: bool,
     toast: Option<Toast>,
+    /// Opening the details or the preview reads the item it shows.
+    read_on_open: bool,
+    /// The bottom row tells of status changes.
+    notify: bool,
+    notice: Option<Notice>,
+    /// What the details or the preview showed after the last event.
+    opened: Option<u64>,
     quit: bool,
     /// Text to put on the clipboard with OSC 52 after the next frame.
     clipboard: Option<String>,
@@ -377,6 +404,10 @@ impl App {
             last_tag: 0,
             help_open: false,
             toast: None,
+            read_on_open: config.unread.read_when == ReadWhen::Details,
+            notify: config.unread.notify,
+            notice: None,
+            opened: None,
             quit: false,
             clipboard: None,
             now: None,
@@ -401,8 +432,26 @@ impl App {
     /// Shows `snapshot`. The worker calls this through an event, and a headless render
     /// calls it directly.
     pub fn load(&mut self, snapshot: Snapshot) {
+        let shown: HashMap<u64, Status> = self
+            .rows
+            .iter()
+            .map(|row| (row.pr.number, row.status))
+            .collect();
         self.rows = rules::rows(&snapshot, &self.rules);
         self.stacks = rules::stacks(&self.rows);
+        let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
+        let current: Vec<(u64, Status)> = self
+            .rows
+            .iter()
+            .map(|row| (row.pr.number, row.status))
+            .collect();
+        let statuses: Vec<(u64, &str)> = current
+            .iter()
+            .map(|&(n, status)| (n, status.id()))
+            .collect();
+        let changes = self.observe(Kind::Pr, &open, &statuses);
+        let moved = moved(&shown, &current, &changes, Status::from_id, &self.records);
+        self.tell(moved.map(|(n, from, to)| Moved::Pr(n, from, to)).collect());
         self.viewer = snapshot.viewer;
         self.fetched_at = Some(snapshot.fetched_at);
         self.rate_remaining = snapshot.rate_remaining;
@@ -419,6 +468,7 @@ impl App {
             self.toast("The pull request is no longer open".to_owned(), Tone::Bad);
         }
         self.keep_selection_listed();
+        self.read_what_is_open();
         for index in 0..self.plugins.len() {
             self.show_plugin(index);
         }
@@ -427,7 +477,35 @@ impl App {
     /// Shows the open `issues`. The worker calls this through an event, and a headless
     /// render calls it directly.
     pub fn load_issues(&mut self, issues: Issues) {
+        let shown: HashMap<u64, IssueStatus> = self
+            .issue_rows
+            .iter()
+            .map(|row| (row.issue.number, row.status))
+            .collect();
         self.issue_rows = rules::issue_rows(&issues, self.now(), self.quiet_days);
+        let current: Vec<(u64, IssueStatus)> = self
+            .issue_rows
+            .iter()
+            .map(|row| (row.issue.number, row.status))
+            .collect();
+        let open: Vec<u64> = current.iter().map(|&(number, _)| number).collect();
+        let statuses: Vec<(u64, &str)> = current
+            .iter()
+            .map(|&(n, status)| (n, status.id()))
+            .collect();
+        let changes = self.observe(Kind::Issue, &open, &statuses);
+        let moved = moved(
+            &shown,
+            &current,
+            &changes,
+            IssueStatus::from_id,
+            &self.records,
+        );
+        self.tell(
+            moved
+                .map(|(n, from, to)| Moved::Issue(n, from, to))
+                .collect(),
+        );
         self.issues_read = Some(issues.fetched_at);
         self.issues_enabled = issues.enabled;
         self.issues_asked = true;
@@ -448,6 +526,77 @@ impl App {
             self.go_to_issue(number);
         }
         self.keep_selection_listed();
+        self.read_what_is_open();
+    }
+
+    fn update_records(&mut self, change: impl FnOnce(&mut Records)) {
+        match Records::update(&self.records_path, change) {
+            Ok(records) => self.records = records,
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
+    fn observe(&mut self, kind: Kind, open: &[u64], statuses: &[(u64, &str)]) -> Vec<Change> {
+        let now = self.now();
+        let mut changes = Vec::new();
+        self.update_records(|records| changes = records.observe(kind, open, statuses, now));
+        changes
+    }
+
+    /// Tells of `moves` in the bottom row, after those it tells of already.
+    fn tell(&mut self, moves: Vec<Moved>) {
+        if !self.notify || moves.is_empty() {
+            return;
+        }
+        let mut all = match self.notice.take() {
+            Some(notice) if notice.until > Instant::now() => notice.moves,
+            _ => Vec::new(),
+        };
+        all.extend(moves);
+        self.notice = Some(Notice {
+            moves: all,
+            until: Instant::now() + NOTICE,
+        });
+    }
+
+    /// Reads the item the details or the preview show, once each time they open on it.
+    fn read_what_is_open(&mut self) {
+        let open = match &self.preview {
+            Some(preview) => Some(preview.number()),
+            None if self.detail_open => self.selected_number(),
+            None => None,
+        };
+        if open == self.opened {
+            return;
+        }
+        self.opened = open;
+        if let Some(number) = open
+            && self.read_on_open
+            && self.records.is_unread(number)
+        {
+            self.mark(number, true);
+        }
+    }
+
+    fn mark(&mut self, number: u64, read: bool) -> bool {
+        let now = self.now();
+        let mut found = false;
+        self.update_records(|records| found = records.mark(number, read, now));
+        found
+    }
+
+    fn toggle_read(&mut self) {
+        let shown = self.preview.as_ref().map(preview::Preview::number);
+        let Some(number) = shown.or_else(|| self.selected_number()) else {
+            return;
+        };
+        let read = self.records.is_unread(number);
+        if self.mark(number, read) {
+            let now = if read { "read" } else { "unread" };
+            self.toast(format!("Marked #{number} {now}"), Tone::Info);
+        } else {
+            self.toast(format!("gh-tui has not seen #{number} yet"), Tone::Bad);
+        }
     }
 
     /// Adds `plugins`. A key that gh-tui or an earlier plugin has already is left out.
@@ -1040,7 +1189,15 @@ impl App {
                 {
                     let mut issue = self.issue_rows[index].issue.clone();
                     issue.assignees = assignees;
+                    let before = self.issue_rows[index].status;
                     self.issue_rows[index] = rules::issue_row(&issue, self.now(), self.quiet_days);
+                    let status = self.issue_rows[index].status;
+                    if status != before {
+                        let now = self.now();
+                        self.update_records(|records| {
+                            records.set_here(number, Kind::Issue, status.id(), now);
+                        });
+                    }
                 }
                 self.toast(format!("Assigned you to #{number}"), Tone::Good);
             }
@@ -1168,15 +1325,6 @@ impl App {
         let show = action == plugins::SHOW;
         let name = self.plugins[index].plugin.name.clone();
         let reply = reply.and_then(|reply| {
-            let glyph = reply.show.iter().find_map(|(number, shown)| {
-                let mark = shown.mark?;
-                theme::is_status_glyph(mark).then_some((number, mark))
-            });
-            if let Some((number, mark)) = glyph {
-                return Err(format!(
-                    "the mark {mark} for #{number} is a status glyph, which a plugin cannot use"
-                ));
-            }
             if !reply.items.is_empty() {
                 return Err("only the reply to a pick's load can have items".to_owned());
             }
@@ -1420,6 +1568,7 @@ impl App {
                     self.go_to_issue(number);
                 }
             }
+            Action::ToggleRead => self.toggle_read(),
             Action::Help => self.help_open = !self.help_open,
             Action::Quit => self.quit = true,
             Action::Back => {
@@ -1446,8 +1595,16 @@ impl App {
 
     /// Takes one key press, click or paste.
     pub fn handle(&mut self, event: &Event) {
+        self.take(event);
+        self.read_what_is_open();
+    }
+
+    fn take(&mut self, event: &Event) {
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(*key),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                self.notice = None;
+                self.key(*key);
+            }
             Event::Mouse(mouse) => self.mouse(*mouse),
             Event::Paste(_) if self.confirm.is_some() => {}
             Event::Paste(text) if self.picker.is_some() => {
@@ -1590,6 +1747,7 @@ impl App {
             KeyCode::Char('r') => Action::Refresh,
             KeyCode::Char('n') => Action::Note,
             KeyCode::Char('a') => Action::Assign,
+            KeyCode::Char('u') => Action::ToggleRead,
             KeyCode::Char('?') => Action::Help,
             KeyCode::Char('q') => Action::Quit,
             _ => return None,
@@ -1687,6 +1845,13 @@ impl App {
             .is_some_and(|t| t.until <= Instant::now())
         {
             self.toast = None;
+        }
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.until <= Instant::now())
+        {
+            self.notice = None;
         }
         self.keep_selection_listed();
         let p = self.palette;
@@ -1834,10 +1999,37 @@ impl App {
     }
 }
 
+/// Draws the dot of an unread item in its cell after the selection bar, on the row at `y`
+/// of `inner`, the inside of a list's border.
+fn unread_dot(frame: &mut Frame, inner: Rect, y: u16, color: Color) {
+    if inner.width > 1 && y >= inner.y && y < inner.bottom() {
+        frame.render_widget(Span::styled(UNREAD, color), Rect::new(inner.x + 1, y, 1, 1));
+    }
+}
+
 /// The spinner's frame at this moment, for something that runs since `started`.
 fn spinner(started: Instant) -> &'static str {
     const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     FRAMES[(started.elapsed().as_millis() / 90) as usize % FRAMES.len()]
+}
+
+/// The items of `current` whose status moved: from the one the list showed `before`, or,
+/// for one it did not show, from the one the inbox saw. Only unread ones count, so a
+/// change you made, or one read since, is not told.
+fn moved<'a, S: Copy + PartialEq>(
+    before: &'a HashMap<u64, S>,
+    current: &'a [(u64, S)],
+    changes: &'a [Change],
+    from_id: fn(&str) -> Option<S>,
+    records: &'a Records,
+) -> impl Iterator<Item = (u64, S, S)> + 'a {
+    current.iter().filter_map(move |&(number, status)| {
+        let from = before.get(&number).copied().or_else(|| {
+            let change = changes.iter().find(|change| change.number == number)?;
+            from_id(change.from.as_deref()?)
+        })?;
+        (from != status && records.is_unread(number)).then_some((number, from, status))
+    })
 }
 
 /// What the key bar says while a plugin works on a key's action.
@@ -1958,6 +2150,77 @@ mod tests {
         app.load_issues(crate::github::parse_issues("acme/rocket", pages, now).unwrap());
         assert_eq!(app.selected_issue, Some(88));
         assert!(app.detail_open);
+    }
+
+    /// An app on the fixture, keeping its records in a file of its own.
+    fn fixture_app(name: &str) -> App {
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let records =
+            std::env::temp_dir().join(format!("gh-tui-unit-{name}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&records);
+        let mut app = App::new("acme/rocket".to_owned(), &Config::default(), records).unwrap();
+        app.set_headless(now);
+        let pages = include_str!("../../tests/fixtures/rocket.json");
+        app.load(crate::github::parse("acme/rocket", pages, now).unwrap());
+        let pages = include_str!("../../tests/fixtures/issues.json");
+        app.load_issues(crate::github::parse_issues("acme/rocket", pages, now).unwrap());
+        app
+    }
+
+    #[test]
+    fn a_status_set_in_gh_tui_is_read_at_once() {
+        let mut app = fixture_app("set-here");
+        assert_eq!(app.issue_row(78).unwrap().status, IssueStatus::New);
+        app.assigned(78, Ok(vec!["ann".to_owned()]));
+        assert_eq!(app.issue_row(78).unwrap().status, IssueStatus::Assigned);
+        assert!(!app.records.is_unread(78));
+        // The next read finds what the assignment made.
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let pages = include_str!("../../tests/fixtures/issues.json");
+        let mut issues = crate::github::parse_issues("acme/rocket", pages, now).unwrap();
+        for issue in &mut issues.issues {
+            if issue.number == 78 {
+                issue.assignees = vec!["ann".to_owned()];
+            }
+        }
+        app.load_issues(issues);
+        assert!(!app.records.is_unread(78), "a change you made");
+        assert!(app.notice.is_none());
+        let _ = std::fs::remove_file(&app.records_path);
+    }
+
+    #[test]
+    fn the_notice_goes_after_ten_seconds_or_at_a_key() {
+        let mut app = fixture_app("notice");
+        let moved = Moved::Pr(101, Status::NotReviewed, Status::ReviewRequested);
+        app.tell(vec![moved]);
+        let until = app.notice.as_ref().unwrap().until;
+        assert!(until > Instant::now() + NOTICE - Duration::from_secs(1));
+        app.tell(vec![Moved::Issue(
+            78,
+            IssueStatus::New,
+            IssueStatus::Assigned,
+        )]);
+        assert_eq!(
+            app.notice.as_ref().unwrap().moves.len(),
+            2,
+            "a second read adds"
+        );
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(132, 30)).unwrap();
+        app.notice.as_mut().unwrap().until = Instant::now() - Duration::from_millis(1);
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        assert!(app.notice.is_none(), "it ran out");
+
+        app.tell(vec![moved]);
+        app.handle(&Event::Key(KeyEvent::new(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+        )));
+        assert!(app.notice.is_none(), "a key ends it");
+        assert_eq!(app.selected, Some(102), "and does what it does");
+        let _ = std::fs::remove_file(&app.records_path);
     }
 
     #[test]

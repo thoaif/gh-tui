@@ -49,7 +49,8 @@ A plugin that cannot be loaded is left out, and why is shown in red under the ta
 | `keys` | Each key is one character and runs one action. `help` is its line in the `?` list. |
 
 A key that gh-tui uses on the pull request tabs, or that an earlier plugin has, is left out,
-with a message. Plugins act on pull requests, so their keys and columns are not on the
+with a message. A later gh-tui can take a key for itself, as it took `u` to mark a pull
+request read or unread: a plugin that had the key loses it in the same way. Plugins act on pull requests, so their keys and columns are not on the
 Issues tab. Unknown fields are an error, so that a misspelt one is not quietly ignored.
 
 The config file can turn a plugin off or move its keys:
@@ -144,7 +145,7 @@ What to draw for one pull request:
 
 | Field | Meaning |
 |---|---|
-| `mark` | One character one cell wide, in the plugin's column. It cannot be one of the status glyphs `○ ● ▲ ◆ ✓` or the quiet mark `◷`, so that a mark is never taken for a status. |
+| `mark` | One character one cell wide, in the plugin's column. Any character will do: statuses have no glyphs, so a mark is never taken for one. |
 | `color` | The mark's color, by Catppuccin name, so that it suits both themes: `rosewater`, `pink`, `mauve`, `red`, `peach`, `yellow`, `green`, `teal`, `sky`, `blue`, `lavender`, `text`, `subtext` or `overlay`. The default is `text`. |
 | `line` | The plugin's row in the details. It is cut to fit, and line breaks become spaces. |
 
