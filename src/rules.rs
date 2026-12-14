@@ -102,6 +102,13 @@ pub struct ChangesAsked {
     pub replied: bool,
 }
 
+impl ChangesAsked {
+    /// The author has both pushed and replied since the request.
+    pub fn responded(&self) -> bool {
+        self.pushed && self.replied
+    }
+}
+
 /// One listed pull request with everything worked out about it.
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -152,7 +159,7 @@ fn row(pr: &Pr, rules: &RepoRules, depends_on: Option<u64>) -> Row {
 
     let status = if pr.decision == Some(Decision::ChangesRequested) {
         match &changes_asked {
-            Some(asked) if asked.pushed && asked.replied => Status::AuthorResponded,
+            Some(asked) if asked.responded() => Status::AuthorResponded,
             _ => Status::ChangesRequested,
         }
     } else if !pr.requested.is_empty() {
@@ -369,6 +376,22 @@ impl IssueRow {
     pub fn last_from_team(&self) -> Option<&IssueComment> {
         self.people().rfind(|c| c.on_team)
     }
+
+    /// Whether the latest comment by a person came from the team, or `None` when no person
+    /// has commented.
+    pub fn last_word_on_team(&self) -> Option<bool> {
+        self.people().next_back().map(|c| c.on_team)
+    }
+
+    /// How many words the latest comment has, when a person wrote it and it has text. A
+    /// bot's comment has no count, because bots count for neither side.
+    pub fn latest_words(&self) -> Option<usize> {
+        if self.issue.comments.last().is_none_or(|c| c.is_bot) {
+            return None;
+        }
+        let text = self.issue.latest.as_deref()?;
+        Some(text.split_whitespace().count())
+    }
 }
 
 /// The open issues, ordered by number. An issue with no change for `quiet_days` days at
@@ -417,7 +440,117 @@ fn issue_status(issue: &Issue) -> IssueStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fields::{Context, Item, Kind, Registry, Value};
     use crate::model::{Comment, Review, Threads};
+    use crate::records::Records;
+
+    /// The status rules of issue #7, in order, each a test of field values alone, as the
+    /// rules in config will be. Gives the status that the first rule that matches names.
+    fn status_by_fields(item: Item) -> &'static str {
+        let registry = Registry::new([]);
+        let records = Records::default();
+        let cx = Context {
+            viewer: "me",
+            now: at(31),
+            records: &records,
+            marks: Vec::new(),
+        };
+        let value = |key: &str| {
+            let field = registry
+                .get(key)
+                .unwrap_or_else(|| panic!("no field {key}"));
+            field.value(item, &cx)
+        };
+        let has = |key: &str| value(key).is_some();
+        let is = |key: &str, id: &str| value(key) == Some(Value::Select(id.to_owned()));
+        let yes = |key: &str| value(key) == Some(Value::YesNo(true));
+        let rules: [(Kind, &dyn Fn() -> bool, &str); 10] = [
+            (
+                Kind::Pr,
+                &|| is("decision", "changes_requested") && yes("responded"),
+                "author_responded",
+            ),
+            (
+                Kind::Pr,
+                &|| is("decision", "changes_requested"),
+                "changes_requested",
+            ),
+            (Kind::Pr, &|| has("requested"), "review_requested"),
+            (Kind::Pr, &|| has("reviewed_by"), "reviewed"),
+            (Kind::Pr, &|| true, "not_reviewed"),
+            (Kind::Issue, &|| has("fixes"), "fix_open"),
+            (
+                Kind::Issue,
+                &|| is("last_word", "outside") && yes("team_commented"),
+                "needs_reply",
+            ),
+            (Kind::Issue, &|| has("assignees"), "assigned"),
+            (Kind::Issue, &|| yes("team_commented"), "answered"),
+            (Kind::Issue, &|| true, "new"),
+        ];
+        let (_, _, then) = rules
+            .into_iter()
+            .find(|(kind, when, _)| *kind == item.kind() && when())
+            .expect("the last rule of each kind matches anything");
+        then
+    }
+
+    // These stand in for the functions of the same name in the tests below, so that every
+    // pull request and issue the tests build also gets its status from the fields.
+
+    fn row(pr: &Pr, rules: &RepoRules, depends_on: Option<u64>) -> Row {
+        let row = super::row(pr, rules, depends_on);
+        assert_eq!(status_by_fields(Item::Pr(&row)), row.status.id(), "{pr:?}");
+        row
+    }
+
+    fn rows(snapshot: &Snapshot, rules: &RepoRules) -> Vec<Row> {
+        let rows = super::rows(snapshot, rules);
+        for row in &rows {
+            assert_eq!(status_by_fields(Item::Pr(row)), row.status.id(), "{row:?}");
+        }
+        rows
+    }
+
+    fn issue_status(issue: &Issue) -> IssueStatus {
+        let row = issue_row(issue, at(31), 0);
+        assert_eq!(
+            status_by_fields(Item::Issue(&row)),
+            row.status.id(),
+            "{issue:?}"
+        );
+        row.status
+    }
+
+    #[test]
+    fn the_rules_of_issue_7_over_fields_give_each_fixture_its_status() {
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let pulls = include_str!("../tests/fixtures/rocket.json");
+        let snapshot = crate::github::parse("acme/rocket", pulls, now).unwrap();
+        let every = RepoRules {
+            include_drafts: true,
+            ..RepoRules::default()
+        };
+        let mut statuses: Vec<Status> = rows(&snapshot, &every).iter().map(|r| r.status).collect();
+        statuses.sort();
+        statuses.dedup();
+        assert_eq!(statuses, Status::ALL, "a pull request for every status");
+
+        let issues = include_str!("../tests/fixtures/issues.json");
+        let issues = crate::github::parse_issues("acme/rocket", issues, now).unwrap();
+        let mut statuses = Vec::new();
+        for row in issue_rows(&issues, now, 30) {
+            assert_eq!(
+                status_by_fields(Item::Issue(&row)),
+                row.status.id(),
+                "{row:?}"
+            );
+            statuses.push(row.status);
+        }
+        statuses.sort();
+        statuses.dedup();
+        assert_eq!(statuses, IssueStatus::ALL, "an issue for every status");
+    }
 
     fn at(day: i8) -> Timestamp {
         format!("2026-12-{day:02}T12:00:00Z").parse().unwrap()
