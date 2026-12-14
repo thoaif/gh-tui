@@ -2,10 +2,9 @@
 //! can show them as one line. A unit can also be an issue with no pull request yet, or a
 //! pull request that closes no issue. GitHub's closing references make the units, with the
 //! links set by hand (`gh-tui link`) and, with `join_stacks`, the rest of a stack. A unit
-//! keeps an issue that closed while one of its pull requests is open or merged lately. It
-//! holds the numbers of its parts, which the snapshot, the issues and the merged pull
-//! requests give the rest of, and the titles of its closed issues. Every function here is
-//! pure.
+//! holds the numbers of its parts, to look up in the snapshot, the issues and the merged
+//! pull requests. It keeps an issue after the issue closes, for the reasons in
+//! `docs/adr/0005-units-keep-closed-issues.md`. Every function here is pure.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -21,8 +20,8 @@ pub struct UnitSettings {
     /// Merged work stays as Done this long. Zero turns that off.
     #[serde(deserialize_with = "length")]
     pub keep_done: SignedDuration,
-    /// A pull request that closes no issue joins the unit of its stack, when the stack has
-    /// only one.
+    /// A pull request that closes no issue joins the unit of its stack, when only one unit in
+    /// the stack has an issue.
     pub join_stacks: bool,
 }
 
@@ -46,7 +45,6 @@ impl UnitSettings {
     }
 }
 
-/// A length of time such as `3d` or `36h`. A day is 24 hours.
 fn length<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SignedDuration, D::Error> {
     let text = String::deserialize(deserializer)?;
     let length = text
@@ -89,7 +87,6 @@ impl Unit {
             .expect("a unit has at least one part")
     }
 
-    /// The numbers of all its parts.
     pub fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
         let closed = self.closed_issues.iter().map(|issue| issue.number);
         let pulls = self.prs.iter().chain(&self.merged).copied();
@@ -98,16 +95,13 @@ impl Unit {
 }
 
 /// Groups the open pull requests `prs`, drafts included, the open `issues` and the pull
-/// requests `merged` lately into units, ordered by key. A pull request is joined to the
-/// issues its closing references name (`Pr::closes`, `MergedPr::closes` and
-/// `Issue::fixes`) and to the issues `links` name. Whatever is joined is one unit: an issue
-/// with two pull requests, or a pull request with the two issues it closes. An issue that
-/// is not in `issues` counts as closed, so read the open issues first.
+/// requests `merged` lately into units, ordered by key. A pull request joins the issues its
+/// closing references name (`Pr::closes`, `MergedPr::closes` and `Issue::fixes`) and the
+/// issues `links` name, and whatever is joined is one unit. An issue that is not in
+/// `issues` counts as closed, so read the open issues first.
 ///
 /// A link counts while its pull request is open or merged lately, and its issue is open,
-/// named by a closing reference, or in `linked`: the issues [`links_to_read`] asks for,
-/// read with [`crate::github::fetch_issue_refs`]. A link to a number that names no issue
-/// does nothing.
+/// named by a closing reference, or in `linked`, which [`links_to_read`] says to read.
 pub fn units(
     prs: &[Pr],
     issues: &[Issue],
@@ -133,7 +127,6 @@ pub fn units(
             None
         }
     };
-    // The title of every issue a closing reference or `linked` names, which may be closed.
     let mut titles: HashMap<u64, &str> = HashMap::new();
     let named = prs.iter().flat_map(|pr| &pr.closes);
     let named = named.chain(merged.iter().flat_map(|pr| &pr.closes));
@@ -213,8 +206,7 @@ pub fn units(
 /// [`crate::github::fetch_issue_refs`] and pass to it as `linked`. They are neither open
 /// nor named by a closing reference: issues that closed after they were linked, or numbers
 /// that name no issue. Only the links of pull requests that are open or merged lately
-/// count, and a number that names one of those pull requests is left out. Empty when there
-/// is nothing to read.
+/// count, and a number that names one of those pull requests is left out.
 pub fn links_to_read(
     prs: &[Pr],
     issues: &[Issue],
@@ -321,8 +313,6 @@ pub fn moves(keys: impl IntoIterator<Item = u64>, units: &[Unit]) -> Vec<Move> {
         .collect()
 }
 
-/// One part of a unit. GitHub numbers issues and pull requests from one sequence, but
-/// keeping them apart costs nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Part {
     Issue(u64),
@@ -330,7 +320,6 @@ enum Part {
     Merged(u64),
 }
 
-/// Parts joined into groups. Each group has one root, which no part maps from.
 #[derive(Default)]
 struct Groups {
     parent: HashMap<Part, Part>,
@@ -453,7 +442,6 @@ mod tests {
         }
     }
 
-    /// A unit whose issues are closed.
     fn done(closed: &[u64], prs: &[u64], merged: &[u64]) -> Unit {
         Unit {
             closed_issues: refs(closed),
@@ -546,7 +534,6 @@ mod tests {
 
     #[test]
     fn an_open_pull_request_keeps_the_issue_another_one_closed() {
-        // #104 and #105 both say "Closes #95".
         let before = group(
             &[closing(104, &[95]), closing(105, &[95])],
             &[issue(95, &[104, 105])],
@@ -569,8 +556,7 @@ mod tests {
 
     #[test]
     fn join_stacks_pulls_a_stack_into_its_only_unit() {
-        // 107 is on main, 108 and 110 on 107, 109 on 108. Only 108 closes an issue. 113 is
-        // in a fork, so 114 is on main even though its base has the name of 113's branch.
+        // 113 is in a fork, so 114 is on main though its base has the name of 113's branch.
         let fork = Pr {
             is_fork: true,
             ..pr(113)

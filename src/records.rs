@@ -125,7 +125,6 @@ impl Records {
         }
     }
 
-    /// Links pull request `pr` to issue `issue` by hand.
     pub fn link(&mut self, pr: u64, issue: u64) {
         self.links.entry(pr).or_default().insert(issue);
     }

@@ -33,7 +33,6 @@ pub struct Config {
     pub repo: BTreeMap<String, RepoRules>,
     /// Settings per plugin, keyed by the plugin's name.
     pub plugin: BTreeMap<String, PluginSettings>,
-    /// How issues and their pull requests make units of work.
     pub units: UnitSettings,
 }
 

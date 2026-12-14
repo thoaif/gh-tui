@@ -1,8 +1,5 @@
-//! Reads the open pull requests of a repository with one GraphQL query, its open issues
-//! with another and the pull requests merged lately with a third, reads issues by number
-//! for the links that name them, reads one issue's or pull request's conversation for its
-//! preview, and assigns the viewer to a pull request or an issue, through the `gh` CLI so
-//! that this program holds no token.
+//! Reads a repository's pull requests and issues and assigns the viewer to one, through
+//! the `gh` CLI so that this program holds no token.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::ErrorKind;
@@ -46,9 +43,8 @@ const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $endCursor: St
   }
 }";
 
-/// The pull requests merged since a time, with the issues they close. `pullRequests`
-/// cannot filter on the time of the merge, so this is a search, which `$q` gives. One page
-/// of 50 costs about 1 API point, and a few days of merges usually fit in one.
+/// `pullRequests` cannot filter on the time of the merge, so this is a search. One page of
+/// 50 costs about 1 API point, and a few days of merges usually fit in one.
 const MERGED_QUERY: &str = "query($q: String!, $endCursor: String) {
   rateLimit { remaining }
   search(query: $q, type: ISSUE, first: 50, after: $endCursor) {
@@ -194,8 +190,7 @@ pub fn fetch_merged(repo: &str, since: Timestamp) -> Result<Merged> {
 }
 
 /// Fetches the issues of `repo` numbered `numbers`, open or closed, with their titles. A
-/// number that names a pull request or nothing is left out. It is for the issues that
-/// links name after they closed, which no other read gives. About 1 API point.
+/// number that names a pull request or nothing is left out. About 1 API point.
 pub fn fetch_issue_refs(repo: &str, numbers: &[u64]) -> Result<Vec<IssueRef>> {
     if numbers.is_empty() {
         return Ok(Vec::new());
