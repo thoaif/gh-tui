@@ -178,7 +178,7 @@ fn labels() -> Vec<String> {
 
 /// In the view `name`, `keys` show what `query` passes, in the view's order.
 fn same(name: &str, keys: &str, query: &str) {
-    let mut screen = Screen::new("same");
+    let mut screen = Screen::new(&format!("same-{name}"));
     screen.open(name);
     screen.keys(keys);
     let shown = screen.rows();
