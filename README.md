@@ -312,6 +312,7 @@ cargo fmt --all --check
 
 `tests/fixtures/rocket.json` is a made-up GitHub answer with a pull request for every
 status and one stack, `tests/fixtures/issues.json` one with an issue for every issue status,
+`tests/fixtures/merged.json` one with pull requests merged lately,
 `tests/fixtures/issue-88.json` the text and comments of one issue, and
 `tests/fixtures/pull-104.json` the conversation of one pull request, for their previews.
 `tests/ui.rs` drives the TUI with keys and clicks through ratatui's `TestBackend` and reads

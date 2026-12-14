@@ -1,7 +1,7 @@
-//! Reads the open pull requests of a repository with one GraphQL query and its open
-//! issues with another, reads one issue's or pull request's conversation for its preview,
-//! and assigns the viewer to a pull request or an issue, through the `gh` CLI so that this
-//! program holds no token.
+//! Reads the open pull requests of a repository with one GraphQL query, its open issues
+//! with another and the pull requests merged lately with a third, reads one issue's or pull
+//! request's conversation for its preview, and assigns the viewer to a pull request or an
+//! issue, through the `gh` CLI so that this program holds no token.
 
 use std::collections::HashSet;
 use std::io::ErrorKind;
@@ -12,8 +12,9 @@ use jiff::Timestamp;
 use serde::Deserialize;
 
 use crate::model::{
-    Checks, Comment, Commit, Conversation, Decision, Issue, IssueComment, Issues, Pr, Review,
-    ReviewPost, ReviewState, ReviewThread, Snapshot, Text, Thread, Threads, TimelineItem,
+    Checks, Comment, Commit, Conversation, Decision, Issue, IssueComment, IssueRef, Issues, Merged,
+    MergedPr, Pr, Review, ReviewPost, ReviewState, ReviewThread, Snapshot, Text, Thread, Threads,
+    TimelineItem,
 };
 
 /// One page of 50 issues costs about 3 of the 5,000 API points an hour. Issues need a
@@ -38,6 +39,27 @@ const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $endCursor: St
         latest: comments(last: 1) { nodes { bodyText } }
         closedByPullRequestsReferences(first: 5) {
           nodes { number repository { nameWithOwner } }
+        }
+      }
+    }
+  }
+}";
+
+/// The pull requests merged since a time, with the issues they close. `pullRequests`
+/// cannot filter on the time of the merge, so this is a search, which `$q` gives. One page
+/// of 50 costs about 1 API point, and a few days of merges usually fit in one.
+const MERGED_QUERY: &str = "query($q: String!, $endCursor: String) {
+  rateLimit { remaining }
+  search(query: $q, type: ISSUE, first: 50, after: $endCursor) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      __typename
+      ... on PullRequest {
+        number title url mergedAt isCrossRepository
+        author { login }
+        baseRefName headRefName
+        closingIssuesReferences(first: 5) {
+          nodes { number title repository { nameWithOwner } }
         }
       }
     }
@@ -148,6 +170,23 @@ pub fn fetch_issues(repo: &str) -> Result<Issues> {
         &format!("name={name}"),
     ])?;
     parse_issues(repo, &pages, Timestamp::now())
+}
+
+/// Fetches the pull requests of `repo` (`OWNER/NAME`) merged at `since` or later.
+pub fn fetch_merged(repo: &str, since: Timestamp) -> Result<Merged> {
+    // To the second, since the search takes no fraction of one.
+    let since = since.strftime("%Y-%m-%dT%H:%M:%SZ");
+    let pages = gh(&[
+        "api",
+        "graphql",
+        "--paginate",
+        "--slurp",
+        "-f",
+        &format!("query={MERGED_QUERY}"),
+        "-f",
+        &format!("q=repo:{repo} is:pr is:merged merged:>={since}"),
+    ])?;
+    parse_merged(repo, &pages, Timestamp::now())
 }
 
 /// Fetches issue `number` of `repo` with its comments.
@@ -513,6 +552,50 @@ fn issue(repo: &str, raw: RawIssue) -> Issue {
             .map(|pr| pr.number)
             .collect(),
     }
+}
+
+/// Turns the pages `gh api graphql --paginate --slurp` printed for [`MERGED_QUERY`] into
+/// the merged pull requests.
+pub fn parse_merged(repo: &str, pages: &str, fetched_at: Timestamp) -> Result<Merged> {
+    let pages: Vec<MergedPage> =
+        serde_json::from_str(pages).context("unexpected answer from GitHub")?;
+    let mut rate_remaining = None;
+    let mut prs = Vec::new();
+    for page in pages {
+        rate_remaining = page.data.rate_limit.map(|r| r.remaining);
+        for node in page.data.search {
+            let RawSearchNode::PullRequest(raw) = node else {
+                continue;
+            };
+            prs.push(MergedPr {
+                number: raw.number,
+                title: raw.title,
+                url: raw.url,
+                author: login(raw.author),
+                merged_at: raw.merged_at,
+                base: raw.base_ref_name,
+                head: raw.head_ref_name,
+                is_fork: raw.is_cross_repository,
+                // As with `fixes`, an issue in another repository is not one this program
+                // lists.
+                closes: raw
+                    .closing_issues_references
+                    .into_iter()
+                    .filter(|issue| issue.repository.name_with_owner.eq_ignore_ascii_case(repo))
+                    .map(|issue| IssueRef {
+                        number: issue.number,
+                        title: issue.title,
+                    })
+                    .collect(),
+            });
+        }
+    }
+    prs.sort_by_key(|pr| pr.number);
+    Ok(Merged {
+        fetched_at,
+        rate_remaining,
+        prs,
+    })
 }
 
 /// Turns what `gh api graphql` printed for [`THREAD_QUERY`] into the issue's thread.
@@ -941,6 +1024,49 @@ struct RawRepositoryName {
 }
 
 #[derive(Deserialize)]
+struct MergedPage {
+    data: MergedData,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MergedData {
+    rate_limit: Option<RateLimit>,
+    search: Nodes<RawSearchNode>,
+}
+
+/// A search for issues gives issues and pull requests. The query asks for pull requests
+/// only.
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum RawSearchNode {
+    PullRequest(RawMergedPr),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMergedPr {
+    number: u64,
+    title: String,
+    url: String,
+    merged_at: Timestamp,
+    is_cross_repository: bool,
+    author: Option<Author>,
+    base_ref_name: String,
+    head_ref_name: String,
+    closing_issues_references: Nodes<RawClosingIssue>,
+}
+
+#[derive(Deserialize)]
+struct RawClosingIssue {
+    number: u64,
+    title: String,
+    repository: RawRepositoryName,
+}
+
+#[derive(Deserialize)]
 struct ThreadAnswer {
     data: ThreadData,
 }
@@ -1236,6 +1362,34 @@ mod tests {
                 .to_string(),
             "acme/rocket has no pull request #7"
         );
+    }
+
+    #[test]
+    fn merged_pull_requests_keep_the_issues_they_close_here() {
+        let pages = include_str!("../tests/fixtures/merged.json");
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let merged = parse_merged("acme/rocket", pages, now).unwrap();
+        assert_eq!(merged.rate_remaining, Some(4937), "from the last page");
+        let numbers: Vec<u64> = merged.prs.iter().map(|pr| pr.number).collect();
+        assert_eq!(numbers, [94, 96, 98], "both pages, by number, and no issue");
+        let fork = &merged.prs[0];
+        assert_eq!((fork.author.as_str(), fork.is_fork), ("ghost", true));
+        let retry = &merged.prs[1];
+        assert_eq!(retry.merged_at, "2026-12-07T15:00:00Z".parse().unwrap());
+        assert_eq!(
+            retry.closes,
+            [IssueRef {
+                number: 89,
+                title: "Uplink handshake times out".into()
+            }],
+            "an issue in another repository is left out"
+        );
+        let timings = &merged.prs[2];
+        assert_eq!(
+            (timings.base.as_str(), timings.head.as_str()),
+            ("fusion/stage-1", "fusion/timings-1")
+        );
+        assert!(timings.closes.is_empty());
     }
 
     #[test]
