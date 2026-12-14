@@ -19,6 +19,8 @@ pub struct RepoRules {
     /// Reviews by these logins do not count, for example a bot that comments on every
     /// pull request.
     pub ignore_reviewers: Vec<String>,
+    /// Views of this repository only: `[repo."OWNER/NAME".view.NAME]`.
+    pub view: crate::views::Defs,
 }
 
 /// In the order the tiles and the number keys use.

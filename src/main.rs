@@ -1,11 +1,13 @@
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use jiff::Timestamp;
 use serde::Serialize;
 
 use gh_tui::config::{self, Config};
+use gh_tui::fields::{self, Context, Item, Registry};
+use gh_tui::filter::Query;
 use gh_tui::github;
 use gh_tui::records::{self, Kind, Record, Records, Standing, basis, issue_basis};
 use gh_tui::rules::{self, IssueRow, IssueStatus, Row, Status};
@@ -38,6 +40,10 @@ enum Cmd {
         /// new ones.
         #[arg(long)]
         unread: bool,
+        /// Only those that pass QUERY, such as "is:pr label:bug". Without --issues, lists
+        /// the pull requests and the issues it can pass.
+        #[arg(long, value_name = "QUERY")]
+        filter: Option<String>,
     },
     /// Write a note on a pull request or an issue. Replaces the note it had. Does not use
     /// the network.
@@ -106,13 +112,16 @@ fn main() -> Result<()> {
             json,
             issues,
             unread,
+            filter,
         }) => {
             let config = Config::load(cli.config.as_deref())?;
-            if issues {
-                list_issues(&repo, &config, json, unread)
-            } else {
-                list(&repo, &config, json, unread)
-            }
+            let listed = Listed {
+                json,
+                issues,
+                unread,
+                filter: filter.as_deref(),
+            };
+            list(&repo, &config, &listed)
         }
         Some(Cmd::Note {
             pr,
@@ -206,82 +215,157 @@ fn main() -> Result<()> {
     }
 }
 
-fn list(repo: &str, config: &Config, json: bool, unread: bool) -> Result<()> {
-    let snapshot = github::fetch(repo)?;
-    let mut rows = rules::rows(&snapshot, &config.rules(repo));
-    let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
-    let statuses: Vec<(u64, &str)> = rows
-        .iter()
-        .map(|row| (row.pr.number, row.status.id()))
-        .collect();
-    let records = Records::update(&records::path(repo)?, |records| {
-        records.observe(Kind::Pr, &open, &statuses, snapshot.fetched_at);
-    })?;
-    if unread {
-        rows.retain(|row| records.is_unread(row.pr.number));
-    }
-    if json {
-        let listing = Listing {
-            repo,
-            fetched_at: snapshot.fetched_at,
-            prs: rows.iter().map(|row| entry(row, &records)).collect(),
-        };
-        println!("{}", serde_json::to_string_pretty(&listing)?);
-        return Ok(());
-    }
-    for row in &rows {
-        println!(
-            "{} #{:<5} {:<18} {:<6} {:<24} {}",
-            dot(&records, row.pr.number),
-            row.pr.number,
-            row.status.name(),
-            notes(records.standing(&row.pr)),
-            printable(&row.pr.base),
-            printable(&row.pr.title)
-        );
-    }
-    eprintln!("{} pull requests in {repo}", rows.len());
-    Ok(())
+/// What `list` was asked for.
+struct Listed<'a> {
+    json: bool,
+    /// Only the issues.
+    issues: bool,
+    unread: bool,
+    filter: Option<&'a str>,
 }
 
-fn list_issues(repo: &str, config: &Config, json: bool, unread: bool) -> Result<()> {
-    let issues = github::fetch_issues(repo)?;
-    if !issues.enabled {
-        bail!("{repo} has issues turned off on GitHub");
+/// Which kinds `list` prints, and whether it needs the viewer, whom only the read of the
+/// pull requests gives.
+struct Reads {
+    prs: bool,
+    issues: bool,
+    viewer: bool,
+}
+
+/// The pull requests, unless `issues` asks for the issues alone. With a query, the issues
+/// too when it can pass one, and the pull requests only when it can pass one.
+fn reads(issues: bool, query: Option<&Query>) -> Reads {
+    let Some(query) = query else {
+        return Reads {
+            prs: !issues,
+            issues,
+            viewer: false,
+        };
+    };
+    let (pr, issue) = (fields::Kind::Pr, fields::Kind::Issue);
+    Reads {
+        // A query that nothing can pass lists no pull request, rather than nothing at all.
+        prs: !issues && (query.can_match(pr) || !query.can_match(issue)),
+        issues: issues || query.can_match(issue),
+        viewer: query.names_me(),
     }
-    let mut rows = rules::issue_rows(&issues, Timestamp::now(), config.quiet_days);
-    let open: Vec<u64> = rows.iter().map(|row| row.issue.number).collect();
-    let statuses: Vec<(u64, &str)> = rows
-        .iter()
-        .map(|row| (row.issue.number, row.status.id()))
-        .collect();
-    let records = Records::update(&records::path(repo)?, |records| {
-        records.observe(Kind::Issue, &open, &statuses, issues.fetched_at);
-    })?;
-    if unread {
-        rows.retain(|row| records.is_unread(row.issue.number));
+}
+
+/// Reads the pull requests, or the issues, or both when the filter can pass both, marks
+/// what changed unread, and prints what passes.
+fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
+    let registry = Registry::new([]);
+    let query = listed
+        .filter
+        .map(|text| Query::new(text, &registry).map_err(|e| anyhow!("{}", e.show(text))))
+        .transpose()?;
+    let Reads {
+        prs: show_prs,
+        issues: show_issues,
+        viewer: needs_viewer,
+    } = reads(listed.issues, query.as_ref());
+    let read_prs = show_prs || needs_viewer;
+
+    let path = records::path(repo)?;
+    let mut records = None;
+    let mut viewer = String::new();
+    let mut fetched_at = None;
+    let mut prs = None;
+    if read_prs {
+        let snapshot = github::fetch(repo)?;
+        let rows = rules::rows(&snapshot, &config.rules(repo));
+        let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
+        let statuses: Vec<(u64, &str)> = rows
+            .iter()
+            .map(|row| (row.pr.number, row.status.id()))
+            .collect();
+        records = Some(Records::update(&path, |records| {
+            records.observe(Kind::Pr, &open, &statuses, snapshot.fetched_at);
+        })?);
+        viewer = snapshot.viewer;
+        fetched_at = Some(snapshot.fetched_at);
+        prs = show_prs.then_some(rows);
     }
-    if json {
-        let listing = IssueListing {
+    let mut issues = None;
+    if show_issues {
+        let read = github::fetch_issues(repo)?;
+        if !read.enabled && !show_prs {
+            bail!("{repo} has issues turned off on GitHub");
+        }
+        if read.enabled {
+            let rows = rules::issue_rows(&read, Timestamp::now(), config.quiet_days);
+            let open: Vec<u64> = rows.iter().map(|row| row.issue.number).collect();
+            let statuses: Vec<(u64, &str)> = rows
+                .iter()
+                .map(|row| (row.issue.number, row.status.id()))
+                .collect();
+            records = Some(Records::update(&path, |records| {
+                records.observe(Kind::Issue, &open, &statuses, read.fetched_at);
+            })?);
+            fetched_at.get_or_insert(read.fetched_at);
+            issues = Some(rows);
+        }
+    }
+    let records = records.unwrap_or_default();
+    let cx = Context {
+        viewer: &viewer,
+        now: Timestamp::now(),
+        records: &records,
+        marks: Vec::new(),
+    };
+    let passes = |item: Item| {
+        (!listed.unread || records.is_unread(item.number()))
+            && query.as_ref().is_none_or(|query| query.matches(item, &cx))
+    };
+    if let Some(rows) = &mut prs {
+        rows.retain(|row| passes(Item::Pr(row)));
+    }
+    if let Some(rows) = &mut issues {
+        rows.retain(|row| passes(Item::Issue(row)));
+    }
+
+    if listed.json {
+        let listing = Listing {
             repo,
-            fetched_at: issues.fetched_at,
-            issues: rows.iter().map(|row| issue_entry(row, &records)).collect(),
+            fetched_at: fetched_at.unwrap_or_else(Timestamp::now),
+            prs: prs
+                .as_ref()
+                .map(|rows| rows.iter().map(|row| entry(row, &records)).collect()),
+            issues: issues
+                .as_ref()
+                .map(|rows| rows.iter().map(|row| issue_entry(row, &records)).collect()),
         };
         println!("{}", serde_json::to_string_pretty(&listing)?);
         return Ok(());
     }
-    for row in &rows {
-        println!(
-            "{} #{:<5} {:<12} {:<6} {:<6} {}",
-            dot(&records, row.issue.number),
-            row.issue.number,
-            row.status.name(),
-            if row.quiet { "quiet" } else { "" },
-            notes(records.issue_standing(&row.issue)),
-            printable(&row.issue.title)
-        );
+    if let Some(rows) = &prs {
+        for row in rows {
+            println!(
+                "{} #{:<5} {:<18} {:<6} {:<24} {}",
+                dot(&records, row.pr.number),
+                row.pr.number,
+                row.status.name(),
+                notes(records.standing(&row.pr)),
+                printable(&row.pr.base),
+                printable(&row.pr.title)
+            );
+        }
+        eprintln!("{} pull requests in {repo}", rows.len());
     }
-    eprintln!("{} issues in {repo}", rows.len());
+    if let Some(rows) = &issues {
+        for row in rows {
+            println!(
+                "{} #{:<5} {:<12} {:<6} {:<6} {}",
+                dot(&records, row.issue.number),
+                row.issue.number,
+                row.status.name(),
+                if row.quiet { "quiet" } else { "" },
+                notes(records.issue_standing(&row.issue)),
+                printable(&row.issue.title)
+            );
+        }
+        eprintln!("{} issues in {repo}", rows.len());
+    }
     Ok(())
 }
 
@@ -307,11 +391,15 @@ fn printable(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
+/// What `list --json` prints. It has `prs`, `issues` or both, as `list` read them.
 #[derive(Serialize)]
 struct Listing<'a> {
     repo: &'a str,
     fetched_at: Timestamp,
-    prs: Vec<Entry<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prs: Option<Vec<Entry<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issues: Option<Vec<IssueEntry<'a>>>,
 }
 
 #[derive(Serialize)]
@@ -366,13 +454,6 @@ struct RecordOut<'a> {
     #[serde(flatten)]
     record: &'a Record,
     stale: bool,
-}
-
-#[derive(Serialize)]
-struct IssueListing<'a> {
-    repo: &'a str,
-    fetched_at: Timestamp,
-    issues: Vec<IssueEntry<'a>>,
 }
 
 #[derive(Serialize)]
@@ -490,6 +571,31 @@ mod tests {
             printable("Fix \x1b[2Jthe\u{9b}31m build\x07"),
             "Fix [2Jthe31m build"
         );
+    }
+
+    #[test]
+    fn list_reads_the_kinds_a_filter_can_pass_and_the_viewer_it_asks_for() {
+        let registry = Registry::new([]);
+        let reads = |issues, query: Option<&str>| {
+            let query = query.map(|query| Query::new(query, &registry).unwrap());
+            let Reads {
+                prs,
+                issues,
+                viewer,
+            } = reads(issues, query.as_ref());
+            (prs, issues, viewer)
+        };
+        assert_eq!(reads(false, None), (true, false, false));
+        assert_eq!(reads(true, None), (false, true, false));
+        assert_eq!(reads(false, Some("label:bug")), (true, true, false));
+        assert_eq!(reads(false, Some("is:pr label:bug")), (true, false, false));
+        assert_eq!(reads(false, Some("is:issue")), (false, true, false));
+        assert_eq!(
+            reads(false, Some("is:issue involves:@me")),
+            (false, true, true)
+        );
+        assert_eq!(reads(true, Some("label:bug")), (false, true, false));
+        assert_eq!(reads(false, Some("is:pr is:issue")), (true, false, false));
     }
 
     #[test]

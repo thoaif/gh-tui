@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use crate::rules::RepoRules;
 use crate::units::UnitSettings;
+use crate::views::{self, Defs};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,6 +36,9 @@ pub struct Config {
     pub plugin: BTreeMap<String, PluginSettings>,
     pub unread: Unread,
     pub units: UnitSettings,
+    /// Views by name. One with the name of a default view replaces it.
+    pub view: Defs,
+    pub views: views::Settings,
 }
 
 impl Default for Config {
@@ -48,6 +52,8 @@ impl Default for Config {
             plugin: BTreeMap::new(),
             unread: Unread::default(),
             units: UnitSettings::default(),
+            view: Defs::default(),
+            views: views::Settings::default(),
         }
     }
 }
@@ -99,8 +105,9 @@ impl Default for PluginSettings {
 }
 
 impl Config {
-    /// Reads `path`, or the default config file when there is none. A config file that
-    /// does not exist gives the defaults, unless it was asked for by path.
+    /// Reads `path`, or the default config file when there is none, and checks its views.
+    /// A config file that does not exist gives the defaults, unless it was asked for by
+    /// path.
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let default_path = default_path();
         let (path, required) = match (path, &default_path) {
@@ -109,9 +116,10 @@ impl Config {
             (None, None) => return Ok(Self::default()),
         };
         match std::fs::read_to_string(path) {
-            Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("in config file {}", path.display()))
-            }
+            Ok(text) => toml::from_str(&text)
+                .map_err(anyhow::Error::from)
+                .and_then(|config| views::check(&config).map(|()| config))
+                .with_context(|| format!("in config file {}", path.display())),
             Err(e) if e.kind() == ErrorKind::NotFound && !required => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("could not read {}", path.display())),
         }

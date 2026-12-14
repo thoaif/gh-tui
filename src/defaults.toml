@@ -1,0 +1,51 @@
+# What gh-tui does unless your config.toml says otherwise. It is built into gh-tui.
+#
+# The views, in the order of the tabs. A view in your config with the name of one of these
+# replaces it, and `hidden = true` hides it. The README's "Views" says what each key does.
+#
+# gh-tui adds to the filter of each view here that can show pull requests: -is:draft,
+# unless the repository's include_drafts is true, and -base:"NAME" for each branch in its
+# skip_bases.
+
+# What changed since you last read it.
+[view.inbox]
+filter = "is:unread"
+columns = ["kind", "number", "title", "status", "was", "changed"]
+sort = "-changed"
+tiles = "status"
+badge = "is:unread"
+
+# The open pull requests.
+[view.list]
+filter = "is:pr"
+columns = [
+  "number", "plugin.*", "title", "status", "notes", "author", "base", "reviewed_by",
+  "requested", "assignees", "updated",
+]
+drop = ["assignees", "requested", "reviewed_by", "author", "base", "notes"]
+sort = "number"
+tiles = "status"
+
+# What is yours, in this repository.
+[view.mine]
+filter = "involves:@me"
+columns = ["kind", "number", "title", "status", "notes", "updated"]
+sort = "-updated"
+tiles = "status"
+
+# The pull requests based on each other's branches, as trees.
+[view.stacks]
+filter = "is:pr"
+layout = "stacks"
+tiles = "status"
+
+# The open issues.
+[view.issues]
+filter = "is:issue"
+columns = [
+  "number", "title", "status", "fixes", "labels", "notes", "author", "assignees", "comments",
+  "updated",
+]
+drop = ["comments", "assignees", "author", "notes", "labels", "fixes"]
+sort = "number"
+tiles = ["status", "quiet"]

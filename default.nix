@@ -6,7 +6,7 @@ in
 pkgs.rustPlatform.buildRustPackage {
   pname = "gh-tui";
   inherit (manifest.package) version;
-  # Only what Cargo reads: no target/, docs or plugins.
+  # Only what Cargo reads: no target/, plugins or docs but the config examples a test loads.
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
@@ -16,6 +16,7 @@ pkgs.rustPlatform.buildRustPackage {
       ./src
       ./tests
       ./examples
+      ./docs/examples
     ];
   };
   cargoLock.lockFile = ./Cargo.lock;

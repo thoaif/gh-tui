@@ -179,6 +179,12 @@ impl Field {
         }
     }
 
+    /// A text field that names one thing, such as a branch, rather than holding words. A
+    /// filter matches the whole of its value, where for other text a part is enough.
+    pub fn is_whole(&self) -> bool {
+        self.key == "base" || self.plugin().is_some()
+    }
+
     fn is_named(&self, key: &str) -> bool {
         self.key.eq_ignore_ascii_case(key)
             || self
@@ -245,11 +251,15 @@ fn field(
 /// One field for each column of the two tables, and one for each other fact those columns
 /// draw: `note` is the text the Notes column starts with, `depends_on` colors the target,
 /// and `quiet` marks the age of an issue. The aliases are the singulars a GitHub search
-/// writes, as in `label:bug`, and `fix`, the name of the Fix column.
+/// writes, as in `label:bug`, and `fix`, the name of the Fix column. `kind`, `draft`,
+/// `involves`, `was` and `changed` are for the filters and columns of the default views.
 fn builtin() -> Vec<Field> {
     vec![
         field("number", "#", Type::Number, None, |item, _| {
             i64::try_from(item.number()).ok().map(Value::Number)
+        }),
+        field("kind", "Kind", Type::Select(kinds()), None, |item, _| {
+            Some(Value::Select(kind_id(item.kind()).to_owned()))
         }),
         field("title", "Title", Type::Text, None, |item, _| {
             Some(Value::Text(match item {
@@ -291,6 +301,9 @@ fn builtin() -> Vec<Field> {
         field("base", "Target", Type::Text, Some(Kind::Pr), |item, _| {
             Some(Value::Text(item.pr()?.pr.base.clone()))
         }),
+        field("draft", "Draft", Type::YesNo, Some(Kind::Pr), |item, _| {
+            Some(Value::YesNo(item.pr()?.pr.is_draft))
+        }),
         field(
             "depends_on",
             "Depends on",
@@ -324,6 +337,9 @@ fn builtin() -> Vec<Field> {
             }))
         })
         .also_named(&["assignee"]),
+        field("involves", "Involves", Type::People, None, |item, _| {
+            Some(Value::People(involved(item)))
+        }),
         field("labels", "Labels", Type::Tags, None, |item, _| {
             Some(Value::Tags(match item {
                 Item::Pr(row) => row.pr.labels.clone(),
@@ -348,6 +364,12 @@ fn builtin() -> Vec<Field> {
                 Item::Issue(row) => row.issue.updated_at,
             }))
         }),
+        field("was", "Was", Type::Select(statuses()), None, |item, cx| {
+            Some(Value::Select(cx.records.was(item.number())?.to_owned()))
+        }),
+        field("changed", "Changed", Type::Time, None, |item, cx| {
+            Some(Value::Time(cx.records.inbox.get(&item.number())?.changed?))
+        }),
         field(
             "quiet",
             "Quiet",
@@ -369,6 +391,45 @@ fn mark(plugin: &str, item: Item, cx: &Context) -> Option<Value> {
     let (_, shown) = cx.marks.iter().find(|(name, _)| *name == plugin)?;
     let mark = shown.get(&item.pr()?.pr.number)?.mark?;
     Some(Value::Text(mark.to_string()))
+}
+
+/// Everyone `m` counts as involved today: on a pull request its author, the reviewers asked
+/// and the ones with a standing review, and its assignees; on an issue its author, its
+/// assignees and whoever wrote one of its latest comments.
+fn involved(item: Item) -> Vec<String> {
+    let logins: Vec<&String> = match item {
+        Item::Pr(row) => std::iter::once(&row.pr.author)
+            .chain(&row.pr.requested)
+            .chain(&row.pr.assignees)
+            .chain(row.standing.iter().map(|(login, _)| login))
+            .collect(),
+        Item::Issue(row) => std::iter::once(&row.issue.author)
+            .chain(&row.issue.assignees)
+            .chain(row.issue.comments.iter().map(|comment| &comment.author))
+            .collect(),
+    };
+    let mut people: Vec<String> = Vec::new();
+    for login in logins {
+        if !people.contains(login) {
+            people.push(login.clone());
+        }
+    }
+    people
+}
+
+fn kinds() -> Vec<Choice> {
+    [(kind_id(Kind::Pr), "PR"), (kind_id(Kind::Issue), "Issue")]
+        .into_iter()
+        .map(choice)
+        .collect()
+}
+
+fn kind_id(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Pr => "pr",
+        Kind::Issue => "issue",
+        Kind::Unit => "unit",
+    }
 }
 
 fn statuses() -> Vec<Choice> {
@@ -690,5 +751,71 @@ mod tests {
             ]
         );
         assert_eq!(options[3].name, "Author Responded");
+    }
+
+    #[test]
+    fn kind_draft_and_involves_come_from_the_row() {
+        let mut pr = pr_row();
+        pr.pr.is_draft = true;
+        pr.pr.requested.push("ann".into());
+        let mut issue = issue_row();
+        issue.issue.assignees = vec!["bob".into()];
+        issue.issue.comments = vec![crate::model::IssueComment {
+            author: "cat".into(),
+            on_team: true,
+            is_bot: false,
+            at: at(2),
+        }];
+        let records = Records::default();
+        let marks = BTreeMap::new();
+        let registry = Registry::new([]);
+        let cx = context(&records, &marks);
+        let value = |key: &str, item| registry.get(key).unwrap().value(item, &cx);
+        assert_eq!(value("kind", Item::Pr(&pr)), select("pr"));
+        assert_eq!(value("kind", Item::Issue(&issue)), select("issue"));
+        assert_eq!(value("draft", Item::Pr(&pr)), Some(Value::YesNo(true)));
+        assert_eq!(value("draft", Item::Issue(&issue)), None);
+        assert_eq!(
+            value("involves", Item::Pr(&pr)),
+            people(&["ann", "bob", "cat", "dan", "eve"]),
+            "once each: the author, those asked, the assignees and the reviewers"
+        );
+        assert_eq!(
+            value("involves", Item::Issue(&issue)),
+            people(&["ann", "bob", "cat"]),
+            "the author, the assignees and those who commented"
+        );
+    }
+
+    #[test]
+    fn was_and_changed_come_from_the_inbox() {
+        let row = pr_row();
+        let mut records = Records::default();
+        let kind = crate::records::Kind::Pr;
+        records.observe(kind, &[7], &[(7, "author_responded")], at(4));
+        let marks = BTreeMap::new();
+        let registry = Registry::new([]);
+        let value = |key: &str, records: &Records| {
+            let cx = context(records, &marks);
+            registry.get(key).unwrap().value(Item::Pr(&row), &cx)
+        };
+        assert_eq!(value("was", &records), None, "read on the first run");
+        assert_eq!(value("changed", &records), None, "never seen to change");
+        records.observe(kind, &[7], &[(7, "changes_requested")], at(5));
+        assert_eq!(value("was", &records), select("author_responded"));
+        assert_eq!(value("changed", &records), Some(Value::Time(at(5))));
+        records.mark(7, true, at(6));
+        assert_eq!(value("was", &records), None, "only while unread");
+        assert_eq!(value("changed", &records), Some(Value::Time(at(5))));
+    }
+
+    #[test]
+    fn a_branch_and_a_plugin_mark_are_matched_whole() {
+        let registry = Registry::new([("ci", 'c')]);
+        let whole = |key: &str| registry.get(key).unwrap().is_whole();
+        assert!(whole("base"));
+        assert!(whole("plugin.ci"));
+        assert!(!whole("title"));
+        assert!(!whole("note"));
     }
 }

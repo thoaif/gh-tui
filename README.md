@@ -49,7 +49,7 @@ Without `-R` it shows the repository the current folder's `origin` remote points
 with `q`.
 
 `gh-tui list` prints the same pull requests as text or JSON, and `gh-tui list --issues`
-the issues.
+the issues. `gh-tui list --filter QUERY` prints those that pass a [filter](#filters).
 
 ## What it shows
 
@@ -267,6 +267,118 @@ In a stack of pull requests, often only one of them says `Closes`. With
 `join_stacks = true` in `[units]`, the rest of the stack joins that one's unit. A stack
 that closes issues of more than one unit stays as it is.
 
+## Filters
+
+A filter picks pull requests and issues with a query close to GitHub's search. `gh-tui list
+--filter` takes one, and so does each [view](#views).
+
+```
+gh-tui list --filter "is:pr status:changes_requested"
+gh-tui list --filter "is:issue label:bug,ui no:assignees"
+gh-tui list --filter "involves:@me updated:<7d"
+gh-tui list --filter "is:pr base:main -author:@me \"flaky test\""
+gh-tui list --json --filter "is:unread was:author_responded"
+```
+
+- Spaces mean "and". A `-` in front of a term leaves out what it matches. Commas mean "or"
+  within one condition: `label:bug,ui`.
+- `FIELD:VALUE` compares a field with a value, in the way of the field's type:
+
+  | Type | Fields | Matches | Example |
+  |---|---|---|---|
+  | Text | `title`, `note`, `base` | A part, ignoring case. `base` is a branch, so it matches whole. | `title:login` |
+  | People | `author`, `assignees`, `requested`, `reviewed_by`, `involves` | A login, or `@me` for you | `assignee:@me` |
+  | Select | `status`, `was`, `notes`, `kind` | An option, by its id or its name | `status:"Changes Requested"` |
+  | Tags | `labels` | One of the labels, whole | `label:bug` |
+  | Number | `number`, `comments` | That number, or with `>`, `>=`, `<` or `<=` | `comments:>=3` |
+  | Time | `updated`, `changed` | How long ago, with `<` or `>`, in `min`, `h`, `d` or `w` | `updated:<7d` |
+  | Yes/no | `draft`, `quiet` | `yes` or `no` | `draft:no` |
+  | Refs | `fixes`, `depends_on` | A number | `fixes:108` |
+
+  `label` and `assignee` work for `labels` and `assignees`, and `fix` for `fixes`.
+- `is:pr` and `is:issue` ask for a kind of item, and `is:unread` and `is:read` whether you
+  read it since its status changed. `is:draft` and `is:quiet` ask whether a yes/no field
+  says yes.
+- `has:FIELD` and `no:FIELD` ask whether a field has a value: `no:assignees`.
+- `involves` is everyone `m` counts: on a pull request its author, the reviewers asked,
+  those with a standing review and its assignees, and on an issue its author, its
+  assignees and those who wrote one of its latest comments.
+- `was` is the status an unread item had when you last read it, and `changed` when gh-tui
+  last saw its status change.
+- Any other word searches the title, the author, the number (`#12`) and the labels,
+  ignoring case. Each word has to match. Quotes make a phrase: `"login fails"`.
+- A value with spaces goes in quotes: `label:"good first issue"`. In quotes, `@me` and `7d`
+  are plain text.
+
+Without `--issues`, `list --filter` reads the kinds of item its query can pass: only the
+pull requests for `is:pr`, only the issues for `is:issue`, and both for any other query. It
+prints the pull requests, then the issues, each as `list` and `list --issues` print them,
+and the JSON has `prs`, `issues` or both. Drafts and pull requests into `skip_bases` stay
+out, as they do from `list`. A field that does not exist, or a value its field cannot take,
+is an error that points at it:
+
+```
+$ gh-tui list --filter "is:pr status:reviewd"
+Error: status has no option reviewd. Its options are not_reviewed, review_requested, …
+  is:pr status:reviewd
+               ^^^^^^^
+```
+
+`list` runs no plugins, so its filters cannot read a plugin's marks.
+
+## Views
+
+A view is what a tab shows: which pull requests and issues, which columns, in which order,
+and what the tiles count. Five ship with gh-tui, in
+[`src/defaults.toml`](src/defaults.toml), and your config can change them, hide them and
+add more. The TUI does not draw views yet: it still shows List, Stacks and Issues as it
+did. gh-tui checks the views when it loads the config, and a later version makes them its
+tabs.
+
+| View | Filter | What it shows |
+|---|---|---|
+| Inbox | `is:unread` | What changed since you read it, the latest change first, with the status it had |
+| List | `is:pr` | The List tab |
+| Mine | `involves:@me` | What is yours in this repository, the latest update first |
+| Stacks | `is:pr` | The Stacks tab |
+| Issues | `is:issue` | The Issues tab |
+
+```toml
+[view.waiting]
+# Which items: a filter.
+filter = "is:pr requested:@me"
+# Fields, in the order the columns show. "plugin.*" is the column of each plugin.
+columns = ["number", "title", "status", "author", "updated"]
+# The columns that may drop on a narrow terminal, the first to drop first.
+drop = ["author", "status"]
+# A field to sort by. "-updated" puts the latest first.
+sort = "updated"
+# The select or yes/no fields whose values the tiles count.
+tiles = "status"
+# Beside the tab's name, how many of its items pass this filter.
+badge = "is:unread"
+# "table", or "stacks" for the trees of the Stacks tab, which need is:pr in the filter.
+layout = "table"
+# Leave the tab out.
+hidden = false
+```
+
+- A view with the name of a default view replaces all of it. `hidden = true` alone hides
+  a default view.
+- `[repo."OWNER/NAME".view.NAME]` is a view of one repository. It replaces a view of the
+  same name there.
+- `[views] order` names the tabs that come first. The others follow: the default views in
+  the order above, then yours, in the order the file writes them.
+- gh-tui adds to the filter of each default view that can show pull requests: `-is:draft`,
+  unless `include_drafts` is true, and `-base:"NAME"` for each branch in `skip_bases`. It
+  adds nothing to a view you wrote.
+- A field that does not exist, in `filter`, `columns`, `sort`, `tiles` or `badge`, stops
+  gh-tui with the list of the fields, and a filter that does not parse with a pointer to
+  the problem. A plugin's field, `plugin.NAME`, is not checked, because plugins load after
+  the config.
+
+[`docs/examples/config.toml`](docs/examples/config.toml) has more examples.
+
 ## Plugins
 
 A plugin is a program that adds keys, asks you to pick from a list (a popup that you
@@ -362,6 +474,15 @@ keys = { go = "H" }
 read_when = "details"
 # Say in the bottom row which statuses a read of GitHub changed. true is the default.
 notify = true
+
+# A view of your own, or one that replaces the default view of its name. See Views.
+[view.waiting]
+filter = "is:pr requested:@me"
+columns = ["number", "title", "author", "updated"]
+
+[views]
+# These tabs come first, in this order. The others follow.
+order = ["inbox", "waiting"]
 
 [units]
 # Merged work stays as Done this long, such as "36h" or "7d". "0d" turns that off. The
