@@ -291,8 +291,14 @@ fn reads(issues: bool, query: Option<&Query>) -> Reads {
     }
 }
 
+/// The fields a filter of `list` can read: the built-in ones and the repository's own.
+/// `list` runs no plugins.
+fn registry(config: &Config, repo: &str) -> Result<Registry> {
+    Ok(Registry::new([]).with_stored(&stored::fields(config, repo)?))
+}
+
 fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
-    let registry = Registry::new([]);
+    let registry = registry(config, repo)?;
     let query = listed
         .filter
         .map(|text| Query::new(text, &registry).map_err(|e| anyhow!("{}", e.show(text))))
@@ -644,6 +650,57 @@ mod tests {
         );
         assert_eq!(reads(true, Some("label:bug")), (false, true, false));
         assert_eq!(reads(false, Some("is:pr is:issue")), (true, false, false));
+    }
+
+    #[test]
+    fn a_filter_of_list_reads_the_repositorys_fields_of_your_own() {
+        let config: Config = toml::from_str(
+            r#"
+            [field.effort]
+            on = "pr"
+            type = "scale"
+            min = 1
+            max = 5
+
+            [repo."acme/rocket".field.area]
+            options = ["ui", "core"]
+            "#,
+        )
+        .unwrap();
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let pages = include_str!("../tests/fixtures/rocket.json");
+        let snapshot = github::parse("acme/rocket", pages, now).unwrap();
+        let rows = rules::rows(&snapshot, &config.rules("acme/rocket"));
+        let mut records = Records::default();
+        for (number, effort) in [(101, 4), (102, 2), (103, 5)] {
+            let value = FieldValue {
+                v: effort.into(),
+                by: "me".into(),
+                at: now,
+                basis: String::new(),
+                until: "change".into(),
+                why: None,
+            };
+            records.set_field(number, "effort", Some(value));
+        }
+        let cx = Context {
+            viewer: &snapshot.viewer,
+            now,
+            records: &records,
+            marks: Vec::new(),
+        };
+        let rocket = registry(&config, "acme/rocket").unwrap();
+        let query = Query::new("is:pr effort:>=3", &rocket).unwrap();
+        let passing: Vec<u64> = rows
+            .iter()
+            .filter(|row| query.matches(Item::Pr(row), &cx))
+            .map(|row| row.pr.number)
+            .collect();
+        assert_eq!(passing, [101, 103]);
+        assert!(Query::new("area:ui", &rocket).is_ok());
+        let other = registry(&config, "acme/other").unwrap();
+        let error = Query::new("area:ui", &other).unwrap_err();
+        assert!(error.message.starts_with("area is not a field."), "{error}");
     }
 
     #[test]

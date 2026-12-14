@@ -321,6 +321,8 @@ gh-tui list --json --filter "is:unread was:author_responded"
   | Refs | `fixes`, `depends_on` | A number | `fixes:108` |
 
   `label` and `assignee` work for `labels` and `assignees`, and `fix` for `fixes`.
+  [Fields of your own](#fields-of-your-own) compare in the way of their type too:
+  `effort:>=3`.
 - `is:pr` and `is:issue` ask for a kind of item, and `is:unread` and `is:read` whether you
   read it since its status changed. `is:draft` and `is:quiet` ask whether a yes/no field
   says yes.

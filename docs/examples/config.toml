@@ -23,6 +23,18 @@ columns = ["number", "title", "status", "notes", "updated"]
 sort = "-updated"
 tiles = "status"
 
+# A field of your own, which `gh-tui set 104 effort=3` sets, and a view that reads it.
+[field.effort]
+on = "pr"
+type = "scale"
+min = 1
+max = 5
+
+[view.heavy]
+filter = "is:pr effort:>=4"
+columns = ["number", "title", "effort", "status", "updated"]
+sort = "-effort"
+
 # Hide a default view.
 [view.stacks]
 hidden = true

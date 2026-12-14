@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::fields::{Kind, Registry, Type};
 use crate::filter::{self, Query};
 use crate::rules::RepoRules;
+use crate::stored::{self, StoredField};
 
 pub const PLUGINS: &str = "plugin.*";
 
@@ -143,11 +144,25 @@ pub fn check(config: &Config) -> Result<()> {
     }
     let repos = std::iter::once(None).chain(config.repo.keys().map(|repo| Some(repo.as_str())));
     for repo in repos {
+        let stored = stored_fields(config, repo)?;
         for entry in merged(config, repo) {
-            check_def(&entry.def).with_context(|| format!("in {}", entry.from))?;
+            check_def(&entry.def, &stored).with_context(|| format!("in {}", entry.from))?;
         }
     }
     Ok(())
+}
+
+/// The fields of your own that `repo` has, or that a repository the config does not name
+/// has: `[field.KEY]`, with `[repo."OWNER/NAME".field.KEY]` in place of the same key.
+fn stored_fields(config: &Config, repo: Option<&str>) -> Result<Vec<StoredField>> {
+    match repo {
+        Some(repo) => stored::fields(config, repo),
+        None => config
+            .field
+            .iter()
+            .map(|(key, table)| table.stored(key).map_err(|e| anyhow!("field `{key}`: {e}")))
+            .collect(),
+    }
 }
 
 struct Entry {
@@ -227,8 +242,8 @@ fn defaults() -> Defs {
         .view
 }
 
-fn check_def(def: &Def) -> Result<()> {
-    let registry = registry(def);
+fn check_def(def: &Def, stored: &[StoredField]) -> Result<()> {
+    let registry = registry(def).with_stored(stored);
     let query = |what: &str, text: &str| {
         Query::new(text, &registry).map_err(|e| anyhow!("{what}: {}", e.show(text)))
     };
@@ -661,6 +676,67 @@ mod tests {
         assert!(toml::from_str::<Config>("[view.x]\nfilters = \"is:pr\"").is_err());
         assert!(toml::from_str::<Config>("[view.x]\nlayout = \"tree\"").is_err());
         assert!(toml::from_str::<Config>("[views]\norder = \"inbox\"").is_err());
+    }
+
+    #[test]
+    fn a_view_reads_the_fields_of_your_own_that_its_repository_has() {
+        let config = config(
+            r#"
+            [field.effort]
+            on = "pr"
+            type = "scale"
+            min = 1
+            max = 5
+
+            [field.area]
+            type = "text"
+
+            [view.heavy]
+            filter = "is:pr effort:>=3 area:ui"
+            columns = ["number", "title", "effort"]
+            sort = "-effort"
+
+            [repo."Acme/Rocket".field.area]
+            options = ["ui", "core"]
+
+            [repo."Acme/Rocket".field.risk]
+            type = "yes/no"
+
+            [repo."Acme/Rocket".view.risky]
+            filter = "is:risk"
+            tiles = ["area", "risk"]
+            "#,
+        );
+        check(&config).unwrap_or_else(|e| panic!("{e:?}"));
+
+        let mut global = config.clone();
+        global.view.0.push((
+            "risky".into(),
+            Def {
+                filter: "is:risk".into(),
+                ..Def::default()
+            },
+        ));
+        assert!(
+            error(&global).starts_with("in [view.risky] / filter: is: takes pr,"),
+            "risk is a field of acme/rocket only: {}",
+            error(&global)
+        );
+
+        let mut text = config.clone();
+        text.repo.clear();
+        text.view.0.push((
+            "areas".into(),
+            Def {
+                tiles: vec!["area".into()],
+                ..Def::default()
+            },
+        ));
+        assert!(
+            error(&text).starts_with("in [view.areas] / tiles: area is a text field."),
+            "without the repository's select field: {}",
+            error(&text)
+        );
     }
 
     #[test]
