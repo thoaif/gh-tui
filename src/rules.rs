@@ -20,6 +20,7 @@ pub struct RepoRules {
     /// Reviews by these logins do not count, for example a bot that comments on every
     /// pull request.
     pub ignore_reviewers: Vec<String>,
+    pub view: crate::views::Defs,
     #[serde(deserialize_with = "crate::stored::tables")]
     pub field: BTreeMap<String, FieldConfig>,
 }

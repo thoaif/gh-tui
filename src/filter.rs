@@ -1,6 +1,6 @@
 //! The filter language: a query string, close to GitHub's search syntax, read into a tree
-//! of conditions. This module only reads the text: the evaluator looks up each field and
-//! decides what a condition means from the field's type. See
+//! of conditions. [`parse`] only reads the text. [`Query`], the evaluator, looks up each
+//! field in a [`Registry`] and decides what a condition means from the field's type. See
 //! `docs/adr/0004-filter-parser-leaves-meaning-to-evaluator.md` for why.
 //!
 //! ```text
@@ -27,8 +27,9 @@ use std::fmt;
 use std::ops::Range;
 
 use jiff::SignedDuration;
+use unicode_width::UnicodeWidthStr;
 
-use crate::fields::Kind;
+use crate::fields::{Context, Field, Item, Kind, Registry, Type, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Filter {
@@ -40,6 +41,19 @@ pub enum Filter {
     /// A `-` in front of a term, or `no:`.
     Not(Box<Filter>),
     Cond(Cond),
+}
+
+impl Filter {
+    pub fn keys(&self) -> Vec<&Key> {
+        match self {
+            Self::And(filters) | Self::Or(filters) => filters.iter().flat_map(Self::keys).collect(),
+            Self::Not(inner) => inner.keys(),
+            Self::Cond(cond) => match &cond.test {
+                Test::Yes(key) | Test::Has(key) | Test::Field(key, _) => vec![key],
+                Test::Kind(_) | Test::Unread(_) | Test::Word(_) => Vec::new(),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +176,19 @@ pub struct Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
+    }
+}
+
+impl Error {
+    pub fn show(&self, query: &str) -> String {
+        let before = query.get(..self.span.start).map_or(0, str::width);
+        let under = query.get(self.span.clone()).map_or(0, str::width).max(1);
+        format!(
+            "{}\n  {query}\n  {}{}",
+            self.message,
+            " ".repeat(before),
+            "^".repeat(under)
+        )
     }
 }
 
@@ -462,6 +489,310 @@ fn needs_value(name: &str) -> String {
         }
         _ => format!("{name}: needs a value right after the colon, with no space."),
     }
+}
+
+const SEARCHED: [&str; 4] = ["title", "author", "number", "labels"];
+
+#[derive(Clone, Debug)]
+pub struct Query {
+    root: Node,
+}
+
+#[derive(Clone, Debug)]
+enum Node {
+    All(Vec<Node>),
+    Any(Vec<Node>),
+    Not(Box<Node>),
+    Check(Check),
+}
+
+#[derive(Clone, Debug)]
+enum Check {
+    Kind(Kind),
+    Unread(bool),
+    Has(Field),
+    Field(Field, Want),
+    Word(String, Vec<Field>),
+}
+
+#[derive(Clone, Debug)]
+enum Want {
+    Text { text: String, whole: bool },
+    Me,
+    Login(String),
+    Choice(String),
+    Tag(String),
+    Number(Op, i64),
+    Age(Op, SignedDuration),
+    Yes(bool),
+    Ref(u64),
+}
+
+impl Query {
+    pub fn new(query: &str, registry: &Registry) -> Result<Self, Error> {
+        Self::compile(&parse(query)?, registry)
+    }
+
+    pub fn compile(filter: &Filter, registry: &Registry) -> Result<Self, Error> {
+        Ok(Self {
+            root: node(filter, registry)?,
+        })
+    }
+
+    pub fn matches(&self, item: Item, cx: &Context) -> bool {
+        self.root.matches(item, cx)
+    }
+
+    pub fn can_match(&self, kind: Kind) -> bool {
+        self.root.kind_decides(kind) != Some(false)
+    }
+
+    pub fn names_me(&self) -> bool {
+        self.root.names_me()
+    }
+}
+
+impl Node {
+    fn matches(&self, item: Item, cx: &Context) -> bool {
+        match self {
+            Self::All(nodes) => nodes.iter().all(|node| node.matches(item, cx)),
+            Self::Any(nodes) => nodes.iter().any(|node| node.matches(item, cx)),
+            Self::Not(node) => !node.matches(item, cx),
+            Self::Check(check) => check.matches(item, cx),
+        }
+    }
+
+    fn kind_decides(&self, kind: Kind) -> Option<bool> {
+        // In an `All`, one that fails decides; in an `Any`, one that passes.
+        let decide = |nodes: &[Node], decides: bool| {
+            let mut all = Some(!decides);
+            for node in nodes {
+                match node.kind_decides(kind) {
+                    Some(passes) if passes == decides => return Some(decides),
+                    Some(_) => {}
+                    None => all = None,
+                }
+            }
+            all
+        };
+        match self {
+            Self::All(nodes) => decide(nodes, false),
+            Self::Any(nodes) => decide(nodes, true),
+            Self::Not(node) => node.kind_decides(kind).map(|passes| !passes),
+            Self::Check(Check::Kind(wanted)) => Some(*wanted == kind),
+            Self::Check(_) => None,
+        }
+    }
+
+    fn names_me(&self) -> bool {
+        match self {
+            Self::All(nodes) | Self::Any(nodes) => nodes.iter().any(Self::names_me),
+            Self::Not(node) => node.names_me(),
+            Self::Check(check) => matches!(check, Check::Field(_, Want::Me)),
+        }
+    }
+}
+
+impl Check {
+    fn matches(&self, item: Item, cx: &Context) -> bool {
+        match self {
+            Self::Kind(kind) => item.kind() == *kind,
+            Self::Unread(unread) => cx.records.is_unread(item.number()) == *unread,
+            Self::Has(field) => field.value(item, cx).is_some(),
+            Self::Field(field, want) => field
+                .value(item, cx)
+                .is_some_and(|value| want.holds(&value, cx)),
+            Self::Word(word, fields) => fields.iter().any(|field| {
+                field
+                    .value(item, cx)
+                    .is_some_and(|value| has_word(&value, word))
+            }),
+        }
+    }
+}
+
+impl Want {
+    fn holds(&self, value: &Value, cx: &Context) -> bool {
+        match (self, value) {
+            (Self::Text { text, whole }, Value::Text(value)) => {
+                let value = value.to_lowercase();
+                if *whole {
+                    value == *text
+                } else {
+                    value.contains(text.as_str())
+                }
+            }
+            (Self::Me, Value::People(logins)) => logins
+                .iter()
+                .any(|login| login.eq_ignore_ascii_case(cx.viewer)),
+            (Self::Login(wanted), Value::People(logins)) => {
+                logins.iter().any(|login| login.to_lowercase() == *wanted)
+            }
+            (Self::Choice(id), Value::Select(value)) => value == id,
+            (Self::Tag(tag), Value::Tags(tags)) => tags.iter().any(|t| t.to_lowercase() == *tag),
+            (Self::Number(op, wanted), Value::Number(number)) => compare(*op, number, wanted),
+            (Self::Age(op, wanted), Value::Time(at)) => {
+                compare(*op, &cx.now.duration_since(*at), wanted)
+            }
+            (Self::Yes(wanted), Value::YesNo(yes)) => yes == wanted,
+            (Self::Ref(number), Value::Refs(numbers)) => numbers.contains(number),
+            _ => false,
+        }
+    }
+}
+
+fn compare<T: Ord>(op: Op, value: &T, wanted: &T) -> bool {
+    match op {
+        Op::Match => value == wanted,
+        Op::Lt => value < wanted,
+        Op::Le => value <= wanted,
+        Op::Gt => value > wanted,
+        Op::Ge => value >= wanted,
+    }
+}
+
+fn has_word(value: &Value, word: &str) -> bool {
+    let has = |text: &str| text.to_lowercase().contains(word);
+    match value {
+        Value::Text(text) => has(text),
+        Value::People(texts) | Value::Tags(texts) => texts.iter().any(|text| has(text)),
+        Value::Number(number) => format!("#{number}").contains(word),
+        _ => false,
+    }
+}
+
+fn node(filter: &Filter, registry: &Registry) -> Result<Node, Error> {
+    let nodes = |filters: &[Filter]| {
+        filters
+            .iter()
+            .map(|filter| node(filter, registry))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Ok(match filter {
+        Filter::And(terms) => Node::All(nodes(terms)?),
+        Filter::Or(values) => Node::Any(nodes(values)?),
+        Filter::Not(inner) => Node::Not(Box::new(node(inner, registry)?)),
+        Filter::Cond(cond) => Node::Check(check(&cond.test, registry)?),
+    })
+}
+
+fn check(test: &Test, registry: &Registry) -> Result<Check, Error> {
+    Ok(match test {
+        Test::Kind(kind) => Check::Kind(*kind),
+        Test::Unread(unread) => Check::Unread(*unread),
+        Test::Has(key) => Check::Has(lookup(key, registry)?.clone()),
+        Test::Yes(key) => is_yes(key, registry)?,
+        Test::Field(key, operand) => {
+            let field = lookup(key, registry)?;
+            Check::Field(field.clone(), want(field, operand)?)
+        }
+        Test::Word(word) => Check::Word(
+            word.to_lowercase(),
+            SEARCHED
+                .iter()
+                .filter_map(|key| registry.get(key).cloned())
+                .collect(),
+        ),
+    })
+}
+
+fn lookup<'r>(key: &Key, registry: &'r Registry) -> Result<&'r Field, Error> {
+    registry
+        .get(&key.name)
+        .ok_or_else(|| error(key.span.clone(), not_a_field(&key.name, registry)))
+}
+
+pub fn not_a_field(name: &str, registry: &Registry) -> String {
+    let keys = registry.fields().iter().map(|field| field.key.as_str());
+    format!("{name} is not a field. The fields are {}.", join(keys))
+}
+
+fn is_yes(key: &Key, registry: &Registry) -> Result<Check, Error> {
+    let message = match registry.get(&key.name) {
+        Some(field) if field.ty == Type::YesNo => {
+            return Ok(Check::Field(field.clone(), Want::Yes(true)));
+        }
+        Some(field) => format!(
+            "{} is a {} field, and is: takes a yes/no one. Write {}:VALUE.",
+            field.key,
+            field.ty.name(),
+            field.key
+        ),
+        None => {
+            let yes_no = registry
+                .fields()
+                .iter()
+                .filter(|field| field.ty == Type::YesNo)
+                .map(|field| field.key.as_str());
+            format!(
+                "is: takes pr, issue, unit, read, unread or a yes/no field, and {} is none of \
+                 them. The yes/no fields are {}.",
+                key.name,
+                join(yes_no)
+            )
+        }
+    };
+    Err(error(key.span.clone(), message))
+}
+
+fn want(field: &Field, operand: &Operand) -> Result<Want, Error> {
+    let key = &field.key;
+    let text = operand.text.as_str();
+    let fail = |message: String| Err(error(operand.span.clone(), message));
+    match (&field.ty, operand.op) {
+        (Type::Number | Type::Scale { .. }, op) => match text.parse() {
+            Ok(number) if !operand.quoted => Ok(Want::Number(op, number)),
+            _ => fail(format!(
+                "{text} is not a whole number, which {key} takes, as in {key}:>=3."
+            )),
+        },
+        (Type::Time, Op::Match) => fail(format!(
+            "{key} is a time. Say how long ago with < or >, as in {key}:<7d."
+        )),
+        (Type::Time, op) => Ok(Want::Age(op, operand.ago()?)),
+        (ty, op) if op != Op::Match => fail(format!(
+            "{key} is a {} field, and {} compares only numbers and times. Write {key}:VALUE.",
+            ty.name(),
+            op.symbol()
+        )),
+        (Type::Text, _) => Ok(Want::Text {
+            text: text.to_lowercase(),
+            whole: field.is_whole(),
+        }),
+        (Type::People, _) if operand.is_me() => Ok(Want::Me),
+        (Type::People, _) => Ok(Want::Login(
+            text.strip_prefix('@').unwrap_or(text).to_lowercase(),
+        )),
+        (Type::Select(choices), _) => {
+            let choice = choices.iter().find(|choice| {
+                choice.id.eq_ignore_ascii_case(text) || choice.name.eq_ignore_ascii_case(text)
+            });
+            match choice {
+                Some(choice) => Ok(Want::Choice(choice.id.clone())),
+                None => fail(format!(
+                    "{key} has no option {text}. Its options are {}.",
+                    join(choices.iter().map(|choice| choice.id.as_str()))
+                )),
+            }
+        }
+        (Type::Tags, _) => Ok(Want::Tag(text.to_lowercase())),
+        (Type::YesNo, _) => match text.to_ascii_lowercase().as_str() {
+            "yes" => Ok(Want::Yes(true)),
+            "no" => Ok(Want::Yes(false)),
+            _ => fail(format!("{key} takes yes or no, not {text}.")),
+        },
+        (Type::Refs, _) => match text.strip_prefix('#').unwrap_or(text).parse() {
+            Ok(number) => Ok(Want::Ref(number)),
+            Err(_) => fail(format!(
+                "{key} takes the number of a pull request or an issue, as in {key}:108, not \
+                 {text}."
+            )),
+        },
+    }
+}
+
+fn join<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    names.collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]
@@ -888,5 +1219,485 @@ mod tests {
         let error = parse(query).unwrap_err();
         assert_eq!(error.span, 12..query.len());
         assert_eq!(error.to_string(), error.message);
+    }
+
+    #[test]
+    fn a_filter_lists_the_field_names_it_writes() {
+        let filter = parse("is:pr -is:quiet login no:labels effort:>3,<1 is:unread").unwrap();
+        let keys: Vec<&str> = filter.keys().iter().map(|key| key.name.as_str()).collect();
+        assert_eq!(keys, ["quiet", "labels", "effort", "effort"]);
+    }
+
+    #[test]
+    fn an_error_shows_carets_under_its_part_of_the_query() {
+        let query = "café effortt:>3";
+        let error = Query::new(query, &Registry::new([])).unwrap_err();
+        let shown = error.show(query);
+        let lines: Vec<&str> = shown.lines().collect();
+        assert!(lines[0].starts_with("effortt is not a field."), "{shown}");
+        assert_eq!(lines[1..], ["  café effortt:>3", "       ^^^^^^^"]);
+        let error = parse("\"login").unwrap_err();
+        assert_eq!(error.show("\"login").lines().last(), Some("  ^^^^^^"));
+    }
+
+    mod eval {
+        use std::collections::BTreeMap;
+
+        use jiff::Timestamp;
+
+        use super::super::*;
+        use crate::fields::{Context, Item, Registry};
+        use crate::model::{Issue, IssueComment, Pr, ReviewState, Threads};
+        use crate::records::{self, Records};
+        use crate::rules::{IssueRow, IssueStatus, Row, Status};
+
+        fn at(day: i8) -> Timestamp {
+            format!("2026-12-{day:02}T12:00:00Z").parse().unwrap()
+        }
+
+        fn pr() -> Row {
+            Row {
+                pr: Pr {
+                    number: 7,
+                    title: "Fix the Login page".into(),
+                    url: String::new(),
+                    author: "Ann".into(),
+                    base: "main".into(),
+                    head: "fix-login".into(),
+                    head_oid: "0123456789abcdef".into(),
+                    is_draft: false,
+                    is_fork: false,
+                    updated_at: at(3),
+                    decision: None,
+                    labels: vec!["ui".into()],
+                    assignees: vec!["cat".into()],
+                    requested: vec!["bob".into()],
+                    reviews: Vec::new(),
+                    pushed_at: None,
+                    checks: None,
+                    comments: Vec::new(),
+                    threads: Threads::default(),
+                    closes: Vec::new(),
+                },
+                status: Status::ChangesRequested,
+                standing: vec![("dan".into(), ReviewState::ChangesRequested)],
+                changes_asked: None,
+                depends_on: Some(5),
+            }
+        }
+
+        fn issue() -> IssueRow {
+            IssueRow {
+                issue: Issue {
+                    number: 9,
+                    title: "Login fails on Safari".into(),
+                    url: String::new(),
+                    author: "eve".into(),
+                    author_on_team: false,
+                    created_at: at(1),
+                    updated_at: at(9),
+                    milestone: None,
+                    labels: vec!["bug".into(), "Safari".into()],
+                    assignees: Vec::new(),
+                    thumbs_up: 0,
+                    comment_count: 4,
+                    comments: vec![IssueComment {
+                        author: "me".into(),
+                        on_team: true,
+                        is_bot: false,
+                        at: at(8),
+                    }],
+                    latest: None,
+                    fixes: vec![7, 8],
+                },
+                status: IssueStatus::FixOpen,
+                quiet: true,
+            }
+        }
+
+        fn passing_with(query: &str, rows: &[Item], records: &Records) -> Vec<u64> {
+            let registry = Registry::new([]);
+            let query = Query::new(query, &registry).unwrap_or_else(|e| panic!("{query}: {e}"));
+            let cx = Context {
+                viewer: "me",
+                now: at(10),
+                records,
+                marks: Vec::new(),
+            };
+            rows.iter()
+                .filter(|&&item| query.matches(item, &cx))
+                .map(|item| item.number())
+                .collect()
+        }
+
+        fn passing(query: &str) -> Vec<u64> {
+            let (pr, issue) = (pr(), issue());
+            passing_with(
+                query,
+                &[Item::Pr(&pr), Item::Issue(&issue)],
+                &Records::default(),
+            )
+        }
+
+        fn fails(query: &str) -> (&str, String) {
+            match Query::new(query, &Registry::new([])) {
+                Ok(_) => panic!("{query} compiled"),
+                Err(e) => (&query[e.span], e.message),
+            }
+        }
+
+        #[test]
+        fn an_empty_query_passes_everything() {
+            assert_eq!(passing(""), [7, 9]);
+        }
+
+        #[test]
+        fn is_pr_and_is_issue_ask_for_a_kind() {
+            assert_eq!(passing("is:pr"), [7]);
+            assert_eq!(passing("is:issue"), [9]);
+            assert_eq!(passing("-is:pr"), [9]);
+            assert_eq!(passing("is:pr,issue"), [7, 9]);
+            assert_eq!(passing("is:unit"), [0; 0], "no item is a unit yet");
+            assert_eq!(passing("kind:issue"), [9]);
+        }
+
+        #[test]
+        fn spaces_mean_and_commas_or_and_a_minus_not() {
+            assert_eq!(passing("is:pr label:ui"), [7]);
+            assert_eq!(passing("is:pr label:bug"), [0; 0]);
+            assert_eq!(passing("label:bug,ui"), [7, 9]);
+            assert_eq!(passing("-label:bug,ui"), [0; 0]);
+            assert_eq!(passing("-label:ui"), [9]);
+        }
+
+        #[test]
+        fn text_matches_a_part_ignoring_case() {
+            assert_eq!(passing("title:login"), [7, 9]);
+            assert_eq!(passing("title:\"THE LOGIN\""), [7]);
+            assert_eq!(passing("title:safari"), [9]);
+            assert_eq!(passing("title:logout"), [0; 0]);
+        }
+
+        #[test]
+        fn a_branch_matches_whole_ignoring_case() {
+            assert_eq!(passing("base:main"), [7]);
+            assert_eq!(passing("base:MAIN"), [7]);
+            assert_eq!(
+                passing("base:mai"),
+                [0; 0],
+                "a part of a branch is another branch"
+            );
+            assert_eq!(passing("-base:main"), [9], "an issue has no base");
+        }
+
+        #[test]
+        fn people_take_a_login_or_at_me() {
+            assert_eq!(passing("author:ann"), [7]);
+            assert_eq!(passing("author:@ANN"), [7]);
+            assert_eq!(passing("author:an"), [0; 0], "a login matches whole");
+            assert_eq!(passing("requested:bob reviewed_by:dan assignee:cat"), [7]);
+            assert_eq!(passing("involves:@me"), [9], "me commented on #9");
+            assert_eq!(passing("involves:dan"), [7], "dan reviewed #7");
+            assert_eq!(passing("author:\"@me\""), [0; 0], "in quotes it is a login");
+        }
+
+        #[test]
+        fn a_select_field_matches_an_option_by_id_or_name() {
+            assert_eq!(passing("status:changes_requested"), [7]);
+            assert_eq!(passing("status:\"Changes Requested\""), [7]);
+            assert_eq!(passing("status:FIX_OPEN"), [9]);
+            assert_eq!(passing("status:reviewed,fix_open"), [9]);
+            assert_eq!(passing("-status:reviewed"), [7, 9]);
+        }
+
+        #[test]
+        fn tags_match_one_tag_whole_ignoring_case() {
+            assert_eq!(passing("label:safari"), [9]);
+            assert_eq!(passing("label:saf"), [0; 0]);
+            assert_eq!(passing("label:\"Safari\""), [9]);
+        }
+
+        #[test]
+        fn numbers_take_each_operator() {
+            assert_eq!(passing("comments:4"), [9]);
+            assert_eq!(passing("comments:>3"), [9]);
+            assert_eq!(passing("comments:>4"), [0; 0]);
+            assert_eq!(passing("comments:>=4"), [9]);
+            assert_eq!(passing("comments:<4"), [0; 0]);
+            assert_eq!(passing("comments:<=4"), [9]);
+            assert_eq!(passing("number:<8"), [7]);
+            assert_eq!(
+                passing("comments:<5"),
+                [9],
+                "a pull request has no comment count"
+            );
+        }
+
+        #[test]
+        fn times_compare_how_long_ago() {
+            assert_eq!(passing("updated:<7d"), [9]);
+            assert_eq!(passing("updated:<=7d"), [7, 9]);
+            assert_eq!(passing("updated:>1d"), [7]);
+            assert_eq!(passing("updated:>=1d"), [7, 9]);
+            assert_eq!(passing("updated:<25h"), [9]);
+            assert_eq!(passing("updated:<1w"), [9]);
+            assert_eq!(passing("updated:<30min"), [0; 0]);
+        }
+
+        #[test]
+        fn a_yes_no_field_takes_is_or_yes_or_no() {
+            assert_eq!(passing("is:quiet"), [9]);
+            assert_eq!(passing("quiet:yes"), [9]);
+            assert_eq!(passing("quiet:NO"), [0; 0]);
+            assert_eq!(passing("-is:quiet"), [7]);
+            assert_eq!(passing("is:draft"), [0; 0]);
+            assert_eq!(passing("draft:no"), [7], "an issue has no draft field");
+            assert_eq!(passing("-is:draft"), [7, 9]);
+        }
+
+        #[test]
+        fn refs_take_a_number() {
+            assert_eq!(passing("fixes:7"), [9]);
+            assert_eq!(passing("fix:#8"), [9]);
+            assert_eq!(passing("fixes:6"), [0; 0]);
+            assert_eq!(passing("depends_on:5"), [7]);
+        }
+
+        #[test]
+        fn has_and_no_ask_whether_a_field_has_a_value() {
+            assert_eq!(passing("has:assignees"), [7]);
+            assert_eq!(passing("no:assignees"), [9]);
+            assert_eq!(passing("has:fixes"), [9]);
+            assert_eq!(passing("no:note"), [7, 9]);
+            assert_eq!(
+                passing("has:draft"),
+                [7],
+                "a yes/no field always has a value"
+            );
+        }
+
+        #[test]
+        fn plain_words_search_title_author_number_and_labels_one_by_one() {
+            assert_eq!(passing("login"), [7, 9]);
+            assert_eq!(
+                passing("LOGIN safari"),
+                [9],
+                "Safari in the title and a label"
+            );
+            assert_eq!(passing("ann"), [7], "the author");
+            assert_eq!(passing("bug"), [9], "a label");
+            assert_eq!(passing("#7"), [7]);
+            assert_eq!(passing("9"), [9]);
+            assert_eq!(passing("\"login page\""), [7], "quotes make a phrase");
+            assert_eq!(passing("page login"), [7], "words in any order");
+            assert_eq!(passing("-login"), [0; 0]);
+        }
+
+        #[test]
+        fn is_unread_was_and_changed_read_the_inbox() {
+            let (pr, issue) = (pr(), issue());
+            let rows = [Item::Pr(&pr), Item::Issue(&issue)];
+            let mut records = Records::default();
+            let pull = records::Kind::Pr;
+            records.observe(pull, &[7], &[(7, "author_responded")], at(1));
+            records.observe(records::Kind::Issue, &[9], &[(9, "fix_open")], at(1));
+            let passing = |query, records: &Records| passing_with(query, &rows, records);
+            assert_eq!(passing("is:unread", &records), [0; 0], "the first read");
+            assert_eq!(passing("is:read", &records), [7, 9]);
+            records.observe(pull, &[7], &[(7, "changes_requested")], at(9));
+            assert_eq!(passing("is:unread", &records), [7]);
+            assert_eq!(passing("is:read", &records), [9]);
+            assert_eq!(passing("was:author_responded", &records), [7]);
+            assert_eq!(passing("was:\"Author Responded\"", &records), [7]);
+            assert_eq!(passing("has:was", &records), [7]);
+            assert_eq!(passing("changed:<2d", &records), [7]);
+            assert_eq!(passing("changed:<1d", &records), [0; 0]);
+            records.mark(7, true, at(10));
+            assert_eq!(passing("is:unread", &records), [0; 0]);
+            assert_eq!(passing("was:author_responded", &records), [0; 0]);
+            assert_eq!(
+                passing("changed:<2d", &records),
+                [7],
+                "it still changed then"
+            );
+        }
+
+        #[test]
+        fn a_query_knows_which_kinds_it_can_pass() {
+            let registry = Registry::new([]);
+            let kinds = |query: &str| {
+                let query = Query::new(query, &registry).unwrap();
+                (query.can_match(Kind::Pr), query.can_match(Kind::Issue))
+            };
+            assert_eq!(kinds(""), (true, true));
+            assert_eq!(kinds("label:bug"), (true, true));
+            assert_eq!(kinds("is:pr label:bug"), (true, false));
+            assert_eq!(kinds("-is:pr"), (false, true));
+            assert_eq!(kinds("is:pr,issue"), (true, true));
+            assert_eq!(kinds("is:pr is:issue"), (false, false));
+            assert_eq!(kinds("is:pr,unit"), (true, false));
+            assert_eq!(kinds("-is:issue,unit"), (true, false));
+            assert_eq!(kinds("-label:bug"), (true, true));
+        }
+
+        #[test]
+        fn a_query_knows_whether_it_asks_for_the_viewer() {
+            let registry = Registry::new([]);
+            let names_me = |query: &str| Query::new(query, &registry).unwrap().names_me();
+            assert!(names_me("involves:@me"));
+            assert!(names_me("is:pr -author:ann,@me"));
+            assert!(!names_me("author:ann \"@me\" title:@me"));
+        }
+
+        #[test]
+        fn a_field_that_does_not_exist_is_an_error_that_lists_the_fields() {
+            let (at, message) = fails("is:pr effortt:>3");
+            assert_eq!(at, "effortt");
+            assert!(
+                message.starts_with("effortt is not a field. The fields are number, kind, title,"),
+                "{message}"
+            );
+            assert!(message.contains(", involves, labels,"), "{message}");
+            assert_eq!(fails("has:effort").0, "effort");
+            assert_eq!(fails("-no:effort").0, "effort");
+            let registry = Registry::new([("ci", 'c')]);
+            let message = Query::new("x:1", &registry).unwrap_err().message;
+            assert!(message.ends_with(", plugin.ci."), "{message}");
+            assert!(Query::new("plugin.ci:✓", &registry).is_ok());
+        }
+
+        #[test]
+        fn is_takes_a_kind_read_unread_or_a_yes_no_field() {
+            let (part, message) = fails("is:open");
+            assert_eq!(part, "open");
+            assert!(
+                message.starts_with(
+                    "is: takes pr, issue, unit, read, unread or a yes/no field, and open is \
+                     none of them. The yes/no fields are draft, "
+                ),
+                "{message}"
+            );
+            assert!(message.contains(", quiet"), "{message}");
+            assert_eq!(
+                fails("-is:status"),
+                (
+                    "status",
+                    "status is a select field, and is: takes a yes/no one. Write status:VALUE."
+                        .into()
+                )
+            );
+        }
+
+        #[test]
+        fn only_numbers_and_times_take_an_operator() {
+            for (query, at, ty) in [
+                ("title:>a", ">a", "text"),
+                ("author:<=ann", "<=ann", "people"),
+                ("status:>reviewed", ">reviewed", "select"),
+                ("label:>=bug", ">=bug", "tags"),
+                ("quiet:<yes", "<yes", "yes/no"),
+                ("fixes:>7", ">7", "refs"),
+            ] {
+                let (part, message) = fails(query);
+                assert_eq!(part, at, "{query}");
+                let key = &query[..query.find(':').unwrap()];
+                let key = if key == "label" { "labels" } else { key };
+                let op = Op::WRITTEN
+                    .into_iter()
+                    .find(|op| at.starts_with(op.symbol()))
+                    .unwrap();
+                assert_eq!(
+                    message,
+                    format!(
+                        "{key} is a {ty} field, and {} compares only numbers and times. Write \
+                         {key}:VALUE.",
+                        op.symbol()
+                    ),
+                    "{query}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_value_its_field_cannot_take_says_so() {
+            assert_eq!(
+                fails("comments:>three"),
+                (
+                    ">three",
+                    "three is not a whole number, which comments takes, as in comments:>=3.".into()
+                )
+            );
+            assert_eq!(
+                fails("comments:\"3\"").0,
+                "\"3\"",
+                "a number in quotes is text"
+            );
+            assert_eq!(
+                fails("updated:7d"),
+                (
+                    "7d",
+                    "updated is a time. Say how long ago with < or >, as in updated:<7d.".into()
+                )
+            );
+            assert_eq!(
+                fails("changed:<1y"),
+                (
+                    "<1y",
+                    "1y is not a time before now. Write a number and min, h, d or w, as in 7d."
+                        .into()
+                )
+            );
+            let (part, message) = fails("status:reviewd");
+            assert_eq!(part, "reviewd");
+            assert_eq!(
+                message,
+                "status has no option reviewd. Its options are not_reviewed, review_requested, \
+                 changes_requested, author_responded, reviewed, new, assigned, answered, \
+                 needs_reply, fix_open."
+            );
+            assert_eq!(fails("kind:unit").0, "unit", "no item is a unit yet");
+            assert_eq!(
+                fails("quiet:maybe"),
+                ("maybe", "quiet takes yes or no, not maybe.".into())
+            );
+            assert_eq!(
+                fails("fixes:abc"),
+                (
+                    "abc",
+                    "fixes takes the number of a pull request or an issue, as in fixes:108, \
+                     not abc."
+                        .into()
+                )
+            );
+            assert_eq!(fails("label:bug status:x,reviewed").0, "x", "after a comma");
+        }
+
+        #[test]
+        fn a_plugin_mark_matches_whole() {
+            let row = pr();
+            let shown = BTreeMap::from([(
+                7,
+                crate::plugins::Shown {
+                    mark: Some('✓'),
+                    ..Default::default()
+                },
+            )]);
+            let registry = Registry::new([("ci", 'c')]);
+            let records = Records::default();
+            let cx = Context {
+                viewer: "me",
+                now: at(10),
+                records: &records,
+                marks: vec![("ci", &shown)],
+            };
+            let passes = |query| {
+                Query::new(query, &registry)
+                    .unwrap()
+                    .matches(Item::Pr(&row), &cx)
+            };
+            assert!(passes("plugin.ci:✓"));
+            assert!(passes("has:plugin.ci"));
+            assert!(!passes("plugin.ci:x"));
+        }
     }
 }

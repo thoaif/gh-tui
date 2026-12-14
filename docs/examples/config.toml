@@ -1,0 +1,49 @@
+# Changes you might make to the defaults, for ~/.config/gh-tui/config.toml. A test loads
+# this file, so every example here works as written.
+#
+# The TUI does not draw views yet: for now gh-tui only checks them when it loads the config.
+
+# A view of your own: the pull requests waiting for your review, the oldest first.
+[view.waiting]
+filter = "is:pr requested:@me"
+columns = ["number", "title", "author", "updated"]
+sort = "updated"
+tiles = "status"
+
+# Bugs that nobody is assigned to.
+[view.triage]
+filter = "is:issue label:bug no:assignees"
+columns = ["number", "title", "labels", "author", "updated"]
+sort = "-updated"
+
+# A view with the name of a default view replaces it: Mine without the issues.
+[view.mine]
+filter = "is:pr involves:@me -is:draft"
+columns = ["number", "title", "status", "notes", "updated"]
+sort = "-updated"
+tiles = "status"
+
+# A field of your own, which `gh-tui set 104 effort=3` sets, and a view that reads it.
+[field.effort]
+on = "pr"
+type = "scale"
+min = 1
+max = 5
+
+[view.heavy]
+filter = "is:pr effort:>=4"
+columns = ["number", "title", "effort", "status", "updated"]
+sort = "-effort"
+
+# Hide a default view.
+[view.stacks]
+hidden = true
+
+# A view of one repository only.
+[repo."OWNER/NAME".view.release]
+filter = "is:pr base:release/1.x"
+columns = ["number", "title", "status", "author", "updated"]
+
+# The order of the tabs. Views left out come after.
+[views]
+order = ["inbox", "waiting", "mine", "list"]

@@ -16,4 +16,5 @@ pub mod rules;
 pub mod stored;
 pub mod ui;
 pub mod units;
+pub mod views;
 mod worker;
