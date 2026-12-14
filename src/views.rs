@@ -80,7 +80,6 @@ pub struct Sort {
 }
 
 impl Sort {
-    /// Reads `updated`, or `-updated` for the other way round.
     pub fn new(text: &str) -> Self {
         let (field, descending) = match text.strip_prefix('-') {
             Some(field) => (field, true),
@@ -99,8 +98,6 @@ impl Sort {
         format!("{minus}{}", self.field)
     }
 
-    /// An item with no value comes last, either way. Items with the same value go by
-    /// number.
     pub fn compare(&self, a: Item, b: Item, registry: &Registry, cx: &Context) -> Ordering {
         let by_value = match registry.get(&self.field) {
             Some(field) => match (field.value(a, cx), field.value(b, cx)) {
@@ -148,7 +145,6 @@ fn compare_values(a: &Value, b: &Value, ty: &Type) -> Ordering {
 }
 
 impl View {
-    /// The name a tab shows: `my_move` is My move.
     pub fn title(&self) -> String {
         let mut chars = self.name.chars();
         let Some(first) = chars.next() else {

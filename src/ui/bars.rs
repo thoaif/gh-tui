@@ -31,8 +31,6 @@ struct Tile {
 }
 
 impl App {
-    /// How many items each tile of the tab counts, among those that pass every condition
-    /// but the tile's.
     pub(super) fn counts(&self) -> Vec<usize> {
         let tab = self.here();
         let items = self.passing(self.tab, false);
@@ -119,8 +117,6 @@ impl App {
         }
     }
 
-    /// The tabs, then filter chips from the right edge. `extra_chips` is true when the
-    /// tiles leave out the extra tiles, such as Quiet's, so a chip counts each instead.
     pub(super) fn tabs_row(
         &mut self,
         frame: &mut Frame,
@@ -241,7 +237,6 @@ impl App {
         }
     }
 
-    /// How many of tab `at`'s items its badge counts, when it has a badge and counts any.
     fn badge(&self, at: usize) -> Option<usize> {
         let tab = &self.tabs[at];
         let (Ok(saved), Some(badge)) = (&tab.saved, &tab.badge) else {
@@ -256,8 +251,6 @@ impl App {
         (count > 0).then_some(count)
     }
 
-    /// The tabs that fit in `room` columns, with room for how many are left out, as a run
-    /// from the first to before the last. The run holds the current tab.
     fn tabs_shown(&self, room: usize) -> (usize, usize) {
         let widths: Vec<usize> = (0..self.tabs.len())
             .map(|at| {
@@ -319,8 +312,6 @@ impl App {
         }
     }
 
-    /// The tiles of the current tab, with the extra ones, such as Quiet's, when
-    /// `with_extra`.
     fn tile_items(&self, counts: &[usize], with_extra: bool) -> Vec<Tile> {
         self.here()
             .tiles
@@ -526,7 +517,6 @@ impl App {
                 (key.key.to_string(), name, Action::Plugin(i))
             })
             .collect();
-        // The tab that Tab goes to, in lower case.
         let next = self.tabs[(self.tab + 1) % self.tabs.len()]
             .view
             .title()
@@ -772,7 +762,6 @@ impl App {
         ] {
             keys.push((k.into(), h.into()));
         }
-        // Plugins act on pull requests, so their keys are listed where those show.
         if tab.prs {
             for (_, key) in &self.plugin_keys {
                 keys.push((key.key.to_string(), key.help.clone()));

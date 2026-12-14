@@ -132,13 +132,11 @@ enum Action {
     Last,
     ToggleDetail,
     ScrollDetail(i16),
-    /// The tab at this place.
     View(usize),
     /// Tab and Shift+Tab: the next or the previous tab.
     StepView(isize),
     Views,
     Sort,
-    /// The tile at this place among the tab's tiles.
     Tile(usize),
     ShowAll,
     Mine,
@@ -241,7 +239,6 @@ pub struct App {
     /// What kept a plugin or a key out. They show in the error row.
     problems: Vec<String>,
     fields: Registry,
-    /// The repository's fields of your own, which `fields` holds after the plugins'.
     stored: Vec<StoredField>,
 
     viewer: String,
@@ -255,7 +252,6 @@ pub struct App {
 
     /// The open issues, once read.
     issue_rows: Vec<IssueRow>,
-    /// When the issues were last read: `None` until a view that can show them first asks.
     issues_read: Option<Timestamp>,
     /// False when the repository has issues turned off.
     issues_enabled: bool,
@@ -269,7 +265,6 @@ pub struct App {
     tab: usize,
     /// The search is being typed in the key bar.
     searching: bool,
-    /// Why the search typed is not a query yet.
     search_error: Option<String>,
     detail_open: bool,
     detail_scroll: u16,
@@ -487,8 +482,6 @@ impl App {
         self.read_what_is_open();
     }
 
-    /// Unselects, in every tab, the items of `kind` that are no longer open. True when the
-    /// tab shown lost its selection.
     fn forget_closed(&mut self, kind: ItemKind) -> bool {
         let gone: Vec<bool> = self
             .tabs
@@ -556,7 +549,6 @@ impl App {
     }
 
     fn mark(&mut self, number: u64, read: bool) -> bool {
-        // A row read here stays until you leave the tab, as the Inbox needs.
         if read && self.order().iter().any(|id| id.number == number) {
             let tab = self.here_mut();
             if !tab.kept.contains(&number) {
@@ -590,7 +582,6 @@ impl App {
         for plugin in plugins {
             let index = self.plugins.len();
             for key in &plugin.keys {
-                // Plugin keys work where pull requests show.
                 let builtin =
                     Self::builtin_action(Keys::PULL_REQUESTS, KeyCode::Char(key.key), false);
                 let owner = if builtin.is_some() {
@@ -809,14 +800,11 @@ impl App {
         self.issue_row(id.number)
     }
 
-    /// The pull request or issue selected in the current tab.
     fn selected_number(&self) -> Option<u64> {
         let id = self.here().selected?;
         self.item(id).map(Item::number)
     }
 
-    /// The records as `tab` reads them: the items read while it listed them are still
-    /// unread there, so that they stay, and their `was` with them.
     fn view_records(&self, tab: &Tab) -> Cow<'_, Records> {
         if tab.kept.is_empty() {
             return Cow::Borrowed(&self.records);
@@ -828,7 +816,6 @@ impl App {
         Cow::Owned(records)
     }
 
-    /// The pull requests and issues of the kinds `tab`'s filter can pass.
     fn items_of(&self, tab: &Tab) -> Vec<Item<'_>> {
         let prs = self.rows.iter().filter(|_| tab.prs).map(Item::Pr);
         let issues = self
@@ -839,8 +826,6 @@ impl App {
         prs.chain(issues).collect()
     }
 
-    /// What tab `at` lists, in its order. Without `tiles`, as if no tile were picked:
-    /// what the tiles count among.
     fn passing(&self, at: usize, tiles: bool) -> Vec<Item<'_>> {
         let tab = &self.tabs[at];
         let Ok(saved) = &tab.saved else {
@@ -864,14 +849,12 @@ impl App {
         items
     }
 
-    /// How `tab` sorts. Stacks keep the order of their trees.
     fn sort_of<'t>(&self, tab: &'t Tab) -> Option<&'t Sort> {
         tab.sort
             .as_ref()
             .filter(|_| tab.view.layout == views::Layout::Table)
     }
 
-    /// The items the current tab lists, in its order.
     fn order(&self) -> Vec<Id> {
         match self.here().view.layout {
             views::Layout::Stacks => stacks::lines(self)
@@ -895,7 +878,6 @@ impl App {
         }
     }
 
-    /// Moves the selection `by` places among what the current tab lists.
     fn move_selection(&mut self, by: isize) {
         let order = self.order();
         if order.is_empty() {
@@ -914,8 +896,6 @@ impl App {
         self.select(order[next as usize]);
     }
 
-    /// When a filter has taken the selected item out of the list, selects the next one
-    /// that is still there. With nothing selected, selects the first.
     fn keep_selection_listed(&mut self) {
         if self.editor.is_some() {
             return;
@@ -935,7 +915,6 @@ impl App {
         }
     }
 
-    /// The first of `order` that comes after `id`: in the tab's sort, or by number.
     fn after(&self, id: Id, order: &[Id]) -> Option<Id> {
         let tab = self.here();
         match (self.sort_of(tab), self.item(id)) {
@@ -951,7 +930,6 @@ impl App {
         }
     }
 
-    /// The items the current tab's saved filter passes, without the conditions on top.
     fn in_view(&self) -> Vec<Item<'_>> {
         let tab = self.here();
         let Ok(saved) = &tab.saved else {
@@ -963,7 +941,6 @@ impl App {
         items.filter(|&item| saved.matches(item, &cx)).collect()
     }
 
-    /// The labels of the tab's items, the most used first.
     fn labels(&self) -> Vec<String> {
         let mut counts: Vec<(&String, usize)> = Vec::new();
         let items = self.in_view();
@@ -1014,8 +991,6 @@ impl App {
         }
     }
 
-    /// Takes what `/` has typed. A query that does not work yet leaves the one before it,
-    /// and says why.
     fn set_search(&mut self, text: String) {
         let fields = &self.fields;
         let tab = &mut self.tabs[self.tab];
@@ -1028,7 +1003,6 @@ impl App {
         }
     }
 
-    /// Shows the tab at `at`. On a first visit it keeps the selection, when it lists it.
     fn show_view(&mut self, at: usize) {
         if at != self.tab && at < self.tabs.len() {
             let carried = self.here().selected;
@@ -1045,7 +1019,6 @@ impl App {
         self.want_issues();
     }
 
-    /// Asks for the issues the first time a tab that can show them opens.
     fn want_issues(&mut self) {
         if self.here().issues {
             self.ask_for_issues();
@@ -1067,8 +1040,6 @@ impl App {
         self.show_view((self.tab as isize + by).rem_euclid(count) as usize);
     }
 
-    /// Shows `id` with its details: in this tab if its saved filter passes it, or else in
-    /// the first tab whose does. The tab's conditions go if they hide it.
     fn go_to(&mut self, id: Id) -> bool {
         let target = {
             let Some(item) = self.item(id) else {
@@ -1141,7 +1112,6 @@ impl App {
         }
     }
 
-    /// The base branches of the tab's pull requests, the most used first.
     fn targets(&self) -> Vec<String> {
         let mut counts: Vec<(String, usize)> = Vec::new();
         for row in self.in_view().into_iter().filter_map(Item::pr) {
@@ -1186,7 +1156,6 @@ impl App {
         self.open_picker(Purpose::View, "Views", items);
     }
 
-    /// Opens the picker of what the current tab sorts by: each of its columns, either way.
     fn pick_sort(&mut self) {
         let tab = self.here();
         if tab.view.layout == views::Layout::Stacks {
@@ -1261,7 +1230,6 @@ impl App {
         }
     }
 
-    /// The number and link of the pull request or issue selected in the current tab.
     fn selected_link(&self) -> Option<(u64, String)> {
         let item = self.item(self.here().selected?)?;
         let url = match item {
@@ -1854,8 +1822,6 @@ impl App {
         }
     }
 
-    /// What a key does: gh-tui's own keys first, then the plugins'. Plugins act on pull
-    /// requests, so their keys do nothing in a tab of issues only.
     fn action_for(&self, code: KeyCode) -> Option<Action> {
         let detail = self.detail_open && self.selected_number().is_some();
         Self::builtin_action(self.here().keys(), code, detail).or_else(|| match code {
@@ -1868,8 +1834,6 @@ impl App {
         })
     }
 
-    /// What one of gh-tui's own keys does in a tab with `keys`. `detail` is true while the
-    /// details are open.
     fn builtin_action(keys: Keys, code: KeyCode, detail: bool) -> Option<Action> {
         Some(match code {
             KeyCode::Char('j') | KeyCode::Down => Action::Move(1),

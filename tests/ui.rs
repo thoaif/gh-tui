@@ -140,7 +140,6 @@ impl Screen {
         }
     }
 
-    /// Opens a view with the view picker.
     fn open(&mut self, view: &str) {
         self.keys(&format!("v{view}"));
         self.press(KeyCode::Enter);
@@ -1274,7 +1273,6 @@ fn an_issue_that_changed_is_unread_on_the_issues_tab() {
     assert_eq!(screen.unread(), [78], "a read of pull requests keeps it");
 }
 
-/// The names of the tabs, as the tab bar shows them.
 fn tab_bar(screen: &Screen) -> String {
     screen.lines()[1]
         .split("  ")
@@ -1284,7 +1282,6 @@ fn tab_bar(screen: &Screen) -> String {
         .to_owned()
 }
 
-/// The headings of the table, in order.
 fn headings(screen: &Screen) -> Vec<String> {
     let lines = screen.lines();
     let line = lines

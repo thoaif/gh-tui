@@ -60,7 +60,6 @@ impl Worker {
             let mut records_watch = RecordsWatch::new(records_path);
             let mut fetched: Option<Instant> = None;
             let mut read_prs = true;
-            // Issues are read only once a view that can show them has asked.
             let mut issues_wanted = false;
             let mut read_issues = false;
             let mut assigns: Vec<(u64, String)> = Vec::new();

@@ -72,7 +72,6 @@ impl Screen {
         }
     }
 
-    /// Opens a view with the view picker.
     fn open(&mut self, view: &str) {
         self.keys(&format!("v{view}⏎"));
     }
@@ -82,7 +81,6 @@ impl Screen {
         self.draw();
     }
 
-    /// The numbers of the rows of a table, after the kind when it has one.
     fn rows(&self) -> Vec<u64> {
         let buffer = self.terminal.backend().buffer();
         (0..buffer.area.height)
@@ -121,8 +119,6 @@ fn listed(query: &str) -> Vec<u64> {
     listed_by(query, None, &Records::default(), &pulls())
 }
 
-/// The rows that pass `query` with `records`, in the order `sort` gives, as a view lists
-/// them.
 fn listed_by(
     query: &str,
     sort: Option<&views::Sort>,

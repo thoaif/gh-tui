@@ -38,11 +38,9 @@ impl Id {
     }
 }
 
-/// A condition on top of the view's saved filter. The tiles, `m`, `t`, `l` and `/` add
-/// them, and `Esc` clears them.
+/// A condition on top of the view's saved filter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Temp {
-    /// The tile at this place among the tab's tiles.
     Tile(usize),
     Mine,
     Target(String),
@@ -63,12 +61,8 @@ pub(super) struct Tile {
     pub short: String,
     pub paint: Paint,
     pub glyph: Option<&'static str>,
-    /// A yes/no tile after the first field's, which is a chip in the tabs row while the
-    /// tiles have no room for it.
     pub extra: bool,
-    /// One of the first field's options, which the strip splits by.
     pub first: bool,
-    /// The field's name, for the keys' help.
     pub field: String,
     filter: Filter,
     pub query: Query,
@@ -76,21 +70,17 @@ pub(super) struct Tile {
 
 pub(super) struct Tab {
     pub view: View,
-    /// The saved filter, or why it does not work.
     pub saved: Result<Query, String>,
     pub badge: Option<Query>,
-    /// The kinds of item the saved filter can pass.
     pub prs: bool,
     pub issues: bool,
     pub tiles: Vec<Tile>,
     pub temps: Vec<(Temp, Query)>,
-    /// What `/` has typed, which may not be a query yet.
     pub search: String,
     pub sort: Option<Sort>,
     pub selected: Option<Id>,
     pub table: TableState,
     pub list: ListState,
-    /// Items read while this tab listed them. They stay until you leave it.
     pub kept: Vec<u64>,
 }
 
@@ -115,7 +105,6 @@ impl Tab {
         tab
     }
 
-    /// Reads the view and the conditions again with `registry`, as when plugins load.
     pub fn compile(&mut self, registry: &Registry) {
         self.saved = Query::new(&self.view.filter, registry).map_err(|e| e.message);
         let can = |kind| self.saved.as_ref().is_ok_and(|query| query.can_match(kind));
@@ -136,8 +125,6 @@ impl Tab {
         self.temps.iter().any(|(other, _)| other == temp)
     }
 
-    /// Adds `temp`, in place of one of its sort: one tile, one target, one label and one
-    /// search at a time.
     pub fn add(&mut self, temp: Temp, registry: &Registry) -> Result<(), filter::Error> {
         let filter = match &temp {
             Temp::Tile(place) => match self.tiles.get(*place) {
@@ -188,7 +175,6 @@ impl Tab {
         })
     }
 
-    /// The words the search looks for in titles, to mark them there.
     pub fn search_words(&self) -> Vec<String> {
         let Some(Ok(Filter::And(terms))) = self.applied_search().map(filter::parse) else {
             return Vec::new();
@@ -214,7 +200,6 @@ impl Tab {
     }
 }
 
-/// What decides which of gh-tui's keys work in a tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Keys {
     pub prs: bool,
@@ -223,8 +208,6 @@ pub(super) struct Keys {
 }
 
 impl Keys {
-    /// A view of pull requests only, with a tile for each status: the keys a plugin cannot
-    /// take.
     pub const PULL_REQUESTS: Self = Self {
         prs: true,
         issues: false,
@@ -251,9 +234,6 @@ fn condition(key: &str, value: &str, quoted: bool) -> Filter {
     })
 }
 
-/// The tiles for the fields `keys`: one for each option of a select field, on the kinds of
-/// item the tab shows, and one for the yes of a yes/no field. Where pull requests and issues
-/// mix, an issue status shares the tile of the pull request status for the same move.
 fn tiles(keys: &[String], registry: &Registry, prs: bool, issues: bool) -> Vec<Tile> {
     let mut tiles = Vec::new();
     for (place, key) in keys.iter().enumerate() {
@@ -329,7 +309,6 @@ fn tiles(keys: &[String], registry: &Registry, prs: bool, issues: bool) -> Vec<T
     tiles
 }
 
-/// A query no item passes, for a tile whose field went away.
 fn nothing() -> Query {
     Query::new("is:pr is:issue", &Registry::new([])).expect("a query of kinds")
 }

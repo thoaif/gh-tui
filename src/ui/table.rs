@@ -46,9 +46,6 @@ pub(super) enum Width {
     Rest(usize),
 }
 
-/// When a column that can drop shows. `order` is its place in the order columns drop as
-/// the terminal narrows, 0 the first. They are tried the other way round, and each joins
-/// if the title still keeps `title_keeps` columns beside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Drops {
     pub order: usize,
@@ -256,7 +253,6 @@ pub(super) struct Laid {
 }
 
 impl App {
-    /// What fields read, with `records`: the app's, or a tab's.
     pub(super) fn context<'a>(&'a self, records: &'a Records) -> Context<'a> {
         Context {
             viewer: &self.viewer,
@@ -270,8 +266,7 @@ impl App {
         }
     }
 
-    /// Lays out `items` in the `columns` that fit in `width`, the inside of the table's
-    /// border, as the current tab reads them.
+    /// `width` is the inside of the table's border.
     pub(super) fn lay_table(
         &self,
         items: &[Item],
@@ -567,7 +562,6 @@ impl App {
         }
     }
 
-    /// A title, with the words of the search marked in it: the first place of each.
     pub(super) fn title_spans(&self, title: &str, bold: bool) -> Vec<Span<'static>> {
         let p = self.palette;
         let base = if bold {

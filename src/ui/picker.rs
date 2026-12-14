@@ -50,22 +50,17 @@ struct Match {
     positions: Vec<usize>,
 }
 
-/// What the item picked is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Purpose {
     Plugin {
-        /// The plugin's place in the app's list of plugins.
         plugin: usize,
-        /// The pull requests the call that asked was about.
         numbers: Vec<u64>,
-        /// The action to run with the item picked.
         action: String,
     },
     View,
     Sort,
 }
 
-/// A pick, what is typed and where the selection is.
 pub(super) struct Picker {
     pub purpose: Purpose,
     title: String,
