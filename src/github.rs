@@ -1,6 +1,9 @@
-//! Reads the open pull requests of a repository with one GraphQL query, and assigns the
-//! viewer to one, through the `gh` CLI so that this program holds no token.
+//! Reads the open pull requests of a repository with one GraphQL query and its open
+//! issues with another, reads one issue's or pull request's conversation for its preview,
+//! and assigns the viewer to a pull request or an issue, through the `gh` CLI so that this
+//! program holds no token.
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::process::{Command, Stdio};
 
@@ -8,7 +11,79 @@ use anyhow::{Context as _, Result, bail};
 use jiff::Timestamp;
 use serde::Deserialize;
 
-use crate::model::{Checks, Comment, Decision, Pr, Review, ReviewState, Snapshot, Threads};
+use crate::model::{
+    Checks, Comment, Commit, Conversation, Decision, Issue, IssueComment, Issues, Pr, Review,
+    ReviewPost, ReviewState, ReviewThread, Snapshot, Text, Thread, Threads, TimelineItem,
+};
+
+/// One page of 50 issues costs about 3 of the 5,000 API points an hour. Issues need a
+/// query of their own because `gh --paginate` follows one cursor. Closed pull requests
+/// are left out of the closing references by default.
+const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $endCursor: String) {
+  rateLimit { remaining }
+  repository(owner: $owner, name: $name) {
+    hasIssuesEnabled
+    issues(states: OPEN, first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title url createdAt updatedAt
+        author { __typename login } authorAssociation
+        milestone { title }
+        labels(first: 20) { nodes { name } }
+        assignees(first: 10) { nodes { login } }
+        reactions(content: THUMBS_UP) { totalCount }
+        comments(last: 30) { totalCount nodes {
+          author { __typename login } authorAssociation createdAt
+        } }
+        latest: comments(last: 1) { nodes { bodyText } }
+        closedByPullRequestsReferences(first: 5) {
+          nodes { number repository { nameWithOwner } }
+        }
+      }
+    }
+  }
+}";
+
+/// One issue's text and up to 100 comments, with the HTML GitHub makes of each. About one
+/// API point.
+const THREAD_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      body bodyHTML
+      comments(first: 100) { nodes {
+        author { __typename login } authorAssociation createdAt body bodyHTML
+      } }
+    }
+  }
+}";
+
+/// One pull request's description, the latest 100 comments, reviews and commits of its
+/// timeline, and its review threads, with the HTML GitHub makes of each text. About one API
+/// point. The first comment of a thread names the review that started it. The timeline's
+/// `totalCount` counts every kind of event; `filteredCount` counts the kinds asked for.
+const CONVERSATION_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      body bodyHTML createdAt additions deletions changedFiles
+      timelineItems(last: 100, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW, PULL_REQUEST_COMMIT]) {
+        filteredCount
+        nodes {
+          __typename
+          ... on IssueComment { author { __typename login } authorAssociation createdAt body bodyHTML }
+          ... on PullRequestReview { id author { __typename login } authorAssociation state submittedAt body bodyHTML }
+          ... on PullRequestCommit { commit { oid committedDate messageHeadline author { name user { login } } } }
+        }
+      }
+      reviewThreads(first: 50) { nodes {
+        isResolved isOutdated path line originalLine startLine originalStartLine
+        comments(first: 20) { nodes {
+          author { __typename login } authorAssociation createdAt body bodyHTML diffHunk
+          pullRequestReview { id }
+        } }
+      } }
+    }
+  }
+}";
 
 /// One page costs about 29 of the 5,000 API points an hour. `gh --paginate` needs the
 /// cursor variable to be called `endCursor`.
@@ -57,8 +132,148 @@ pub fn fetch(repo: &str) -> Result<Snapshot> {
     parse(repo, &pages, Timestamp::now())
 }
 
-/// Adds `login` to the assignees of pull request `number` of `repo`, and returns the
-/// assignees GitHub has after that.
+/// Fetches every open issue of `repo` (`OWNER/NAME`).
+pub fn fetch_issues(repo: &str) -> Result<Issues> {
+    let (owner, name) = split(repo)?;
+    let pages = gh(&[
+        "api",
+        "graphql",
+        "--paginate",
+        "--slurp",
+        "-f",
+        &format!("query={ISSUE_QUERY}"),
+        "-f",
+        &format!("owner={owner}"),
+        "-f",
+        &format!("name={name}"),
+    ])?;
+    parse_issues(repo, &pages, Timestamp::now())
+}
+
+/// Fetches issue `number` of `repo` with its comments.
+pub fn fetch_thread(repo: &str, number: u64) -> Result<Thread> {
+    let (owner, name) = split(repo)?;
+    let answer = gh(&[
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={THREAD_QUERY}"),
+        "-f",
+        &format!("owner={owner}"),
+        "-f",
+        &format!("name={name}"),
+        "-F",
+        &format!("number={number}"),
+    ])?;
+    parse_thread(repo, number, &answer)
+}
+
+/// Fetches pull request `number` of `repo` with its conversation.
+pub fn fetch_conversation(repo: &str, number: u64) -> Result<Conversation> {
+    let (owner, name) = split(repo)?;
+    let answer = gh(&[
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={CONVERSATION_QUERY}"),
+        "-f",
+        &format!("owner={owner}"),
+        "-f",
+        &format!("name={name}"),
+        "-F",
+        &format!("number={number}"),
+    ])?;
+    parse_conversation(repo, number, &answer)
+}
+
+/// A picture in the HTML GitHub made of someone's text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PictureLink {
+    /// The links the Markdown may have written for it: the original of a proxied picture,
+    /// the link around it, and its own.
+    pub written: Vec<String>,
+    /// Where to fetch it.
+    pub src: String,
+}
+
+/// The pictures in `html`, in order. GitHub sends a picture from another site through its
+/// image proxy, so fetching that does not tell the site the viewer's address; and it gives
+/// a picture attached in a private repository a short-lived signed link, which works
+/// without a browser session. Emoji are left out.
+pub fn picture_links(html: &str) -> Vec<PictureLink> {
+    let mut links = Vec::new();
+    // The link of the `<a>` the scan is inside.
+    let mut around: Option<String> = None;
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open + 1..];
+        let end = rest.find('>').unwrap_or(rest.len());
+        let tag = &rest[..end];
+        rest = &rest[end.min(rest.len())..];
+        let name: String = tag
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '/')
+            .collect::<String>()
+            .to_ascii_lowercase();
+        match name.as_str() {
+            "a" => around = attribute(tag, "href"),
+            "/a" => around = None,
+            "img" => {
+                let Some(src) = attribute(tag, "src") else {
+                    continue;
+                };
+                if attribute(tag, "class").is_some_and(|class| class.contains("emoji")) {
+                    continue;
+                }
+                let written = [attribute(tag, "data-canonical-src"), around.clone()]
+                    .into_iter()
+                    .flatten()
+                    .chain([src.clone()])
+                    .collect();
+                links.push(PictureLink { written, src });
+            }
+            _ => {}
+        }
+    }
+    links
+}
+
+/// The value of attribute `name` in the inside of a tag, with entities decoded.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let mut rest = tag;
+    while let Some(at) = rest.find(name) {
+        let before = rest[..at].chars().next_back();
+        let after = &rest[at + name.len()..];
+        rest = after;
+        if !before.is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let Some(value) = after.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start();
+        let quote = value.chars().next()?;
+        let (value, close) = if quote == '"' || quote == '\'' {
+            (&value[1..], quote)
+        } else {
+            (value, ' ')
+        };
+        let end = value.find(close).unwrap_or(value.len());
+        return Some(decode_entities(&value[..end]));
+    }
+    None
+}
+
+fn decode_entities(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Adds `login` to the assignees of pull request or issue `number` of `repo`, and returns
+/// the assignees GitHub has after that.
 pub fn assign(repo: &str, number: u64, login: &str) -> Result<Vec<String>> {
     let (owner, name) = split(repo)?;
     // REST, because GraphQL's mutation takes node IDs, which the snapshot does not keep.
@@ -179,13 +394,7 @@ fn pr(raw: RawPr) -> Pr {
             .into_iter()
             .map(|review| Review {
                 author: login(review.author),
-                state: match review.state.as_str() {
-                    "APPROVED" => ReviewState::Approved,
-                    "CHANGES_REQUESTED" => ReviewState::ChangesRequested,
-                    "COMMENTED" => ReviewState::Commented,
-                    "DISMISSED" => ReviewState::Dismissed,
-                    _ => ReviewState::Pending,
-                },
+                state: review_state(&review.state),
                 at: review.submitted_at,
             })
             .collect(),
@@ -201,10 +410,7 @@ fn pr(raw: RawPr) -> Pr {
             .comments
             .into_iter()
             .map(|comment| Comment {
-                is_bot: comment
-                    .author
-                    .as_ref()
-                    .is_some_and(|a| a.typename.as_deref() == Some("Bot")),
+                is_bot: is_bot(comment.author.as_ref()),
                 author: login(comment.author),
                 at: comment.created_at,
             })
@@ -214,9 +420,304 @@ fn pr(raw: RawPr) -> Pr {
     }
 }
 
+fn review_state(state: &str) -> ReviewState {
+    match state {
+        "APPROVED" => ReviewState::Approved,
+        "CHANGES_REQUESTED" => ReviewState::ChangesRequested,
+        "COMMENTED" => ReviewState::Commented,
+        "DISMISSED" => ReviewState::Dismissed,
+        _ => ReviewState::Pending,
+    }
+}
+
 /// GitHub gives no author for a deleted account and shows it as `ghost`.
 fn login(author: Option<Author>) -> String {
     author.map_or_else(|| "ghost".to_owned(), |a| a.login)
+}
+
+fn is_bot(author: Option<&Author>) -> bool {
+    author.is_some_and(|a| a.typename.as_deref() == Some("Bot"))
+}
+
+/// True for the associations of the people who look after the repository. A contributor
+/// whose pull request was merged once is not one of them.
+fn on_team(association: &str) -> bool {
+    matches!(association, "OWNER" | "MEMBER" | "COLLABORATOR")
+}
+
+/// Turns the pages `gh api graphql --paginate --slurp` printed for [`ISSUE_QUERY`] into
+/// the open issues.
+pub fn parse_issues(repo: &str, pages: &str, fetched_at: Timestamp) -> Result<Issues> {
+    let pages: Vec<IssuePage> =
+        serde_json::from_str(pages).context("unexpected answer from GitHub")?;
+    let mut rate_remaining = None;
+    let mut enabled = true;
+    let mut issues = Vec::new();
+    for page in pages {
+        rate_remaining = page.data.rate_limit.map(|r| r.remaining);
+        let repository = page
+            .data
+            .repository
+            .with_context(|| format!("GitHub has no repository `{repo}` that you can read"))?;
+        enabled = repository.has_issues_enabled;
+        issues.extend(repository.issues.into_iter().map(|raw| issue(repo, raw)));
+    }
+    issues.sort_by_key(|issue| issue.number);
+    Ok(Issues {
+        fetched_at,
+        rate_remaining,
+        enabled,
+        issues,
+    })
+}
+
+fn issue(repo: &str, raw: RawIssue) -> Issue {
+    let comment_count = raw.comments.total_count;
+    Issue {
+        number: raw.number,
+        title: raw.title,
+        url: raw.url,
+        author_on_team: on_team(&raw.author_association),
+        author: login(raw.author),
+        created_at: raw.created_at,
+        updated_at: raw.updated_at,
+        milestone: raw.milestone.map(|m| m.title),
+        labels: raw.labels.into_iter().map(|label| label.name).collect(),
+        assignees: raw.assignees.into_iter().map(|a| a.login).collect(),
+        thumbs_up: raw.reactions.total_count,
+        comment_count,
+        comments: raw
+            .comments
+            .nodes
+            .into_iter()
+            .flatten()
+            .map(|c| IssueComment {
+                is_bot: is_bot(c.author.as_ref()),
+                on_team: on_team(&c.author_association),
+                author: login(c.author),
+                at: c.created_at,
+            })
+            .collect(),
+        latest: raw
+            .latest
+            .into_iter()
+            .next()
+            .map(|c| c.body_text)
+            .filter(|text| !text.trim().is_empty()),
+        // A pull request in another repository can close an issue here too, but it is
+        // not one this program lists.
+        fixes: raw
+            .closed_by_pull_requests_references
+            .into_iter()
+            .filter(|pr| pr.repository.name_with_owner.eq_ignore_ascii_case(repo))
+            .map(|pr| pr.number)
+            .collect(),
+    }
+}
+
+/// Turns what `gh api graphql` printed for [`THREAD_QUERY`] into the issue's thread.
+pub fn parse_thread(repo: &str, number: u64, answer: &str) -> Result<Thread> {
+    let answer: ThreadAnswer =
+        serde_json::from_str(answer).context("unexpected answer from GitHub")?;
+    let issue = answer
+        .data
+        .repository
+        .with_context(|| format!("GitHub has no repository `{repo}` that you can read"))?
+        .issue
+        .with_context(|| format!("{repo} has no issue #{number}"))?;
+    Ok(Thread {
+        body: Text {
+            markdown: issue.body,
+            html: issue.body_html,
+        },
+        comments: issue
+            .comments
+            .into_iter()
+            .map(|c| {
+                let comment = IssueComment {
+                    is_bot: is_bot(c.author.as_ref()),
+                    on_team: on_team(&c.author_association),
+                    author: login(c.author),
+                    at: c.created_at,
+                };
+                let text = Text {
+                    markdown: c.body,
+                    html: c.body_html,
+                };
+                (comment, text)
+            })
+            .collect(),
+    })
+}
+
+/// Turns what `gh api graphql` printed for [`CONVERSATION_QUERY`] into the pull request's
+/// conversation. Each thread goes under the review that started it. A review is left out
+/// when it is pending, or when it has no text and starts no thread: that is how GitHub
+/// records a reply in a thread, which shows in its thread.
+pub fn parse_conversation(repo: &str, number: u64, answer: &str) -> Result<Conversation> {
+    let answer: ConversationAnswer =
+        serde_json::from_str(answer).context("unexpected answer from GitHub")?;
+    let pr = answer
+        .data
+        .repository
+        .with_context(|| format!("GitHub has no repository `{repo}` that you can read"))?
+        .pull_request
+        .with_context(|| format!("{repo} has no pull request #{number}"))?;
+    let shown: HashSet<String> = pr
+        .timeline_items
+        .nodes
+        .iter()
+        .flatten()
+        .filter_map(|item| match item {
+            RawTimelineItem::PullRequestReview(review) if review.state != "PENDING" => {
+                Some(review.id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    // Each thread, with the review that started it when that review is shown.
+    let mut threads: Vec<(Option<String>, ReviewThread)> = pr
+        .review_threads
+        .into_iter()
+        .map(|raw| {
+            let review = raw
+                .comments
+                .nodes
+                .iter()
+                .flatten()
+                .next()
+                .and_then(|first| first.pull_request_review.as_ref())
+                .map(|review| review.id.clone())
+                .filter(|id| shown.contains(id));
+            (review, review_thread(raw))
+        })
+        .collect();
+    let earlier = (pr.timeline_items.filtered_count as usize)
+        .saturating_sub(pr.timeline_items.nodes.len()) as u32;
+    let mut timeline: Vec<TimelineItem> = Vec::new();
+    for item in pr.timeline_items.nodes.into_iter().flatten() {
+        match item {
+            RawTimelineItem::IssueComment(c) => {
+                let (by, text) = post(
+                    c.author,
+                    &c.author_association,
+                    c.created_at,
+                    c.body,
+                    c.body_html,
+                );
+                timeline.push(TimelineItem::Comment(by, text));
+            }
+            RawTimelineItem::PullRequestReview(review) => {
+                let Some(at) = review.submitted_at.filter(|_| review.state != "PENDING") else {
+                    continue;
+                };
+                let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut threads)
+                    .into_iter()
+                    .partition(|(id, _)| id.as_deref() == Some(review.id.as_str()));
+                threads = rest;
+                let mine: Vec<ReviewThread> = mine.into_iter().map(|(_, thread)| thread).collect();
+                let state = review_state(&review.state);
+                if state == ReviewState::Commented
+                    && review.body.trim().is_empty()
+                    && mine.is_empty()
+                {
+                    continue;
+                }
+                let (by, text) = post(
+                    review.author,
+                    &review.author_association,
+                    at,
+                    review.body,
+                    review.body_html,
+                );
+                timeline.push(TimelineItem::Review(ReviewPost {
+                    by,
+                    state,
+                    text,
+                    threads: mine,
+                }));
+            }
+            RawTimelineItem::PullRequestCommit(node) => {
+                let commit = node.commit;
+                let commit = Commit {
+                    oid: commit.oid,
+                    headline: commit.message_headline,
+                    author: commit
+                        .author
+                        .and_then(|a| a.user.map(|u| u.login).or(a.name))
+                        .unwrap_or_else(|| "ghost".to_owned()),
+                    at: commit.committed_date,
+                };
+                match timeline.last_mut() {
+                    Some(TimelineItem::Commits(run)) => run.push(commit),
+                    _ => timeline.push(TimelineItem::Commits(vec![commit])),
+                }
+            }
+            RawTimelineItem::Other => {}
+        }
+    }
+    Ok(Conversation {
+        body: Text {
+            markdown: pr.body,
+            html: pr.body_html,
+        },
+        created_at: pr.created_at,
+        additions: pr.additions,
+        deletions: pr.deletions,
+        changed_files: pr.changed_files,
+        timeline,
+        earlier,
+        loose_threads: threads.into_iter().map(|(_, thread)| thread).collect(),
+    })
+}
+
+/// Who wrote a text, on which side and when, and the text.
+fn post(
+    author: Option<Author>,
+    association: &str,
+    at: Timestamp,
+    markdown: String,
+    html: String,
+) -> (IssueComment, Text) {
+    let by = IssueComment {
+        is_bot: is_bot(author.as_ref()),
+        on_team: on_team(association),
+        author: login(author),
+        at,
+    };
+    (by, Text { markdown, html })
+}
+
+fn review_thread(raw: RawReviewThread) -> ReviewThread {
+    let comments: Vec<RawThreadPost> = raw.comments.into_iter().collect();
+    let line = raw.line.or(raw.original_line);
+    let start = raw.start_line.or(raw.original_start_line);
+    ReviewThread {
+        path: raw.path,
+        line,
+        lines: match (start, line) {
+            (Some(start), Some(line)) if start <= line => line - start + 1,
+            _ => 1,
+        },
+        resolved: raw.is_resolved,
+        outdated: raw.is_outdated,
+        hunk: comments
+            .first()
+            .map(|first| first.diff_hunk.clone())
+            .unwrap_or_default(),
+        comments: comments
+            .into_iter()
+            .map(|c| {
+                post(
+                    c.author,
+                    &c.author_association,
+                    c.created_at,
+                    c.body,
+                    c.body_html,
+                )
+            })
+            .collect(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -357,6 +858,240 @@ struct RawThreadComment {
     author: Option<Author>,
 }
 
+#[derive(Deserialize)]
+struct IssuePage {
+    data: IssueData,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueData {
+    rate_limit: Option<RateLimit>,
+    repository: Option<IssueRepository>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueRepository {
+    has_issues_enabled: bool,
+    issues: Nodes<RawIssue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawIssue {
+    number: u64,
+    title: String,
+    url: String,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    author: Option<Author>,
+    author_association: String,
+    milestone: Option<RawMilestone>,
+    labels: Nodes<Label>,
+    assignees: Nodes<Author>,
+    reactions: Count,
+    comments: RawIssueComments,
+    latest: Nodes<RawLatest>,
+    closed_by_pull_requests_references: Nodes<RawClosingPr>,
+}
+
+#[derive(Deserialize)]
+struct RawMilestone {
+    title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Count {
+    total_count: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawIssueComments {
+    total_count: u32,
+    nodes: Vec<Option<RawIssueComment>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawIssueComment {
+    author: Option<Author>,
+    author_association: String,
+    created_at: Timestamp,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawLatest {
+    body_text: String,
+}
+
+#[derive(Deserialize)]
+struct RawClosingPr {
+    number: u64,
+    repository: RawRepositoryName,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRepositoryName {
+    name_with_owner: String,
+}
+
+#[derive(Deserialize)]
+struct ThreadAnswer {
+    data: ThreadData,
+}
+
+#[derive(Deserialize)]
+struct ThreadData {
+    repository: Option<ThreadRepository>,
+}
+
+#[derive(Deserialize)]
+struct ThreadRepository {
+    issue: Option<RawThreadIssue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawThreadIssue {
+    body: String,
+    #[serde(rename = "bodyHTML")]
+    body_html: String,
+    comments: Nodes<RawPost>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPost {
+    author: Option<Author>,
+    author_association: String,
+    created_at: Timestamp,
+    body: String,
+    #[serde(rename = "bodyHTML")]
+    body_html: String,
+}
+
+#[derive(Deserialize)]
+struct ConversationAnswer {
+    data: ConversationData,
+}
+
+#[derive(Deserialize)]
+struct ConversationData {
+    repository: Option<ConversationRepository>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationRepository {
+    pull_request: Option<RawConversation>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawConversation {
+    body: String,
+    #[serde(rename = "bodyHTML")]
+    body_html: String,
+    created_at: Timestamp,
+    additions: u32,
+    deletions: u32,
+    changed_files: u32,
+    timeline_items: RawTimeline,
+    review_threads: Nodes<RawReviewThread>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTimeline {
+    filtered_count: u32,
+    nodes: Vec<Option<RawTimelineItem>>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum RawTimelineItem {
+    IssueComment(RawPost),
+    PullRequestReview(RawReviewPost),
+    PullRequestCommit(RawPrCommit),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawReviewPost {
+    id: String,
+    author: Option<Author>,
+    author_association: String,
+    state: String,
+    submitted_at: Option<Timestamp>,
+    body: String,
+    #[serde(rename = "bodyHTML")]
+    body_html: String,
+}
+
+#[derive(Deserialize)]
+struct RawPrCommit {
+    commit: RawTimelineCommit,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTimelineCommit {
+    oid: String,
+    committed_date: Timestamp,
+    message_headline: String,
+    author: Option<RawGitActor>,
+}
+
+/// The author of a commit as git records it, and the account GitHub links to it.
+#[derive(Deserialize)]
+struct RawGitActor {
+    name: Option<String>,
+    user: Option<RawUser>,
+}
+
+#[derive(Deserialize)]
+struct RawUser {
+    login: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawReviewThread {
+    is_resolved: bool,
+    is_outdated: bool,
+    path: String,
+    line: Option<u32>,
+    original_line: Option<u32>,
+    start_line: Option<u32>,
+    original_start_line: Option<u32>,
+    comments: Nodes<RawThreadPost>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawThreadPost {
+    author: Option<Author>,
+    author_association: String,
+    created_at: Timestamp,
+    body: String,
+    #[serde(rename = "bodyHTML")]
+    body_html: String,
+    diff_hunk: String,
+    pull_request_review: Option<RawReviewId>,
+}
+
+#[derive(Deserialize)]
+struct RawReviewId {
+    id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,6 +1101,141 @@ mod tests {
         let issue = r#"{"number": 7, "assignees": [{"login": "bob"}, {"login": "Ann"}]}"#;
         let assignees = assignees_after("acme/rocket", issue, "ann").unwrap();
         assert_eq!(assignees, ["bob", "Ann"], "a login is not case-sensitive");
+    }
+
+    #[test]
+    fn picture_links_map_what_the_markdown_wrote_to_what_to_fetch() {
+        // As GitHub renders a proxied picture, an attachment in a private repository, and
+        // an emoji.
+        let html = r#"<p><a target="_blank" rel="nofollow" href="https://camo.githubusercontent.com/ab/12"><img src="https://camo.githubusercontent.com/ab/12" data-canonical-src="https://example.com/a.png?x=1&amp;y=2" alt="plot" style="max-width: 100%;"></a></p>
+<p><a target="_blank" href="https://github.com/user-attachments/assets/0f1e"><img width="600" alt="image" src="https://private-user-images.githubusercontent.com/1/2.png?jwt=e.y.J" style="max-width: 100%;"></a>
+<g-emoji class="g-emoji" alias="+1"><img class="emoji" src="https://github.githubassets.com/images/icons/emoji/unicode/1f44d.png"></g-emoji></p>"#;
+        let links = picture_links(html);
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert_eq!(
+            links[0].written[0], "https://example.com/a.png?x=1&y=2",
+            "entities are decoded"
+        );
+        assert_eq!(links[0].src, "https://camo.githubusercontent.com/ab/12");
+        assert!(
+            links[1]
+                .written
+                .contains(&"https://github.com/user-attachments/assets/0f1e".to_owned())
+        );
+        assert_eq!(
+            links[1].src,
+            "https://private-user-images.githubusercontent.com/1/2.png?jwt=e.y.J"
+        );
+    }
+
+    #[test]
+    fn a_thread_reads_the_body_and_each_comment_with_its_side() {
+        let answer = r#"{"data": {"repository": {"issue": {
+            "body": "Body", "bodyHTML": "<p>Body</p>",
+            "comments": {"nodes": [
+                {"author": {"__typename": "User", "login": "cy"}, "authorAssociation": "MEMBER",
+                 "createdAt": "2026-11-27T07:00:00Z", "body": "On it.", "bodyHTML": "<p>On it.</p>"},
+                {"author": null, "authorAssociation": "NONE",
+                 "createdAt": "2026-11-28T07:00:00Z", "body": "Gone.", "bodyHTML": "<p>Gone.</p>"}
+            ]}}}}}"#;
+        let thread = parse_thread("acme/rocket", 88, answer).unwrap();
+        assert_eq!(thread.body.markdown, "Body");
+        let (first, text) = &thread.comments[0];
+        assert!(first.on_team && !first.is_bot);
+        assert_eq!(text.markdown, "On it.");
+        assert_eq!(thread.comments[1].0.author, "ghost");
+        let missing = r#"{"data": {"repository": {"issue": null}}}"#;
+        assert_eq!(
+            parse_thread("acme/rocket", 7, missing)
+                .unwrap_err()
+                .to_string(),
+            "acme/rocket has no issue #7"
+        );
+    }
+
+    #[test]
+    fn a_conversation_puts_threads_under_their_review_and_runs_commits_together() {
+        let answer = include_str!("../tests/fixtures/pull-104.json");
+        let talk = parse_conversation("acme/rocket", 104, answer).unwrap();
+        assert_eq!(
+            (talk.additions, talk.deletions, talk.changed_files),
+            (118, 12, 3)
+        );
+        assert_eq!(talk.earlier, 0);
+        let kinds: Vec<&str> = talk
+            .timeline
+            .iter()
+            .map(|item| match item {
+                TimelineItem::Comment(..) => "comment",
+                TimelineItem::Review(_) => "review",
+                TimelineItem::Commits(_) => "commits",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["commits", "review", "commits", "comment"],
+            "ann's empty review only holds her replies, which are in their threads"
+        );
+        let TimelineItem::Commits(run) = &talk.timeline[0] else {
+            unreachable!()
+        };
+        assert_eq!(run.len(), 2);
+        assert_eq!(run[1].author, "ann");
+        let TimelineItem::Review(review) = &talk.timeline[1] else {
+            unreachable!()
+        };
+        assert_eq!(review.state, ReviewState::ChangesRequested);
+        assert_eq!(review.threads.len(), 3, "bob started all three");
+        let outdated = &review.threads[2];
+        assert!(outdated.outdated && !outdated.resolved);
+        assert_eq!(outdated.line, Some(99), "the line it was on");
+        assert_eq!(outdated.comments.len(), 2);
+        assert!(outdated.hunk.ends_with("let frame = self.decode(raw);"));
+        let TimelineItem::Comment(bot, _) = &talk.timeline[3] else {
+            unreachable!()
+        };
+        assert!(bot.is_bot && !bot.on_team);
+        assert!(talk.loose_threads.is_empty());
+    }
+
+    #[test]
+    fn a_thread_of_a_pending_or_unread_review_is_loose() {
+        let thread = |review: &str| {
+            format!(
+                r#"{{"isResolved": false, "isOutdated": false, "path": "a.rs", "line": 9,
+                "originalLine": 9, "startLine": 7, "originalStartLine": 7,
+                "comments": {{"nodes": [{{"author": {{"__typename": "User", "login": "bob"}},
+                "authorAssociation": "MEMBER", "createdAt": "2026-12-01T09:00:00Z",
+                "body": "Hm.", "bodyHTML": "<p>Hm.</p>", "diffHunk": "@@ -1 +1 @@",
+                "pullRequestReview": {{"id": "{review}"}}}}]}}}}"#
+            )
+        };
+        let answer = format!(
+            r#"{{"data": {{"repository": {{"pullRequest": {{
+            "body": "", "bodyHTML": "", "createdAt": "2026-11-30T09:00:00Z",
+            "additions": 1, "deletions": 0, "changedFiles": 1,
+            "timelineItems": {{"filteredCount": 140, "nodes": [
+                {{"__typename": "PullRequestReview", "id": "P", "author": {{"login": "ann"}},
+                 "authorAssociation": "OWNER", "state": "PENDING", "submittedAt": null,
+                 "body": "", "bodyHTML": ""}},
+                {{"__typename": "HeadRefForcePushedEvent"}}
+            ]}},
+            "reviewThreads": {{"nodes": [{}, {}]}}}}}}}}}}"#,
+            thread("P"),
+            thread("OLD")
+        );
+        let talk = parse_conversation("acme/rocket", 7, &answer).unwrap();
+        assert!(talk.timeline.is_empty(), "a pending review is not shown");
+        assert_eq!(talk.earlier, 138);
+        assert_eq!(talk.loose_threads.len(), 2);
+        assert_eq!(talk.loose_threads[0].lines, 3, "lines 7 to 9");
+        let missing = r#"{"data": {"repository": {"pullRequest": null}}}"#;
+        assert_eq!(
+            parse_conversation("acme/rocket", 7, missing)
+                .unwrap_err()
+                .to_string(),
+            "acme/rocket has no pull request #7"
+        );
     }
 
     #[test]

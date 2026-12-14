@@ -7,8 +7,8 @@ use serde::Serialize;
 
 use gh_tui::config::{self, Config};
 use gh_tui::github;
-use gh_tui::records::{self, Record, Records, Verdict, basis};
-use gh_tui::rules::{self, Row};
+use gh_tui::records::{self, ISSUE_BASIS, Record, Records, Verdict, basis, issue_basis};
+use gh_tui::rules::{self, IssueRow, Row};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -25,24 +25,28 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Print the open pull requests with their review status.
+    /// Print the open pull requests with their review status, or the open issues with
+    /// theirs.
     List {
         /// Print JSON, with the basis token that `note` takes.
         #[arg(long)]
         json: bool,
         /// Only the pull requests whose review someone still has to read.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "issues")]
         needs_reading: bool,
+        /// The open issues instead of the pull requests.
+        #[arg(long)]
+        issues: bool,
     },
-    /// Record what you found by reading a pull request's review. Replaces the record the
-    /// pull request had. Does not use the network.
+    /// Record what you found by reading a pull request's review, or a note on an issue.
+    /// Replaces the record it had. Does not use the network.
     Note {
-        /// The pull request's number.
+        /// The pull request's or the issue's number.
         pr: u64,
-        /// The basis `list --json` gave for the pull request when you read it.
+        /// The basis `list --json` or `list --issues --json` gave when you read it.
         #[arg(long, value_name = "TOKEN", required_unless_present = "clear")]
         basis: Option<String>,
-        /// What is still outstanding.
+        /// What is still outstanding on a pull request. An issue has no verdict.
         #[arg(long)]
         verdict: Option<Verdict>,
         /// A note of a sentence or two.
@@ -80,9 +84,14 @@ fn main() -> Result<()> {
         Some(Cmd::List {
             json,
             needs_reading,
+            issues,
         }) => {
             let config = Config::load(cli.config.as_deref())?;
-            list(&repo, &config, json, needs_reading)
+            if issues {
+                list_issues(&repo, &config, json)
+            } else {
+                list(&repo, &config, json, needs_reading)
+            }
         }
         Some(Cmd::Note {
             pr,
@@ -99,7 +108,15 @@ fn main() -> Result<()> {
                 })?;
                 return Ok(());
             }
-            if verdict.is_none() && text.is_none() {
+            let basis = basis.expect("clap requires it without --clear");
+            if basis.starts_with(ISSUE_BASIS) {
+                if verdict.is_some() {
+                    bail!("an issue has no verdict: give --text alone");
+                }
+                if text.is_none() {
+                    bail!("give --text");
+                }
+            } else if verdict.is_none() && text.is_none() {
                 bail!("give --verdict, --text or both");
             }
             let record = Record {
@@ -109,7 +126,7 @@ fn main() -> Result<()> {
                     .or_else(|| std::env::var("USER").ok())
                     .unwrap_or_else(|| "unknown".to_owned()),
                 at: Timestamp::now(),
-                basis: basis.expect("clap requires it without --clear"),
+                basis,
             };
             Records::update(&path, |records| {
                 records.records.insert(pr, record);
@@ -179,6 +196,41 @@ fn list(repo: &str, config: &Config, json: bool, needs_reading: bool) -> Result<
     Ok(())
 }
 
+fn list_issues(repo: &str, config: &Config, json: bool) -> Result<()> {
+    let issues = github::fetch_issues(repo)?;
+    let records = Records::load(&records::path(repo)?)?;
+    if !issues.enabled {
+        bail!("{repo} has issues turned off on GitHub");
+    }
+    let rows = rules::issue_rows(&issues, Timestamp::now(), config.quiet_days);
+    if json {
+        let listing = IssueListing {
+            repo,
+            fetched_at: issues.fetched_at,
+            issues: rows.iter().map(|row| issue_entry(row, &records)).collect(),
+        };
+        println!("{}", serde_json::to_string_pretty(&listing)?);
+        return Ok(());
+    }
+    for row in &rows {
+        let note = match records.issue_standing(&row.issue) {
+            Some(standing) if standing.is_stale() => "stale note",
+            Some(_) => "noted",
+            None => "",
+        };
+        println!(
+            "#{:<5} {:<12} {:<6} {:<10} {}",
+            row.issue.number,
+            row.status.name(),
+            if row.quiet { "quiet" } else { "" },
+            note,
+            printable(&row.issue.title)
+        );
+    }
+    eprintln!("{} issues in {repo}", rows.len());
+    Ok(())
+}
+
 /// Drops control characters, so that a title from GitHub cannot send escape sequences to
 /// the terminal. ratatui drops them in the TUI the same way. JSON escapes them already.
 fn printable(text: &str) -> String {
@@ -242,6 +294,62 @@ struct RecordOut<'a> {
     #[serde(flatten)]
     record: &'a Record,
     stale: bool,
+}
+
+#[derive(Serialize)]
+struct IssueListing<'a> {
+    repo: &'a str,
+    fetched_at: Timestamp,
+    issues: Vec<IssueEntry<'a>>,
+}
+
+#[derive(Serialize)]
+struct IssueEntry<'a> {
+    number: u64,
+    title: &'a str,
+    url: &'a str,
+    author: &'a str,
+    author_on_team: bool,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    status: &'static str,
+    quiet: bool,
+    labels: &'a [String],
+    assignees: &'a [String],
+    milestone: Option<&'a str>,
+    thumbs_up: u32,
+    comments: u32,
+    /// The open pull requests that will close it.
+    fixed_by: &'a [u64],
+    /// Pass this to `note --basis` after reading the issue in this state.
+    basis: String,
+    record: Option<RecordOut<'a>>,
+}
+
+fn issue_entry<'a>(row: &'a IssueRow, records: &'a Records) -> IssueEntry<'a> {
+    let issue = &row.issue;
+    IssueEntry {
+        number: issue.number,
+        title: &issue.title,
+        url: &issue.url,
+        author: &issue.author,
+        author_on_team: issue.author_on_team,
+        created_at: issue.created_at,
+        updated_at: issue.updated_at,
+        status: row.status.name(),
+        quiet: row.quiet,
+        labels: &issue.labels,
+        assignees: &issue.assignees,
+        milestone: issue.milestone.as_deref(),
+        thumbs_up: issue.thumbs_up,
+        comments: issue.comment_count,
+        fixed_by: &issue.fixes,
+        basis: issue_basis(issue),
+        record: records.issue_standing(issue).map(|standing| RecordOut {
+            record: standing.record(),
+            stale: standing.is_stale(),
+        }),
+    }
 }
 
 fn entry<'a>(row: &'a Row, records: &'a Records) -> Entry<'a> {

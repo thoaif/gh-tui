@@ -83,3 +83,53 @@ fn the_fusion_stack_hangs_off_main() {
         ("release/1.x", &[112][..])
     );
 }
+
+#[test]
+fn every_issue_status_comes_out_of_the_issue_fixture() {
+    use gh_tui::rules::{IssueStatus, issue_rows};
+    let now = "2026-12-08T09:00:00Z".parse().unwrap();
+    let issues =
+        github::parse_issues("acme/rocket", include_str!("fixtures/issues.json"), now).unwrap();
+    assert!(issues.enabled);
+    assert_eq!(issues.rate_remaining, Some(4934), "from the last page");
+    let rows = issue_rows(&issues, now, 30);
+    let status: Vec<(u64, IssueStatus)> = rows
+        .iter()
+        .map(|row| (row.issue.number, row.status))
+        .collect();
+    assert_eq!(
+        status,
+        [
+            (63, IssueStatus::Answered),
+            (72, IssueStatus::NeedsReply),
+            (78, IssueStatus::New),
+            (81, IssueStatus::Assigned),
+            (85, IssueStatus::Answered),
+            (88, IssueStatus::FixOpen),
+            (90, IssueStatus::New),
+            (93, IssueStatus::FixOpen),
+            (95, IssueStatus::FixOpen),
+            (97, IssueStatus::NeedsReply),
+            (99, IssueStatus::Answered),
+            // A bot's comment does not make it answered.
+            (100, IssueStatus::New),
+            (111, IssueStatus::FixOpen),
+            (115, IssueStatus::New),
+            (116, IssueStatus::Assigned),
+        ]
+    );
+    let quiet: Vec<u64> = rows
+        .iter()
+        .filter(|row| row.quiet)
+        .map(|row| row.issue.number)
+        .collect();
+    assert_eq!(quiet, [63, 99]);
+    let drift = &rows[5].issue;
+    assert_eq!(drift.fixes, [108]);
+    assert_eq!(drift.milestone.as_deref(), Some("1.4"));
+    assert_eq!(
+        drift.latest.as_deref(),
+        Some("Still drifting on the latest build, about 0.4° after 20 minutes.")
+    );
+    assert!(drift.comments[0].on_team && !drift.comments[1].on_team);
+}

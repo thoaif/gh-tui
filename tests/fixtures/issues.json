@@ -1,0 +1,842 @@
+[
+ {
+  "data": {
+   "rateLimit": {
+    "remaining": 4937
+   },
+   "repository": {
+    "hasIssuesEnabled": true,
+    "issues": {
+     "pageInfo": {
+      "hasNextPage": true,
+      "endCursor": "cursor-1"
+     },
+     "nodes": [
+      {
+       "number": 63,
+       "title": "Rename the sim crate to flight-sim",
+       "url": "https://github.com/acme/rocket/issues/63",
+       "createdAt": "2026-10-07T09:00:00Z",
+       "updatedAt": "2026-10-22T09:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "dee"
+       },
+       "authorAssociation": "MEMBER",
+       "milestone": null,
+       "labels": {
+        "nodes": [
+         {
+          "name": "chore"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": []
+       },
+       "reactions": {
+        "totalCount": 0
+       },
+       "comments": {
+        "totalCount": 1,
+        "nodes": [
+         {
+          "author": {
+           "__typename": "User",
+           "login": "ann"
+          },
+          "authorAssociation": "OWNER",
+          "createdAt": "2026-10-22T09:00:00Z"
+         }
+        ]
+       },
+       "latest": {
+        "nodes": [
+         {
+          "bodyText": "Fine by me. Can you rename the binary in the same change?"
+         }
+        ]
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": []
+       }
+      },
+      {
+       "number": 72,
+       "title": "Launch window parser rejects leap seconds",
+       "url": "https://github.com/acme/rocket/issues/72",
+       "createdAt": "2026-11-29T09:00:00Z",
+       "updatedAt": "2026-12-06T07:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "pat"
+       },
+       "authorAssociation": "CONTRIBUTOR",
+       "milestone": {
+        "title": "1.4"
+       },
+       "labels": {
+        "nodes": [
+         {
+          "name": "bug"
+         },
+         {
+          "name": "schedule"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": []
+       },
+       "reactions": {
+        "totalCount": 2
+       },
+       "comments": {
+        "totalCount": 2,
+        "nodes": [
+         {
+          "author": {
+           "__typename": "User",
+           "login": "cy"
+          },
+          "authorAssociation": "MEMBER",
+          "createdAt": "2026-12-02T09:00:00Z"
+         },
+         {
+          "author": {
+           "__typename": "User",
+           "login": "pat"
+          },
+          "authorAssociation": "CONTRIBUTOR",
+          "createdAt": "2026-12-06T07:00:00Z"
+         }
+        ]
+       },
+       "latest": {
+        "nodes": [
+         {
+          "bodyText": "Attached the schedule file. It fails on the 31 Dec window only."
+         }
+        ]
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": []
+       }
+      },
+      {
+       "number": 78,
+       "title": "Document the telemetry packet format",
+       "url": "https://github.com/acme/rocket/issues/78",
+       "createdAt": "2026-11-18T09:00:00Z",
+       "updatedAt": "2026-11-18T09:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "dee"
+       },
+       "authorAssociation": "MEMBER",
+       "milestone": null,
+       "labels": {
+        "nodes": [
+         {
+          "name": "docs"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": []
+       },
+       "reactions": {
+        "totalCount": 0
+       },
+       "comments": {
+        "totalCount": 0,
+        "nodes": []
+       },
+       "latest": {
+        "nodes": []
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": []
+       }
+      },
+      {
+       "number": 81,
+       "title": "Star tracker loses lock near the moon",
+       "url": "https://github.com/acme/rocket/issues/81",
+       "createdAt": "2026-11-23T09:00:00Z",
+       "updatedAt": "2026-12-04T07:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "lio"
+       },
+       "authorAssociation": "CONTRIBUTOR",
+       "milestone": {
+        "title": "1.4"
+       },
+       "labels": {
+        "nodes": [
+         {
+          "name": "bug"
+         },
+         {
+          "name": "guidance"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": [
+         {
+          "login": "ann"
+         }
+        ]
+       },
+       "reactions": {
+        "totalCount": 3
+       },
+       "comments": {
+        "totalCount": 2,
+        "nodes": [
+         {
+          "author": {
+           "__typename": "User",
+           "login": "lio"
+          },
+          "authorAssociation": "CONTRIBUTOR",
+          "createdAt": "2026-11-24T05:00:00Z"
+         },
+         {
+          "author": {
+           "__typename": "User",
+           "login": "ann"
+          },
+          "authorAssociation": "OWNER",
+          "createdAt": "2026-12-04T07:00:00Z"
+         }
+        ]
+       },
+       "latest": {
+        "nodes": [
+         {
+          "bodyText": "I can reproduce it with the lunar flyby replay. Looking at it."
+         }
+        ]
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": []
+       }
+      },
+      {
+       "number": 85,
+       "title": "Ground station UI freezes on reconnect",
+       "url": "https://github.com/acme/rocket/issues/85",
+       "createdAt": "2026-11-30T09:00:00Z",
+       "updatedAt": "2026-12-03T07:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "sam"
+       },
+       "authorAssociation": "CONTRIBUTOR",
+       "milestone": null,
+       "labels": {
+        "nodes": [
+         {
+          "name": "bug"
+         },
+         {
+          "name": "ground"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": []
+       },
+       "reactions": {
+        "totalCount": 1
+       },
+       "comments": {
+        "totalCount": 1,
+        "nodes": [
+         {
+          "author": {
+           "__typename": "User",
+           "login": "bob"
+          },
+          "authorAssociation": "MEMBER",
+          "createdAt": "2026-12-03T07:00:00Z"
+         }
+        ]
+       },
+       "latest": {
+        "nodes": [
+         {
+          "bodyText": "Which build is this? Please attach the ground log from the freeze."
+         }
+        ]
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": []
+       }
+      },
+      {
+       "number": 88,
+       "title": "IMU drift grows after 20 minutes of flight",
+       "url": "https://github.com/acme/rocket/issues/88",
+       "createdAt": "2026-11-26T09:00:00Z",
+       "updatedAt": "2026-12-07T09:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "kai"
+       },
+       "authorAssociation": "CONTRIBUTOR",
+       "milestone": {
+        "title": "1.4"
+       },
+       "labels": {
+        "nodes": [
+         {
+          "name": "bug"
+         },
+         {
+          "name": "fusion"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": [
+         {
+          "login": "cy"
+         }
+        ]
+       },
+       "reactions": {
+        "totalCount": 4
+       },
+       "comments": {
+        "totalCount": 2,
+        "nodes": [
+         {
+          "author": {
+           "__typename": "User",
+           "login": "cy"
+          },
+          "authorAssociation": "MEMBER",
+          "createdAt": "2026-11-27T07:00:00Z"
+         },
+         {
+          "author": {
+           "__typename": "User",
+           "login": "kai"
+          },
+          "authorAssociation": "CONTRIBUTOR",
+          "createdAt": "2026-11-28T07:00:00Z"
+         }
+        ]
+       },
+       "latest": {
+        "nodes": [
+         {
+          "bodyText": "Still drifting on the latest build, about 0.4° after 20 minutes."
+         }
+        ]
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": [
+         {
+          "number": 108,
+          "repository": {
+           "nameWithOwner": "acme/rocket"
+          }
+         }
+        ]
+       }
+      },
+      {
+       "number": 90,
+       "title": "Support metric and imperial units in the planner",
+       "url": "https://github.com/acme/rocket/issues/90",
+       "createdAt": "2026-10-28T09:00:00Z",
+       "updatedAt": "2026-11-26T07:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "guest"
+       },
+       "authorAssociation": "NONE",
+       "milestone": null,
+       "labels": {
+        "nodes": [
+         {
+          "name": "enhancement"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": []
+       },
+       "reactions": {
+        "totalCount": 9
+       },
+       "comments": {
+        "totalCount": 2,
+        "nodes": [
+         {
+          "author": {
+           "__typename": "User",
+           "login": "lio"
+          },
+          "authorAssociation": "CONTRIBUTOR",
+          "createdAt": "2026-11-08T09:00:00Z"
+         },
+         {
+          "author": {
+           "__typename": "User",
+           "login": "sam"
+          },
+          "authorAssociation": "CONTRIBUTOR",
+          "createdAt": "2026-11-26T07:00:00Z"
+         }
+        ]
+       },
+       "latest": {
+        "nodes": [
+         {
+          "bodyText": "+1, our crew plans in feet."
+         }
+        ]
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": []
+       }
+      },
+      {
+       "number": 93,
+       "title": "Gimbal overshoots on cold starts",
+       "url": "https://github.com/acme/rocket/issues/93",
+       "createdAt": "2026-11-28T09:00:00Z",
+       "updatedAt": "2026-12-07T05:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "bob"
+       },
+       "authorAssociation": "MEMBER",
+       "milestone": {
+        "title": "1.4"
+       },
+       "labels": {
+        "nodes": [
+         {
+          "name": "bug"
+         },
+         {
+          "name": "control"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": [
+         {
+          "login": "bob"
+         }
+        ]
+       },
+       "reactions": {
+        "totalCount": 0
+       },
+       "comments": {
+        "totalCount": 0,
+        "nodes": []
+       },
+       "latest": {
+        "nodes": []
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": [
+         {
+          "number": 114,
+          "repository": {
+           "nameWithOwner": "acme/rocket"
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
+  }
+ },
+ {
+  "data": {
+   "rateLimit": {
+    "remaining": 4934
+   },
+   "repository": {
+    "hasIssuesEnabled": true,
+    "issues": {
+     "pageInfo": {
+      "hasNextPage": false,
+      "endCursor": "cursor-2"
+     },
+     "nodes": [
+      {
+       "number": 95,
+       "title": "Telemetry uploads fail on flaky links",
+       "url": "https://github.com/acme/rocket/issues/95",
+       "createdAt": "2026-11-24T09:00:00Z",
+       "updatedAt": "2026-12-05T09:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "pat"
+       },
+       "authorAssociation": "CONTRIBUTOR",
+       "milestone": null,
+       "labels": {
+        "nodes": [
+         {
+          "name": "bug"
+         },
+         {
+          "name": "telemetry"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": [
+         {
+          "login": "bob"
+         }
+        ]
+       },
+       "reactions": {
+        "totalCount": 5
+       },
+       "comments": {
+        "totalCount": 2,
+        "nodes": [
+         {
+          "author": {
+           "__typename": "User",
+           "login": "bob"
+          },
+          "authorAssociation": "MEMBER",
+          "createdAt": "2026-11-25T09:00:00Z"
+         },
+         {
+          "author": {
+           "__typename": "User",
+           "login": "pat"
+          },
+          "authorAssociation": "CONTRIBUTOR",
+          "createdAt": "2026-11-26T07:00:00Z"
+         }
+        ]
+       },
+       "latest": {
+        "nodes": [
+         {
+          "bodyText": "Usually 5 to 20 seconds, every few minutes."
+         }
+        ]
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": [
+         {
+          "number": 102,
+          "repository": {
+           "nameWithOwner": "acme/rocket"
+          }
+         }
+        ]
+       }
+      },
+      {
+       "number": 97,
+       "title": "Add a dry-run mode to every deploy step",
+       "url": "https://github.com/acme/rocket/issues/97",
+       "createdAt": "2026-12-01T09:00:00Z",
+       "updatedAt": "2026-12-07T11:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "eli"
+       },
+       "authorAssociation": "MEMBER",
+       "milestone": null,
+       "labels": {
+        "nodes": [
+         {
+          "name": "enhancement"
+         },
+         {
+          "name": "deploy"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": []
+       },
+       "reactions": {
+        "totalCount": 0
+       },
+       "comments": {
+        "totalCount": 2,
+        "nodes": [
+         {
+          "author": {
+           "__typename": "User",
+           "login": "bob"
+          },
+          "authorAssociation": "MEMBER",
+          "createdAt": "2026-12-02T07:00:00Z"
+         },
+         {
+          "author": {
+           "__typename": "User",
+           "login": "kai"
+          },
+          "authorAssociation": "CONTRIBUTOR",
+          "createdAt": "2026-12-07T11:00:00Z"
+         }
+        ]
+       },
+       "latest": {
+        "nodes": [
+         {
+          "bodyText": "Would this cover the rollback step too?"
+         }
+        ]
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": []
+       }
+      },
+      {
+       "number": 99,
+       "title": "Thruster valve test is flaky on CI",
+       "url": "https://github.com/acme/rocket/issues/99",
+       "createdAt": "2026-10-19T09:00:00Z",
+       "updatedAt": "2026-11-04T09:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "ann"
+       },
+       "authorAssociation": "OWNER",
+       "milestone": null,
+       "labels": {
+        "nodes": [
+         {
+          "name": "ci"
+         },
+         {
+          "name": "flaky"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": []
+       },
+       "reactions": {
+        "totalCount": 0
+       },
+       "comments": {
+        "totalCount": 1,
+        "nodes": [
+         {
+          "author": {
+           "__typename": "User",
+           "login": "eli"
+          },
+          "authorAssociation": "MEMBER",
+          "createdAt": "2026-11-04T09:00:00Z"
+         }
+        ]
+       },
+       "latest": {
+        "nodes": [
+         {
+          "bodyText": "Seen it twice this week. Probably the timeout in valve_cycle."
+         }
+        ]
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": []
+       }
+      },
+      {
+       "number": 100,
+       "title": "Crash when the schedule file is empty",
+       "url": "https://github.com/acme/rocket/issues/100",
+       "createdAt": "2026-12-07T07:00:00Z",
+       "updatedAt": "2026-12-07T07:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "kai"
+       },
+       "authorAssociation": "CONTRIBUTOR",
+       "milestone": null,
+       "labels": {
+        "nodes": [
+         {
+          "name": "bug"
+         },
+         {
+          "name": "schedule"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": []
+       },
+       "reactions": {
+        "totalCount": 0
+       },
+       "comments": {
+        "totalCount": 1,
+        "nodes": [
+         {
+          "author": {
+           "__typename": "Bot",
+           "login": "triage-bot"
+          },
+          "authorAssociation": "NONE",
+          "createdAt": "2026-12-07T08:00:00Z"
+         }
+        ]
+       },
+       "latest": {
+        "nodes": [
+         {
+          "bodyText": "Thanks for the report. A maintainer will look at it soon."
+         }
+        ]
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": []
+       }
+      },
+      {
+       "number": 111,
+       "title": "Typo in the readme: \"thurster\"",
+       "url": "https://github.com/acme/rocket/issues/111",
+       "createdAt": "2026-11-29T09:00:00Z",
+       "updatedAt": "2026-12-07T09:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "guest"
+       },
+       "authorAssociation": "NONE",
+       "milestone": null,
+       "labels": {
+        "nodes": [
+         {
+          "name": "docs"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": []
+       },
+       "reactions": {
+        "totalCount": 0
+       },
+       "comments": {
+        "totalCount": 0,
+        "nodes": []
+       },
+       "latest": {
+        "nodes": []
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": [
+         {
+          "number": 113,
+          "repository": {
+           "nameWithOwner": "acme/rocket"
+          }
+         }
+        ]
+       }
+      },
+      {
+       "number": 115,
+       "title": "Export flight logs as CSV",
+       "url": "https://github.com/acme/rocket/issues/115",
+       "createdAt": "2026-12-08T06:00:00Z",
+       "updatedAt": "2026-12-08T06:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "mira"
+       },
+       "authorAssociation": "CONTRIBUTOR",
+       "milestone": null,
+       "labels": {
+        "nodes": [
+         {
+          "name": "enhancement"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": []
+       },
+       "reactions": {
+        "totalCount": 0
+       },
+       "comments": {
+        "totalCount": 0,
+        "nodes": []
+       },
+       "latest": {
+        "nodes": []
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": []
+       }
+      },
+      {
+       "number": 116,
+       "title": "Guidance loop misses its deadline under load",
+       "url": "https://github.com/acme/rocket/issues/116",
+       "createdAt": "2026-12-06T07:00:00Z",
+       "updatedAt": "2026-12-06T07:00:00Z",
+       "author": {
+        "__typename": "User",
+        "login": "cy"
+       },
+       "authorAssociation": "MEMBER",
+       "milestone": null,
+       "labels": {
+        "nodes": [
+         {
+          "name": "bug"
+         },
+         {
+          "name": "guidance"
+         }
+        ]
+       },
+       "assignees": {
+        "nodes": [
+         {
+          "login": "cy"
+         }
+        ]
+       },
+       "reactions": {
+        "totalCount": 0
+       },
+       "comments": {
+        "totalCount": 0,
+        "nodes": []
+       },
+       "latest": {
+        "nodes": []
+       },
+       "closedByPullRequestsReferences": {
+        "nodes": []
+       }
+      }
+     ]
+    }
+   }
+  }
+ }
+]

@@ -1,0 +1,38 @@
+[package]
+name = "ratatui-gfm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "GitHub-flavoured Markdown drawn with ratatui, with pictures and Mermaid diagrams"
+license = "MIT"
+publish = false
+
+[features]
+default = ["mermaid"]
+# Mermaid diagrams drawn as pictures or as text, in pure Rust.
+mermaid = ["dep:merman"]
+
+[dependencies]
+# Only the formats issues use; no AVIF encoder and no threads.
+image = { version = "0.25.6", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# No ELK layout: it is EPL-2.0. Bundled fonts, so nothing is looked up on the system.
+merman = { version = "=0.12.3", default-features = false, optional = true, features = [
+    "all-diagrams",
+    "ascii",
+    "bundled-fonts",
+    "layout-cytoscape",
+    "layout-dagre",
+    "png",
+] }
+pulldown-cmark = { version = "0.13.0", default-features = false }
+ratatui = { version = "0.30.2", default-features = false }
+# Without chafa, which is a C library.
+ratatui-image = { version = "11.1.0", default-features = false, features = ["crossterm"] }
+# The pure-Rust regex engine, so the build needs no Oniguruma.
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "plist-load", "regex-fancy"] }
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
+unicode-width = "0.2.2"
+
+[[example]]
+name = "page"
+required-features = ["mermaid"]

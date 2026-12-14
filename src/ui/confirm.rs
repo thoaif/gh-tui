@@ -1,4 +1,5 @@
-//! The popup that asks before gh-tui assigns the viewer to a pull request on GitHub.
+//! The popup that asks before gh-tui assigns the viewer to a pull request or an issue on
+//! GitHub.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -10,7 +11,6 @@ use ratatui::widgets::{Block, BorderType, Clear};
 use super::centered;
 use super::text::{fit, truncate};
 use super::theme::Palette;
-use crate::rules::Row;
 
 /// A part of the popup a click acts on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +30,8 @@ pub(super) enum Outcome {
 /// An assignment waiting for a yes.
 pub(super) struct Confirm {
     pub number: u64,
+    /// The number is an issue's.
+    pub issue: bool,
 }
 
 impl Confirm {
@@ -42,13 +44,15 @@ impl Confirm {
     }
 
     /// Draws the popup in the middle of `area`, returns where, and adds what clicks on it
-    /// do to `hits`.
+    /// do to `hits`. `title` and `assignees` are those of what it asks about.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
         frame: &mut Frame,
         area: Rect,
         p: &Palette,
-        row: &Row,
+        title: &str,
+        assignees: &[String],
         viewer: &str,
         hits: &mut Vec<(Rect, Hit)>,
     ) -> Rect {
@@ -65,7 +69,7 @@ impl Confirm {
             .style(Style::new().bg(p.base));
         let inner = block.inner(at).inner(Margin::new(1, 0));
         frame.render_widget(block, at);
-        let [_, question, title, _, now, _, actions] =
+        let [_, question, title_area, _, now, _, actions] =
             Layout::vertical([Constraint::Length(1); 7]).areas(inner);
         let room = inner.width as usize;
 
@@ -78,14 +82,11 @@ impl Confirm {
             Span::styled(" on GitHub?", p.text),
         ];
         frame.render_widget(Line::from(fit(spans, room)), question);
-        frame.render_widget(
-            Line::styled(truncate(&row.pr.title, room), p.subtext0),
-            title,
-        );
-        let assignees = if row.pr.assignees.is_empty() {
+        frame.render_widget(Line::styled(truncate(title, room), p.subtext0), title_area);
+        let assignees = if assignees.is_empty() {
             "nobody".to_owned()
         } else {
-            row.pr.assignees.join(", ")
+            assignees.join(", ")
         };
         let spans = vec![
             Span::styled("Assigned now: ", p.overlay1),

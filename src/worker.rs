@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use crate::github;
-use crate::model::Snapshot;
+use crate::model::{Issues, Snapshot};
 use crate::records::{self, Records};
 
 /// How often the records file is checked for a change.
@@ -18,15 +18,20 @@ pub enum Event {
     /// A read of GitHub has started.
     Fetching,
     Loaded(Result<Snapshot, String>),
+    /// The open issues were read.
+    Issues(Result<Issues, String>),
     /// The records file changed.
     Records(Result<Records, String>),
-    /// The viewer was assigned to a pull request, which has these assignees now.
+    /// The viewer was assigned to a pull request or an issue, which has these assignees
+    /// now.
     Assigned(u64, Result<Vec<String>, String>),
 }
 
 enum Request {
     Refresh,
-    /// Assign this login to this pull request.
+    /// Read the issues now, and with every read after this.
+    Issues,
+    /// Assign this login to this pull request or issue.
     Assign(u64, String),
 }
 
@@ -54,7 +59,10 @@ impl Worker {
             };
             let mut records_seen = records::modified(&records_path);
             let mut fetched: Option<Instant> = None;
-            let mut requested = true;
+            let mut read_prs = true;
+            // Issues are read only once the Issues tab has asked for them.
+            let mut issues_wanted = false;
+            let mut read_issues = false;
             let mut assigns: Vec<(u64, String)> = Vec::new();
             loop {
                 for (number, login) in assigns.drain(..) {
@@ -67,11 +75,19 @@ impl Worker {
                 let due = fetched
                     .zip(refresh_every)
                     .is_some_and(|(at, every)| at.elapsed() >= every);
-                if requested || due {
+                if read_prs || due {
                     emit(Event::Fetching);
                     let loaded = github::fetch(&repo).map_err(|e| format!("{e:#}"));
                     fetched = Some(Instant::now());
                     if !emit(Event::Loaded(loaded)) {
+                        return;
+                    }
+                    read_issues |= issues_wanted;
+                }
+                if read_issues {
+                    emit(Event::Fetching);
+                    let loaded = github::fetch_issues(&repo).map_err(|e| format!("{e:#}"));
+                    if !emit(Event::Issues(loaded)) {
                         return;
                     }
                 }
@@ -89,11 +105,16 @@ impl Worker {
                     Err(RecvTimeoutError::Disconnected) => return,
                 };
                 // Several presses of the refresh key are one request.
-                requested = false;
+                read_prs = false;
+                read_issues = false;
                 let waiting = std::iter::from_fn(|| wanted.try_recv().ok());
                 for request in first.into_iter().chain(waiting) {
                     match request {
-                        Request::Refresh => requested = true,
+                        Request::Refresh => read_prs = true,
+                        Request::Issues => {
+                            read_issues |= !issues_wanted;
+                            issues_wanted = true;
+                        }
                         Request::Assign(number, login) => assigns.push((number, login)),
                     }
                 }
@@ -107,7 +128,12 @@ impl Worker {
         let _ = self.requests.send(Request::Refresh);
     }
 
-    /// Asks to assign `login` to pull request `number`. The answer comes as
+    /// Asks for the open issues now, and with every read after this.
+    pub fn want_issues(&self) {
+        let _ = self.requests.send(Request::Issues);
+    }
+
+    /// Asks to assign `login` to pull request or issue `number`. The answer comes as
     /// [`Event::Assigned`].
     pub fn assign(&self, number: u64, login: String) {
         let _ = self.requests.send(Request::Assign(number, login));

@@ -1,4 +1,4 @@
-//! The popup for writing a note and a verdict on a pull request.
+//! The popup for writing a note and a verdict on a pull request, or a note on an issue.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -7,11 +7,11 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
 
-use super::text::{self, wrap_ranges};
+use super::text::{self, truncate, wrap_ranges};
 use super::theme::Palette;
 use super::{centered, day};
 use crate::records::Verdict;
-use crate::rules::Row;
+use crate::rules::{IssueRow, Row};
 
 /// The choices in the order they are shown and cycled through.
 const CHOICES: [Option<Verdict>; 4] = [
@@ -56,8 +56,10 @@ pub(super) enum Outcome {
 /// A record being written.
 pub(super) struct Editor {
     pub number: u64,
-    /// The state of the pull request when the editor was opened, which is the state the
-    /// reader is looking at.
+    /// The note is on an issue, which has no verdict.
+    pub issue: bool,
+    /// The state of the pull request or issue when the editor was opened, which is the
+    /// state the reader is looking at.
     pub basis: String,
     pub verdict: Option<Verdict>,
     pub note: TextInput,
@@ -68,10 +70,23 @@ impl Editor {
     pub fn new(number: u64, basis: String, verdict: Option<Verdict>, note: String) -> Self {
         Self {
             number,
+            issue: false,
             basis,
             verdict,
             note: TextInput::new(note),
             field: Field::Verdict,
+        }
+    }
+
+    /// An editor for a note on an issue: no verdict, so the note has the keys.
+    pub fn for_issue(number: u64, basis: String, note: String) -> Self {
+        Self {
+            number,
+            issue: true,
+            basis,
+            verdict: None,
+            note: TextInput::new(note),
+            field: Field::Note,
         }
     }
 
@@ -81,6 +96,7 @@ impl Editor {
             KeyCode::Esc => return Outcome::Drop,
             KeyCode::Char('s') if ctrl => return Outcome::Save,
             KeyCode::Enter if ctrl => return Outcome::Save,
+            KeyCode::Tab | KeyCode::BackTab if self.issue => {}
             KeyCode::Tab | KeyCode::BackTab => {
                 self.field = match self.field {
                     Field::Verdict => Field::Note,
@@ -124,28 +140,34 @@ impl Editor {
         self.verdict = CHOICES[(at + by) % CHOICES.len()];
     }
 
-    /// Draws the popup in the middle of `area` and returns what clicks on it do.
+    /// Draws the popup in the middle of `area` and returns what clicks on it do. `title`
+    /// is the issue's, shown above an issue's note, and `about` says what a note written
+    /// now reads.
     pub fn render(
         &self,
         frame: &mut Frame,
         area: Rect,
         p: &Palette,
-        row: &Row,
+        title: &str,
+        about: Vec<Span<'static>>,
         hits: &mut Vec<(Rect, Hit)>,
     ) {
+        let height = if self.issue { 13 } else { 16 };
         let at = centered(
             area,
             68.min(area.width.saturating_sub(4)),
-            16.min(area.height),
+            height.min(area.height),
         );
         frame.render_widget(Clear, at);
+        let heading = if self.issue {
+            format!(" Note on issue #{} ", self.number)
+        } else {
+            format!(" Note on #{} ", self.number)
+        };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(p.lavender))
-            .title(Line::styled(
-                format!(" Note on #{} ", self.number),
-                Style::new().fg(p.text).bold(),
-            ))
+            .title(Line::styled(heading, Style::new().fg(p.text).bold()))
             .title_top(Line::styled(" esc ", p.overlay1).right_aligned())
             .style(Style::new().bg(p.base));
         let inner = block.inner(at).inner(Margin::new(1, 0));
@@ -153,8 +175,8 @@ impl Editor {
         let [_, question, choices, _, note, basis, _, actions] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
+            Constraint::Length(u16::from(!self.issue)),
+            Constraint::Length(u16::from(!self.issue)),
             Constraint::Min(3),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -162,11 +184,18 @@ impl Editor {
         ])
         .areas(inner);
 
-        frame.render_widget(
-            Line::styled("What is still outstanding?", p.subtext1),
-            question,
-        );
-        let on_verdict = self.field == Field::Verdict;
+        let placeholder = if self.issue {
+            let title = truncate(title, question.width as usize);
+            frame.render_widget(Line::styled(title, p.subtext1), question);
+            "What to remember about it, in a sentence or two"
+        } else {
+            frame.render_widget(
+                Line::styled("What is still outstanding?", p.subtext1),
+                question,
+            );
+            "What you found, in a sentence or two"
+        };
+        let on_verdict = self.field == Field::Verdict && !self.issue;
         if on_verdict {
             let row = Rect {
                 x: at.x + 1,
@@ -176,7 +205,7 @@ impl Editor {
             frame.render_widget(Block::new().style(Style::new().bg(p.surface0)), row);
         }
         let mut x = choices.x;
-        for choice in CHOICES {
+        for choice in CHOICES.iter().copied().filter(|_| !self.issue) {
             let chosen = self.verdict == choice;
             let mark = if chosen { "(•) " } else { "( ) " };
             let text = format!("{mark}{}", label(choice));
@@ -214,10 +243,7 @@ impl Editor {
         let content = self.note.text();
         if content.is_empty() {
             frame.render_widget(
-                Line::styled(
-                    "What you found, in a sentence or two",
-                    Style::new().fg(p.overlay0).italic(),
-                ),
+                Line::styled(placeholder, Style::new().fg(p.overlay0).italic()),
                 text_area,
             );
             if on_note {
@@ -242,20 +268,27 @@ impl Editor {
             }
         }
 
-        frame.render_widget(Line::from(basis_words(row, p)), basis);
+        frame.render_widget(Line::from(text::fit(about, basis.width as usize)), basis);
 
-        let keys = [
-            ("tab", "switch", None),
-            ("ctrl+s", "save", Some(Hit::Save)),
-            ("esc", "drop", Some(Hit::Drop)),
-        ];
+        let keys: &[(&str, &str, Option<Hit>)] = if self.issue {
+            &[
+                ("ctrl+s", "save", Some(Hit::Save)),
+                ("esc", "drop", Some(Hit::Drop)),
+            ]
+        } else {
+            &[
+                ("tab", "switch", None),
+                ("ctrl+s", "save", Some(Hit::Save)),
+                ("esc", "drop", Some(Hit::Drop)),
+            ]
+        };
         let width: u16 = keys
             .iter()
             .map(|(k, l, _)| (k.len() + 1 + l.len() + 3) as u16)
             .sum::<u16>()
             - 3;
         let mut x = actions.right().saturating_sub(width);
-        for (key, name, hit) in keys {
+        for &(key, name, hit) in keys {
             let line = Line::from(vec![
                 Span::styled(key, Style::new().fg(p.lavender).bold()),
                 Span::styled(format!(" {name}"), p.overlay1),
@@ -275,8 +308,27 @@ impl Editor {
     }
 }
 
+/// What a note on an issue written now reads: the issue and its comments.
+pub(super) fn issue_basis_words(row: &IssueRow, p: &Palette) -> Vec<Span<'static>> {
+    let count = row.issue.comment_count;
+    let comments = match count {
+        0 => "no comments yet".to_owned(),
+        1 => "its one comment".to_owned(),
+        n => format!("its {n} comments"),
+    };
+    let stale = if count == 0 {
+        "A comment makes it stale."
+    } else {
+        "A new one makes it stale."
+    };
+    vec![Span::styled(
+        format!("Reads the issue and {comments}. {stale}"),
+        p.overlay1,
+    )]
+}
+
 /// What a note written now is about: the head commit and the latest review or comment.
-fn basis_words(row: &Row, p: &Palette) -> Vec<Span<'static>> {
+pub(super) fn basis_words(row: &Row, p: &Palette) -> Vec<Span<'static>> {
     let pr = &row.pr;
     let commit = pr.head_oid.get(..7).unwrap_or(&pr.head_oid).to_owned();
     let reviews = pr.reviews.iter().filter_map(|review| review.at);
