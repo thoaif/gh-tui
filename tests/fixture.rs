@@ -93,7 +93,7 @@ fn every_issue_status_comes_out_of_the_issue_fixture() {
         github::parse_issues("acme/rocket", include_str!("fixtures/issues.json"), now).unwrap();
     assert!(issues.enabled);
     assert_eq!(issues.rate_remaining, Some(4934), "from the last page");
-    let rows = issue_rows(&issues, now, 30);
+    let rows = issue_rows(&issues, &RepoRules::default(), now, 30);
     let status: Vec<(u64, IssueStatus)> = rows
         .iter()
         .map(|row| (row.issue.number, row.status))

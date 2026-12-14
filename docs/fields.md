@@ -10,9 +10,8 @@ read them from this one list. So far `gh-tui set` writes the fields of your own,
 |---|---|---|
 | Fact | GitHub | `author`, `decision`, `requested`, `labels` |
 | Signal | gh-tui, from the order of events on GitHub | `responded`, `last_word`, `latest_words` |
+| Worked out by rules | Rules over the other fields, gh-tui's or yours | `status` |
 | Yours | You, or a script, with `gh-tui set` | `addressed`, `effort` |
-
-`status` is worked out by fixed rules today. The [README](../README.md#statuses) gives them.
 
 An empty list and empty text count as no value. A field on pull requests has no value on an
 issue, and the other way round.
@@ -50,9 +49,10 @@ issue, and the other way round.
 The team is anyone GitHub calls an owner, member or collaborator of the repository. Bots
 count for neither side. The issue fields read an issue's latest 30 comments.
 
-With these, today's statuses can be written as rules over fields: for example Needs Reply is
+The status rules read these: for example Needs Reply is
 `last_word:outside team_commented:yes`, and Author Responded is
-`decision:changes_requested responded:yes`.
+`decision:changes_requested responded:yes`. See
+[Fields worked out by rules](#fields-worked-out-by-rules).
 
 ## Fields of your own
 
@@ -105,6 +105,119 @@ each `[field.KEY]` when it reads the config, and a mistake is an error that name
 | `number` | A whole number | `-2` |
 | `text` | Any text | `"Waiting on the release"` |
 | `yes/no` | `yes` or `no` | `true` or `false` |
+
+## Fields worked out by rules
+
+A field worked out by rules has options and a list of rules. Each rule is a
+[filter](../README.md#filters) and the option it gives, and the first rule that matches
+gives the value. gh-tui ships the rules of `status` in
+[`src/defaults.toml`](../src/defaults.toml):
+
+```toml
+[field.status]
+options = [
+  { id = "not_reviewed",      name = "Not Reviewed",      color = "overlay2", key = 1 },
+  { id = "review_requested",  name = "Review Requested",  color = "blue",     key = 2 },
+  # …
+  { id = "new",         name = "New",         color = "overlay2", key = 1, same_as = "not_reviewed" },
+  # …
+]
+rules = [
+  { when = "is:pr decision:changes_requested responded:yes", then = "author_responded" },
+  { when = "is:pr decision:changes_requested",               then = "changes_requested" },
+  { when = "is:pr has:requested",                            then = "review_requested" },
+  { when = "is:pr has:reviewed_by",                          then = "reviewed" },
+  { when = "is:pr",                                          then = "not_reviewed" },
+  # … and the same for issues, down to
+  { when = "is:issue",                                       then = "new" },
+]
+```
+
+An option has an `id`, and may have a `name`, a `color` of the theme's palette, a number
+`key` for its tile, and `same_as`, the option whose tile it shares in a view of pull
+requests and issues. The TUI does not draw from them yet.
+
+### Adding rules to the shipped ones
+
+`extra` puts a rule of yours just before the first rule that gives the option `before`
+names. You keep the shipped rules as they are, and get the changes a later version makes
+to them.
+
+```toml
+# Failing checks keep a pull request in Changes Requested after the author responds.
+[[field.status.extra]]
+before = "author_responded"
+when   = "is:pr decision:changes_requested responded:yes checks:failing"
+then   = "changes_requested"
+```
+
+Extra rules with the same `before` keep the order you write them in.
+
+### Replacing them
+
+`rules` in `[field.status]` takes the place of the shipped rules, and its `extra` rules go
+among yours. `[repo."OWNER/NAME".field.status]` does the same in one repository. There it
+takes the place of `[field.status]` whole, the `extra` rules of `[field.status]` included,
+as a field of your own for one repository does.
+
+### Fields of your own
+
+A `[field.KEY]` with `rules` is a field of your own that rules work out. It needs
+`options`, and takes `on`, `name` and `description` as a field you set does. Filters,
+columns and tiles read it like any other field, and when no rule matches it has no value.
+
+```toml
+# Whose move it is on a pull request.
+[field.move]
+on = "pr"
+options = ["author", "reviewers"]
+rules = [
+  { when = "status:changes_requested",                 then = "author" },
+  { when = "status:review_requested,author_responded", then = "reviewers" },
+]
+```
+
+Rules can read any field, `status` and other fields worked out by rules included. gh-tui
+works out each field after the fields its rules read. Rules that read each other, as when
+an extra rule of `status` reads `move`, which reads `status`, are a loop, and an error.
+
+For now rules read only what GitHub says about the item. They cannot read what comes from
+the records file (`notes`, `note`, `was`, `changed`, `is:unread` and fields you set), `@me`,
+or a plugin's marks, which `gh-tui list` does not have.
+
+### When rules are broken
+
+gh-tui checks the shape of each table as it reads the config, and a mistake there stops it,
+as any other mistake in the config does. What the rules say is checked when gh-tui works
+them out: a `when` that does not parse or reads what rules cannot, a `then` that is not one
+of the options, a `before` that no rule gives, or a loop. Then that field uses the shipped
+rules, or has no value if gh-tui ships none, and the error row of the TUI says why, as do
+`gh-tui list` and `gh-tui explain`. This way an extra rule that a new version's rules leave
+nothing to go before does not stop gh-tui.
+
+Until you can have statuses of your own, `[field.status]` takes only `rules` and `extra`,
+and every pull request and every issue needs a status: a rule that gives a pull request
+status needs `is:pr`, one that gives an issue status `is:issue`, and the rules end with a
+rule for each that matches every one, as `when = "is:pr"` does.
+
+### Why an item has its status
+
+`gh-tui explain NUMBER` prints each rule in order, whether it matches, and the first
+condition of each that fails, with what the fields it reads hold. `--field KEY` explains
+another field worked out by rules.
+
+```
+$ gh-tui explain 105
+Pull request #105: Rewrite the build in a new build system
+status is Changes Requested, from rule 2.
+
+ 1  no   is:pr decision:changes_requested responded:yes → author_responded
+         responded:yes fails: responded is no
+ 2  yes  is:pr decision:changes_requested → changes_requested
+ 3  no   is:pr has:requested → review_requested
+         has:requested fails: requested has no value
+ …
+```
 
 ## Setting a value
 

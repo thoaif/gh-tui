@@ -50,6 +50,7 @@ with `q`.
 
 `gh-tui list` prints the same pull requests as text or JSON, and `gh-tui list --issues`
 the issues. `gh-tui list --filter QUERY` prints those that pass a [filter](#filters).
+`gh-tui explain NUMBER` says why a pull request or an issue has its status.
 
 ## What it shows
 
@@ -107,6 +108,13 @@ Bots count for neither side, and labels do not count as acting.
 (`quiet_days`). Answered cannot tell a question to the reporter from "thanks, we will look
 at it", and Needs Reply cannot tell new information from a "+1".
 
+These rules are written over [fields](docs/fields.md) in
+[`src/defaults.toml`](src/defaults.toml), and your config can add rules of its own among
+them or replace them: see
+[Fields worked out by rules](docs/fields.md#fields-worked-out-by-rules).
+`gh-tui explain NUMBER` prints each rule in order, whether it matches, and the condition
+that fails.
+
 ## Preview
 
 `p` on an issue opens it at full height: its text, then every comment, as rendered Markdown,
@@ -149,7 +157,7 @@ gh-tui keeps three kinds of content apart:
 | Kind | Examples | Where it comes from |
 |---|---|---|
 | Facts | title, reviews, requested reviewers, head commit, threads | GitHub (`src/github.rs`) |
-| Derived | the statuses, the stacks, the counts | pure rules (`src/rules.rs`) |
+| Derived | the statuses, the stacks, the counts | pure rules (`src/rules.rs`, and the status rules in `src/defaults.toml`) |
 | Notes | what you want to remember about a pull request or an issue | you, or a script (`src/records.rs`) |
 
 Every status says what happened on GitHub, and no rule stands in for a judgment. Author
@@ -543,6 +551,13 @@ max  = 5
 [repo."OWNER/NAME".field.effort]
 on   = "issue"
 type = "number"
+
+# A status rule of your own, just before the first shipped rule that gives
+# author_responded. See docs/fields.md.
+[[field.status.extra]]
+before = "author_responded"
+when   = "is:pr decision:changes_requested responded:yes checks:failing"
+then   = "changes_requested"
 ```
 
 One read of a repository with 60 open pull requests costs about 60 of GitHub's 5,000 API

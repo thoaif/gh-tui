@@ -1,0 +1,1397 @@
+//! Fields worked out by rules. Such a field has options and an ordered list of rules, each a
+//! filter and the option it gives, and the first rule that matches gives the value.
+//! `defaults.toml` ships the rules of `status`. In the config, `[field.KEY]` adds rules to
+//! them with `extra`, replaces them with `rules`, or defines a field of your own, and
+//! `[repo."OWNER/NAME".field.KEY]` does the same in one repository.
+//! `docs/adr/0010-broken-rules-give-way-to-the-shipped-ones.md` says what happens when they
+//! are broken.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::ops::Range;
+use std::sync::{Arc, LazyLock};
+
+use jiff::Timestamp;
+use serde::Deserialize;
+
+use crate::config::Config;
+use crate::fields::{self, Choice, Context, Item, Kind, Registry, Value};
+use crate::filter::{self, Filter, Query, Test};
+use crate::records::Records;
+use crate::rules::{IssueStatus, Status};
+use crate::stored::{self, FieldConfig, OptionConfig, StoredField};
+
+const DEFAULTS: &str = include_str!("defaults.toml");
+
+const FROM_RECORDS: [&str; 4] = ["notes", "note", "was", "changed"];
+
+const ONLY_GITHUB: &str = "rules read only what GitHub says about the item for now";
+
+static SHIPPED_TABLES: LazyLock<BTreeMap<String, FieldConfig>> = LazyLock::new(|| {
+    #[derive(Deserialize)]
+    struct Defaults {
+        field: BTreeMap<String, FieldConfig>,
+    }
+    toml::from_str::<Defaults>(DEFAULTS)
+        .expect("the tests load defaults.toml")
+        .field
+        .into_iter()
+        .filter(|(_, table)| table.rules.is_some())
+        .collect()
+});
+
+static SHIPPED: LazyLock<Computed> = LazyLock::new(|| Computed::new(&Config::default(), None));
+
+static NO_RECORDS: LazyLock<Records> = LazyLock::new(Records::default);
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub when: String,
+    pub then: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Extra {
+    pub before: String,
+    pub when: String,
+    pub then: String,
+}
+
+#[derive(Debug)]
+pub struct Field {
+    pub key: String,
+    pub name: String,
+    pub options: Vec<OptionConfig>,
+    pub choices: Vec<Choice>,
+    pub only: Option<Kind>,
+    pub rules: Vec<Compiled>,
+}
+
+#[derive(Debug)]
+pub struct Compiled {
+    pub when: String,
+    pub then: String,
+    /// Where the config writes it, such as `extra rule 1 of [field.status]`, or `None` for a
+    /// shipped rule.
+    pub from: Option<String>,
+    place: String,
+    query: Query,
+    terms: Vec<Term>,
+}
+
+/// One condition of a `when`, as spaces split them.
+#[derive(Debug)]
+struct Term {
+    text: String,
+    query: Query,
+    reads: Vec<fields::Field>,
+    asks_kind: bool,
+}
+
+/// The fields worked out by rules in one repository, each after the fields its rules read.
+#[derive(Clone)]
+pub struct Computed {
+    fields: Vec<Arc<Field>>,
+    problems: Vec<Problem>,
+}
+
+/// Why a field does not use the rules the config gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub key: String,
+    pub text: String,
+    pub carets: Option<String>,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)?;
+        match &self.carets {
+            Some(carets) => write!(f, "\n{carets}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Default for Computed {
+    fn default() -> Self {
+        SHIPPED.clone()
+    }
+}
+
+impl fmt::Debug for Computed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.fields.iter().map(|field| field.key.as_str()).collect();
+        f.debug_struct("Computed")
+            .field("fields", &keys)
+            .field("problems", &self.problems)
+            .finish()
+    }
+}
+
+pub fn ships(key: &str) -> bool {
+    SHIPPED_TABLES.contains_key(key)
+}
+
+pub fn context(now: Timestamp) -> Context<'static> {
+    Context {
+        viewer: "",
+        now,
+        records: &NO_RECORDS,
+        marks: Vec::new(),
+    }
+}
+
+pub fn check(key: &str, table: &FieldConfig) -> Result<(), String> {
+    let ships = ships(key);
+    let set = [
+        ("on", table.on.is_some()),
+        ("type", table.ty.is_some()),
+        ("name", table.name.is_some()),
+        ("description", table.description.is_some()),
+        ("options", !table.options.is_empty()),
+        ("min", table.min.is_some()),
+        ("max", table.max.is_some()),
+        ("until", table.until.is_some()),
+    ];
+    let takes = |name: &str| !ships && matches!(name, "on" | "name" | "description" | "options");
+    if let Some((name, _)) = set.iter().find(|&&(name, set)| set && !takes(name)) {
+        return Err(if ships {
+            format!(
+                "`{name}`: gh-tui knows only the {key} options it ships for now, so \
+                 [field.{key}] takes only `rules` and `extra`"
+            )
+        } else {
+            format!("`{name}` is for a field you set, and rules work out this one")
+        });
+    }
+    if ships {
+        return Ok(());
+    }
+    stored::check_key(key)?;
+    if table.options.is_empty() {
+        return Err("a field worked out by rules needs `options`, the values they give".into());
+    }
+    if table.rules.is_none() {
+        return Err(format!(
+            "`extra` adds to the rules gh-tui ships, and it ships none for `{key}`: give it \
+             `rules`"
+        ));
+    }
+    stored::choices(&table.options).map(drop)
+}
+
+impl Field {
+    pub fn value(&self, item: Item, cx: &Context) -> Option<&str> {
+        if self.only.is_some_and(|only| only != item.kind()) {
+            return None;
+        }
+        let rule = self
+            .rules
+            .iter()
+            .find(|rule| rule.query.matches(item, cx))?;
+        Some(&rule.then)
+    }
+
+    fn name_of<'f>(&'f self, id: &'f str) -> &'f str {
+        let choice = self.choices.iter().find(|choice| choice.id == id);
+        choice.map_or(id, |choice| choice.name.as_str())
+    }
+}
+
+impl Computed {
+    pub fn new(config: &Config, repo: Option<&str>) -> Self {
+        let mut tables: BTreeMap<&str, (&FieldConfig, String)> = config
+            .field
+            .iter()
+            .map(|(key, table)| (key.as_str(), (table, format!("[field.{key}]"))))
+            .collect();
+        if let Some((name, rules)) = repo.and_then(|repo| config.written(repo)) {
+            for (key, table) in &rules.field {
+                let at = format!("[repo.\"{name}\".field.{key}]");
+                tables.insert(key, (table, at));
+            }
+        }
+        let computed = |key: &&str, table: &FieldConfig| table.is_computed(key);
+        let stored: Vec<StoredField> = tables
+            .iter()
+            .filter(|(key, (table, _))| !computed(key, table))
+            .filter_map(|(key, (table, _))| table.stored(key).ok())
+            .collect();
+        let keys: BTreeSet<&str> = SHIPPED_TABLES
+            .keys()
+            .map(String::as_str)
+            .chain(
+                tables
+                    .iter()
+                    .filter(|(key, (table, _))| computed(key, table))
+                    .map(|(key, _)| *key),
+            )
+            .collect();
+
+        let mut problems = Vec::new();
+        let mut candidates: BTreeMap<String, Vec<Plan>> = BTreeMap::new();
+        for &key in &keys {
+            let shipped = SHIPPED_TABLES.get(key);
+            let mut plans = Vec::new();
+            if let Some((table, at)) = tables.get(key) {
+                match written(key, table, at, shipped).and_then(|plan| checked(key, plan, &keys)) {
+                    Ok(plan) => plans.push(plan),
+                    Err(why) => problems.push(problem(key, why)),
+                }
+            }
+            let last = match (shipped, tables.get(key)) {
+                (Some(table), _) => checked(key, shipped_plan(key, table), &keys),
+                (None, Some((table, _))) => Ok(shell(key, table)),
+                (None, None) => continue,
+            };
+            match last {
+                Ok(plan) => plans.push(plan),
+                Err(why) => problems.push(problem(key, why)),
+            }
+            candidates.insert(key.to_owned(), plans);
+        }
+
+        let order = loop {
+            let edges: BTreeMap<&str, BTreeSet<&str>> = candidates
+                .iter()
+                .map(|(key, plans)| {
+                    let reads = plans.iter().flat_map(|plan| &plan.reads);
+                    (key.as_str(), reads.map(String::as_str).collect())
+                })
+                .collect();
+            let cycle = match order(&edges) {
+                Ok(order) => break order.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                Err(cycle) => cycle.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+            };
+            let mut dropped = false;
+            for key in &cycle[1..] {
+                let plans = candidates.get_mut(key).expect("a key of the graph");
+                if plans.len() > 1 && plans[0].written {
+                    plans.remove(0);
+                    problems.push(problem(key, looped(&cycle)));
+                    dropped = true;
+                }
+            }
+            assert!(dropped, "the shipped rules read each other in no loop");
+        };
+
+        let stored_keys: Vec<&str> = stored.iter().map(|field| field.key.as_str()).collect();
+        let mut registry = Registry::new([]).with_stored(&stored);
+        let mut fields = Vec::new();
+        for key in order {
+            for plan in candidates.remove(&key).unwrap_or_default() {
+                match compile(&key, plan, &registry, &stored_keys) {
+                    Ok(field) => {
+                        let field = Arc::new(field);
+                        registry = registry.with_computed([&field]);
+                        fields.push(field);
+                        break;
+                    }
+                    Err(why) => problems.push(problem(&key, why)),
+                }
+            }
+        }
+        Self { fields, problems }
+    }
+
+    pub fn fields(&self) -> &[Arc<Field>] {
+        &self.fields
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Field> {
+        let field = self.fields.iter().find(|f| f.key.eq_ignore_ascii_case(key));
+        field.map(Arc::as_ref)
+    }
+
+    pub fn value(&self, key: &str, item: Item, cx: &Context) -> Option<&str> {
+        self.get(key)?.value(item, cx)
+    }
+
+    pub fn problems(&self) -> &[Problem] {
+        &self.problems
+    }
+
+    pub fn explain(&self, key: &str, item: Item, now: Timestamp) -> Option<String> {
+        let field = self.get(key)?;
+        let cx = context(now);
+        let mut lines: Vec<String> = Vec::new();
+        for problem in self.problems.iter().filter(|p| p.key == field.key) {
+            lines.push(format!("{problem}\n"));
+        }
+        let title = Registry::new([])
+            .get("title")
+            .and_then(|title| title.value(item, &cx));
+        lines.push(format!(
+            "{} #{}: {}",
+            sentence(noun(item.kind())),
+            item.number(),
+            title.map(|title| shown(&title)).unwrap_or_default()
+        ));
+        if let Some(only) = field.only.filter(|&only| only != item.kind()) {
+            lines.push(format!("{} is on {}s only.", field.key, noun(only)));
+            return Some(lines.join("\n") + "\n");
+        }
+        let first = field
+            .rules
+            .iter()
+            .position(|rule| rule.query.matches(item, &cx));
+        lines.push(match first {
+            Some(at) => format!(
+                "{} is {}, from rule {}.\n",
+                field.key,
+                field.name_of(&field.rules[at].then),
+                at + 1
+            ),
+            None => format!("{} has no value: no rule matches.\n", field.key),
+        });
+        let width = field.rules.len().to_string().len();
+        for (at, rule) in field.rules.iter().enumerate() {
+            let failed = rule
+                .terms
+                .iter()
+                .find(|term| !term.query.matches(item, &cx));
+            let matched = if failed.is_some() { "no" } else { "yes" };
+            let from = rule.from.as_ref().map(|from| format!("   ({from})"));
+            lines.push(format!(
+                "{:>width$}  {matched:<3}  {} → {}{}",
+                at + 1,
+                rule.when,
+                rule.then,
+                from.unwrap_or_default()
+            ));
+            if let Some(term) = failed {
+                let why = term.why(item, &cx);
+                lines.push(format!("{:width$}       {} fails: {why}", "", term.text));
+            }
+        }
+        Some(lines.join("\n") + "\n")
+    }
+}
+
+impl Term {
+    fn new(term: &Filter, when: &str, registry: &Registry) -> Result<Self, filter::Error> {
+        let mut reads: Vec<fields::Field> = Vec::new();
+        for key in term.keys() {
+            if let Some(field) = registry.get(&key.name)
+                && !reads.iter().any(|read| read.key == field.key)
+            {
+                reads.push(field.clone());
+            }
+        }
+        Ok(Self {
+            text: text(term, when),
+            query: Query::compile(term, registry)?,
+            reads,
+            asks_kind: asks_kind(term),
+        })
+    }
+
+    fn why(&self, item: Item, cx: &Context) -> String {
+        if self.reads.is_empty() {
+            return if self.asks_kind {
+                format!("it is {}", article(noun(item.kind())))
+            } else {
+                "nothing matches it".to_owned()
+            };
+        }
+        let said: Vec<String> = self
+            .reads
+            .iter()
+            .map(|field| match field.value(item, cx) {
+                Some(value) => format!("{} is {}", field.key, shown(&value)),
+                None => format!("{} has no value", field.key),
+            })
+            .collect();
+        said.join(", ")
+    }
+}
+
+struct Plan {
+    name: String,
+    options: Vec<OptionConfig>,
+    choices: Vec<Choice>,
+    only: Option<Kind>,
+    rules: Vec<Planned>,
+    /// From the config, rather than the shipped rules alone.
+    written: bool,
+    reads: BTreeSet<String>,
+}
+
+struct Planned {
+    rule: Rule,
+    from: Option<String>,
+    place: String,
+}
+
+struct Why {
+    text: String,
+    carets: Option<String>,
+}
+
+impl From<String> for Why {
+    fn from(text: String) -> Self {
+        Self { text, carets: None }
+    }
+}
+
+impl Why {
+    fn at(place: &str, when: &str, error: filter::Error) -> Self {
+        let shown = error.show(when);
+        Self {
+            text: format!("{}: {}", sentence(place), error.message),
+            carets: shown.split_once('\n').map(|(_, carets)| carets.to_owned()),
+        }
+    }
+}
+
+/// The name, options and kind of the field `key` that `table` defines, with no rules.
+fn shell(key: &str, table: &FieldConfig) -> Plan {
+    Plan {
+        name: table
+            .name
+            .clone()
+            .unwrap_or_else(|| stored::words(key, true)),
+        options: table.options.clone(),
+        choices: stored::choices(&table.options).unwrap_or_default(),
+        only: table.on.map(stored::On::kind),
+        rules: Vec::new(),
+        written: false,
+        reads: BTreeSet::new(),
+    }
+}
+
+fn shipped_plan(key: &str, table: &FieldConfig) -> Plan {
+    let mut plan = shell(key, table);
+    plan.rules = shipped_rules(table);
+    plan
+}
+
+fn shipped_rules(table: &FieldConfig) -> Vec<Planned> {
+    let rules = table.rules.iter().flatten().enumerate();
+    rules
+        .map(|(at, rule)| Planned {
+            rule: rule.clone(),
+            from: None,
+            place: format!("rule {} of the shipped rules", at + 1),
+        })
+        .collect()
+}
+
+fn written(
+    key: &str,
+    table: &FieldConfig,
+    at: &str,
+    shipped: Option<&FieldConfig>,
+) -> Result<Plan, Why> {
+    let mut plan = shell(key, shipped.unwrap_or(table));
+    plan.written = true;
+    let base = match (&table.rules, shipped) {
+        (Some(rules), _) => rules
+            .iter()
+            .enumerate()
+            .map(|(n, rule)| {
+                let from = format!("rule {} of {at}", n + 1);
+                Planned {
+                    rule: rule.clone(),
+                    from: Some(from.clone()),
+                    place: from,
+                }
+            })
+            .collect(),
+        (None, Some(shipped)) => shipped_rules(shipped),
+        (None, None) => Vec::new(),
+    };
+    let mut placed = vec![false; table.extra.len()];
+    for rule in base {
+        for (n, extra) in table.extra.iter().enumerate() {
+            if !placed[n] && extra.before == rule.rule.then {
+                placed[n] = true;
+                let from = format!("extra rule {} of {at}", n + 1);
+                plan.rules.push(Planned {
+                    rule: Rule {
+                        when: extra.when.clone(),
+                        then: extra.then.clone(),
+                    },
+                    from: Some(from.clone()),
+                    place: from,
+                });
+            }
+        }
+        plan.rules.push(rule);
+    }
+    if let Some(n) = placed.iter().position(|&placed| !placed) {
+        return Err(format!(
+            "Extra rule {} of {at}: no rule gives {}, so it has nothing to go before.",
+            n + 1,
+            table.extra[n].before
+        )
+        .into());
+    }
+    Ok(plan)
+}
+
+fn checked(key: &str, mut plan: Plan, keys: &BTreeSet<&str>) -> Result<Plan, Why> {
+    for planned in &plan.rules {
+        let Rule { when, then } = &planned.rule;
+        if !plan.choices.iter().any(|choice| choice.id == *then) {
+            let ids: Vec<&str> = plan.choices.iter().map(|c| c.id.as_str()).collect();
+            return Err(format!(
+                "{}: then = \"{then}\" is not an option of {key}. Its options are {}.",
+                sentence(&planned.place),
+                ids.join(", ")
+            )
+            .into());
+        }
+        let filter = filter::parse(when).map_err(|e| Why::at(&planned.place, when, e))?;
+        for read in filter.keys() {
+            let name = read.name.to_ascii_lowercase();
+            if keys.contains(name.as_str()) {
+                plan.reads.insert(name);
+            }
+        }
+    }
+    Ok(plan)
+}
+
+fn compile(key: &str, plan: Plan, registry: &Registry, stored: &[&str]) -> Result<Field, Why> {
+    let mut rules = Vec::new();
+    for Planned { rule, from, place } in plan.rules {
+        let when = rule.when.as_str();
+        let fail = |e: filter::Error| Why::at(&place, when, e);
+        let terms = match filter::parse(when).map_err(fail)? {
+            Filter::And(terms) => terms,
+            other => vec![other],
+        };
+        if let Some((span, message)) = terms.iter().find_map(|t| unreadable(t, registry, stored)) {
+            return Err(fail(filter::Error { span, message }));
+        }
+        let query = Query::compile(&Filter::And(terms.clone()), registry).map_err(fail)?;
+        let terms = terms
+            .iter()
+            .map(|term| Term::new(term, when, registry))
+            .collect::<Result<_, _>>()
+            .map_err(fail)?;
+        rules.push(Compiled {
+            when: rule.when.clone(),
+            then: rule.then,
+            from,
+            place,
+            query,
+            terms,
+        });
+    }
+    if key == "status" {
+        statuses_fit(&rules)?;
+    }
+    Ok(Field {
+        key: key.to_owned(),
+        name: plan.name,
+        options: plan.options,
+        choices: plan.choices,
+        only: plan.only,
+        rules,
+    })
+}
+
+fn statuses_fit(rules: &[Compiled]) -> Result<(), Why> {
+    let kinds = [
+        (
+            Kind::Pr,
+            "pull request",
+            "is:pr",
+            Status::ALL.map(Status::id),
+        ),
+        (
+            Kind::Issue,
+            "issue",
+            "is:issue",
+            IssueStatus::ALL.map(IssueStatus::id),
+        ),
+    ];
+    for rule in rules {
+        let then = rule.then.as_str();
+        let own = kinds.iter().find(|(_, _, _, ids)| ids.contains(&then));
+        for (kind, noun, _, ids) in &kinds {
+            if rule.query.can_match(*kind) && !ids.contains(&then) {
+                let start = own.map_or("is:pr or is:issue", |(_, _, is, _)| is);
+                return Err(format!(
+                    "{}: {then} is not a status of {}, and when = \"{}\" can match one. Start \
+                     it with {start}.",
+                    sentence(&rule.place),
+                    article(noun),
+                    rule.when
+                )
+                .into());
+            }
+        }
+    }
+    for (kind, noun, is, _) in &kinds {
+        if !rules.iter().any(|rule| rule.query.passes_every(*kind)) {
+            return Err(format!(
+                "No rule gives every {noun} a status. End the rules with when = \"{is}\", as \
+                 the shipped ones do."
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn unreadable(
+    filter: &Filter,
+    registry: &Registry,
+    stored: &[&str],
+) -> Option<(Range<usize>, String)> {
+    match filter {
+        Filter::And(filters) | Filter::Or(filters) => filters
+            .iter()
+            .find_map(|filter| unreadable(filter, registry, stored)),
+        Filter::Not(inner) => unreadable(inner, registry, stored),
+        Filter::Cond(cond) => {
+            let key = match &cond.test {
+                Test::Field(_, operand) if operand.is_me() => {
+                    let message = format!("@me is you, and {ONLY_GITHUB}.");
+                    return Some((operand.span.clone(), message));
+                }
+                Test::Unread(_) => {
+                    let message =
+                        format!("is:unread comes from the records file, and {ONLY_GITHUB}.");
+                    return Some((cond.span.clone(), message));
+                }
+                Test::Field(key, _) | Test::Has(key) | Test::Yes(key) => key,
+                _ => return None,
+            };
+            if key.name.to_ascii_lowercase().starts_with("plugin.") {
+                let message = format!(
+                    "Rules cannot read {}, because gh-tui list runs no plugins.",
+                    key.name
+                );
+                return Some((key.span.clone(), message));
+            }
+            let field = registry.get(&key.name)?;
+            let read = field.key.as_str();
+            (FROM_RECORDS.contains(&read) || stored.contains(&read)).then(|| {
+                let message = format!("{read} comes from the records file, and {ONLY_GITHUB}.");
+                (key.span.clone(), message)
+            })
+        }
+    }
+}
+
+/// The keys of `edges` with each after the keys it reads, or a loop, as the keys along it
+/// with the first again at the end.
+fn order<'k>(edges: &BTreeMap<&'k str, BTreeSet<&'k str>>) -> Result<Vec<&'k str>, Vec<&'k str>> {
+    fn visit<'k>(
+        key: &'k str,
+        edges: &BTreeMap<&'k str, BTreeSet<&'k str>>,
+        done: &mut BTreeSet<&'k str>,
+        path: &mut Vec<&'k str>,
+        order: &mut Vec<&'k str>,
+    ) -> Result<(), Vec<&'k str>> {
+        if done.contains(key) {
+            return Ok(());
+        }
+        if let Some(start) = path.iter().position(|&on| on == key) {
+            let mut cycle = path[start..].to_vec();
+            cycle.push(key);
+            return Err(cycle);
+        }
+        path.push(key);
+        for &read in edges.get(key).into_iter().flatten() {
+            if edges.contains_key(read) {
+                visit(read, edges, done, path, order)?;
+            }
+        }
+        path.pop();
+        done.insert(key);
+        order.push(key);
+        Ok(())
+    }
+    let mut done = BTreeSet::new();
+    let mut order = Vec::new();
+    for &key in edges.keys() {
+        visit(key, edges, &mut done, &mut Vec::new(), &mut order)?;
+    }
+    Ok(order)
+}
+
+fn looped(cycle: &[String]) -> Why {
+    if let [only, _] = cycle {
+        return format!("Its rules read {only} itself.").into();
+    }
+    let names = &cycle[..cycle.len() - 1];
+    let list = match names {
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [] => String::new(),
+    };
+    format!(
+        "The rules of {list} read each other: {}.",
+        cycle.join(" → ")
+    )
+    .into()
+}
+
+fn problem(key: &str, why: Why) -> Problem {
+    let falls_to = if ships(key) {
+        "uses the shipped rules"
+    } else {
+        "has no value"
+    };
+    Problem {
+        key: key.to_owned(),
+        text: format!("{key} {falls_to}. {}", why.text),
+        carets: why.carets,
+    }
+}
+
+fn text(term: &Filter, when: &str) -> String {
+    fn first(filter: &Filter) -> Range<usize> {
+        match filter {
+            Filter::And(filters) | Filter::Or(filters) => filters.first().map_or(0..0, first),
+            Filter::Not(inner) => first(inner),
+            Filter::Cond(cond) => cond.span.clone(),
+        }
+    }
+    let span = first(term);
+    let start = if when[..span.start].ends_with('-') {
+        span.start - 1
+    } else {
+        span.start
+    };
+    when[start..span.end].to_owned()
+}
+
+fn asks_kind(filter: &Filter) -> bool {
+    match filter {
+        Filter::And(filters) | Filter::Or(filters) => filters.iter().any(asks_kind),
+        Filter::Not(inner) => asks_kind(inner),
+        Filter::Cond(cond) => matches!(cond.test, Test::Kind(_)),
+    }
+}
+
+fn shown(value: &Value) -> String {
+    match value {
+        Value::Text(text) | Value::Select(text) => text.clone(),
+        Value::People(list) | Value::Tags(list) => list.join(", "),
+        Value::Number(number) => number.to_string(),
+        Value::Time(at) => at.to_string(),
+        Value::YesNo(yes) => if *yes { "yes" } else { "no" }.to_owned(),
+        Value::Refs(numbers) => {
+            let refs: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
+            refs.join(", ")
+        }
+    }
+}
+
+fn noun(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Pr => "pull request",
+        Kind::Issue => "issue",
+        Kind::Unit => "unit",
+    }
+}
+
+fn article(noun: &str) -> String {
+    let an = noun.starts_with(['a', 'e', 'i', 'o', 'u']);
+    format!("{} {noun}", if an { "an" } else { "a" })
+}
+
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fields::Type;
+    use crate::rules::{self, RepoRules};
+
+    fn now() -> Timestamp {
+        "2026-12-08T09:00:00Z".parse().unwrap()
+    }
+
+    fn config(text: &str) -> Config {
+        toml::from_str(text).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn rows(rules: &RepoRules) -> (Vec<rules::Row>, Vec<rules::IssueRow>) {
+        let pages = include_str!("../tests/fixtures/rocket.json");
+        let snapshot = crate::github::parse("acme/rocket", pages, now()).unwrap();
+        let every = RepoRules {
+            include_drafts: true,
+            ..rules.clone()
+        };
+        let pages = include_str!("../tests/fixtures/issues.json");
+        let issues = crate::github::parse_issues("acme/rocket", pages, now()).unwrap();
+        (
+            rules::rows(&snapshot, &every),
+            rules::issue_rows(&issues, rules, now(), 30),
+        )
+    }
+
+    /// Each fixture item's status in `repo`, by kind and number: the two fixtures share a
+    /// number.
+    fn statuses(config: &Config, repo: &str) -> BTreeMap<(&'static str, u64), &'static str> {
+        let (prs, issues) = rows(&config.rules(repo));
+        let prs = prs
+            .iter()
+            .map(|row| (("pr", row.pr.number), row.status.id()));
+        let issues = issues
+            .iter()
+            .map(|row| (("issue", row.issue.number), row.status.id()));
+        prs.chain(issues).collect()
+    }
+
+    fn changed(
+        config: &Config,
+        repo: &str,
+    ) -> Vec<(&'static str, u64, &'static str, &'static str)> {
+        let before = statuses(&Config::default(), repo);
+        let after = statuses(config, repo);
+        before
+            .iter()
+            .filter(|(item, status)| after[*item] != **status)
+            .map(|(&(kind, number), status)| (kind, number, *status, after[&(kind, number)]))
+            .collect()
+    }
+
+    fn texts(computed: &Computed) -> Vec<&str> {
+        let mut texts: Vec<&str> = computed
+            .problems()
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect();
+        texts.sort();
+        texts
+    }
+
+    fn shipped(computed: &Computed) -> bool {
+        let status = computed.get("status").unwrap();
+        status.rules.len() == 10 && status.rules.iter().all(|rule| rule.from.is_none())
+    }
+
+    #[test]
+    fn the_shipped_status_has_the_options_the_enums_hold_and_no_problem() {
+        let shipped = Computed::default();
+        assert_eq!(shipped.problems(), []);
+        let status = shipped.get("status").unwrap();
+        let options: Vec<(&str, &str)> = status
+            .choices
+            .iter()
+            .map(|choice| (choice.id.as_str(), choice.name.as_str()))
+            .collect();
+        let prs = Status::ALL.map(|status| (status.id(), status.name()));
+        let issues = IssueStatus::ALL.map(|status| (status.id(), status.name()));
+        assert_eq!(options, [prs, issues].concat());
+        assert_eq!(
+            Registry::new([]).get("status").unwrap().ty,
+            Type::Select(status.choices.clone()),
+            "the status field has the same options"
+        );
+        for option in status.options.iter().filter(|o| o.same_as.is_some()) {
+            let same = status
+                .options
+                .iter()
+                .find(|o| o.same_as == Some(option.id.clone()));
+            assert!(
+                same.is_none(),
+                "{} is not the same as an issue option",
+                option.id
+            );
+            let pr = status
+                .options
+                .iter()
+                .find(|o| Some(&o.id) == option.same_as.as_ref());
+            let pr = pr.unwrap();
+            assert_eq!(
+                (option.key, &option.color),
+                (pr.key, &pr.color),
+                "{} borrows the key and color of {}",
+                option.id,
+                pr.id
+            );
+        }
+    }
+
+    #[test]
+    fn extra_rules_go_before_the_first_rule_that_gives_their_before() {
+        let config = config(
+            r#"
+            [[field.status.extra]]
+            before = "review_requested"
+            when = "is:pr label:telemetry"
+            then = "changes_requested"
+
+            [[field.status.extra]]
+            before = "needs_reply"
+            when = "is:issue label:schedule"
+            then = "answered"
+
+            [[field.status.extra]]
+            before = "review_requested"
+            when = "is:pr label:blocked"
+            then = "changes_requested"
+            "#,
+        );
+        let computed = config.rules("acme/rocket").computed;
+        assert_eq!(computed.problems(), []);
+        let status = computed.get("status").unwrap();
+        let extra: Vec<(usize, &str)> = status
+            .rules
+            .iter()
+            .enumerate()
+            .filter_map(|(at, rule)| Some((at + 1, rule.from.as_deref()?)))
+            .collect();
+        assert_eq!(
+            extra,
+            [
+                (3, "extra rule 1 of [field.status]"),
+                (4, "extra rule 3 of [field.status]"),
+                (9, "extra rule 2 of [field.status]"),
+            ]
+        );
+        assert_eq!(status.rules.len(), 13, "the shipped rules stay");
+        assert_eq!(
+            changed(&config, "acme/rocket"),
+            [
+                ("issue", 72, "needs_reply", "answered"),
+                ("issue", 100, "new", "answered"),
+                ("pr", 102, "review_requested", "changes_requested"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_repositorys_table_replaces_the_rules_there_and_only_there() {
+        let config = config(
+            r#"
+            [[field.status.extra]]
+            before = "review_requested"
+            when = "is:pr label:telemetry"
+            then = "changes_requested"
+
+            [repo."Acme/Rocket".field.status]
+            rules = [
+              { when = "is:pr has:requested",    then = "review_requested" },
+              { when = "is:pr",                  then = "not_reviewed" },
+              { when = "is:issue has:assignees", then = "assigned" },
+              { when = "is:issue",               then = "new" },
+            ]
+
+            [[repo."Acme/Rocket".field.status.extra]]
+            before = "new"
+            when = "is:issue label:bug"
+            then = "needs_reply"
+            "#,
+        );
+        let rocket = config.rules("acme/rocket").computed;
+        assert_eq!(rocket.problems(), []);
+        let table = "[repo.\"Acme/Rocket\".field.status]";
+        let rules: Vec<(&str, String)> = rocket
+            .get("status")
+            .unwrap()
+            .rules
+            .iter()
+            .map(|rule| (rule.when.as_str(), rule.from.clone().unwrap()))
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                ("is:pr has:requested", format!("rule 1 of {table}")),
+                ("is:pr", format!("rule 2 of {table}")),
+                ("is:issue has:assignees", format!("rule 3 of {table}")),
+                ("is:issue label:bug", format!("extra rule 1 of {table}")),
+                ("is:issue", format!("rule 4 of {table}")),
+            ],
+            "and not the extra rule of [field.status]"
+        );
+        let rocket = statuses(&config, "acme/rocket");
+        let at = |kind, number| rocket[&(kind, number)];
+        assert_eq!(at("pr", 105), "not_reviewed", "no rule reads the decision");
+        assert_eq!(at("pr", 102), "review_requested");
+        assert_eq!(at("issue", 72), "needs_reply");
+        assert_eq!(at("issue", 88), "assigned", "no rule reads fixes");
+        assert_eq!(at("issue", 63), "new");
+
+        let other = config.rules("acme/other").computed;
+        let status = other.get("status").unwrap();
+        assert_eq!(status.rules.len(), 11);
+        assert_eq!(
+            status.rules[2].from.as_deref(),
+            Some("extra rule 1 of [field.status]")
+        );
+    }
+
+    #[test]
+    fn a_field_is_worked_out_after_the_fields_its_rules_read() {
+        let config = config(
+            r#"
+            [field.alert]
+            options = ["yes"]
+            rules = [{ when = "move:author label:telemetry,bug", then = "yes" }]
+
+            [field.move]
+            options = ["author", "reviewers"]
+            rules = [
+              { when = "status:changes_requested,answered", then = "author" },
+              { when = "status:review_requested,author_responded,needs_reply", then = "reviewers" },
+            ]
+
+            [field.held]
+            on = "pr"
+            options = ["yes"]
+            rules = [{ when = "label:telemetry", then = "yes" }]
+
+            [[field.status.extra]]
+            before = "review_requested"
+            when = "is:pr held:yes"
+            then = "changes_requested"
+
+            [view.alerts]
+            filter = "alert:yes"
+            columns = ["number", "title", "move"]
+            tiles = "move"
+            "#,
+        );
+        crate::views::check(&config).unwrap_or_else(|e| panic!("{e:?}"));
+        let rules = config.rules("acme/rocket");
+        assert_eq!(rules.computed.problems(), []);
+        let keys: Vec<&str> = rules
+            .computed
+            .fields()
+            .iter()
+            .map(|field| field.key.as_str())
+            .collect();
+        assert_eq!(keys, ["held", "status", "move", "alert"]);
+
+        let (prs, issues) = rows(&rules);
+        let registry = Registry::new([]).with_computed(rules.computed.fields());
+        let cx = context(now());
+        let passing = |query: &str| -> Vec<u64> {
+            let query = Query::new(query, &registry).unwrap();
+            let items = prs
+                .iter()
+                .map(Item::Pr)
+                .chain(issues.iter().map(Item::Issue));
+            items
+                .filter(|&item| query.matches(item, &cx))
+                .map(Item::number)
+                .collect()
+        };
+        assert_eq!(passing("held:yes"), [102]);
+        assert_eq!(
+            passing("alert:yes"),
+            [102, 85],
+            "#102 is held, so the author moves"
+        );
+        assert_eq!(passing("is:issue move:reviewers"), [72, 97]);
+        assert_eq!(
+            passing("held:yes is:issue"),
+            [0; 0],
+            "held is on pull requests"
+        );
+    }
+
+    #[test]
+    fn rules_that_read_each_other_are_a_loop_and_give_way() {
+        let config = config(
+            r#"
+            [field.held]
+            options = ["yes"]
+            rules = [{ when = "status:reviewed", then = "yes" }]
+
+            [[field.status.extra]]
+            before = "review_requested"
+            when = "is:pr held:yes"
+            then = "changes_requested"
+
+            [field.again]
+            options = ["yes"]
+            rules = [{ when = "-again:yes", then = "yes" }]
+            "#,
+        );
+        let computed = config.rules("acme/rocket").computed;
+        let loop_of_two = "The rules of held and status read each other: held → status → held.";
+        assert_eq!(
+            texts(&computed),
+            [
+                "again has no value. Its rules read again itself.".to_owned(),
+                format!("held has no value. {loop_of_two}"),
+                format!("status uses the shipped rules. {loop_of_two}"),
+            ]
+        );
+        assert!(shipped(&computed));
+        assert!(computed.get("held").unwrap().rules.is_empty());
+        assert_eq!(changed(&config, "acme/rocket"), []);
+    }
+
+    #[test]
+    fn broken_rules_give_way_to_the_shipped_ones_and_say_why() {
+        let extra = |when: &str, then: &str| {
+            format!(
+                "[[field.status.extra]]\nbefore = \"review_requested\"\nwhen = '{when}'\n\
+                 then = \"{then}\""
+            )
+        };
+        let shipped_rules = "status uses the shipped rules. Extra rule 1 of [field.status]: ";
+        let records = "comes from the records file, and rules read only what GitHub says \
+                       about the item for now.";
+        let cases = [
+            (
+                extra("is:pr efort:>3", "changes_requested"),
+                format!("{shipped_rules}efort is not a field. The fields are number, kind,"),
+            ),
+            (
+                extra("is:pr title:\"x", "changes_requested"),
+                format!("{shipped_rules}The quote is never closed."),
+            ),
+            (
+                extra("is:pr", "blocked"),
+                format!(
+                    "{shipped_rules}then = \"blocked\" is not an option of status. Its options \
+                     are not_reviewed, review_requested,"
+                ),
+            ),
+            (
+                extra("label:bug", "changes_requested"),
+                format!(
+                    "{shipped_rules}changes_requested is not a status of an issue, and when = \
+                     \"label:bug\" can match one. Start it with is:pr."
+                ),
+            ),
+            (
+                extra("is:pr requested:@me", "changes_requested"),
+                format!(
+                    "{shipped_rules}@me is you, and rules read only what GitHub says about the \
+                     item for now."
+                ),
+            ),
+            (
+                extra("is:pr notes:stale", "changes_requested"),
+                format!("{shipped_rules}notes {records}"),
+            ),
+            (
+                extra("is:pr -was:reviewed", "changes_requested"),
+                format!("{shipped_rules}was {records}"),
+            ),
+            (
+                extra("is:pr is:unread", "changes_requested"),
+                format!("{shipped_rules}is:unread {records}"),
+            ),
+            (
+                extra("is:pr has:plugin.ci", "changes_requested"),
+                format!(
+                    "{shipped_rules}Rules cannot read plugin.ci, because gh-tui list runs no \
+                     plugins."
+                ),
+            ),
+            (
+                format!(
+                    "[field.effort]\ntype = \"number\"\n{}",
+                    extra("is:pr effort:>3", "changes_requested")
+                ),
+                format!("{shipped_rules}effort {records}"),
+            ),
+            (
+                "[[field.status.extra]]\nbefore = \"need_reply\"\nwhen = \"is:issue\"\n\
+                 then = \"answered\""
+                    .to_owned(),
+                format!("{shipped_rules}no rule gives need_reply, so it has nothing to go before."),
+            ),
+            (
+                "[field.status]\nrules = [{ when = \"is:pr\", then = \"not_reviewed\" }]"
+                    .to_owned(),
+                "status uses the shipped rules. No rule gives every issue a status. End the \
+                 rules with when = \"is:issue\", as the shipped ones do."
+                    .to_owned(),
+            ),
+        ];
+        for (text, wanted) in cases {
+            let config = config(&text);
+            let computed = config.rules("acme/rocket").computed;
+            let problems = texts(&computed);
+            assert!(
+                problems.len() == 1 && problems[0].starts_with(&wanted),
+                "{text}\n{problems:#?}"
+            );
+            assert!(shipped(&computed), "{text}");
+            assert_eq!(changed(&config, "acme/rocket"), [], "{text}");
+        }
+
+        let config = config(&extra("is:pr efort:>3", "changes_requested"));
+        let computed = config.rules("acme/rocket").computed;
+        let problem = &computed.problems()[0];
+        assert_eq!(
+            problem.carets.as_deref(),
+            Some("  is:pr efort:>3\n        ^^^^^"),
+            "carets under the part that is wrong"
+        );
+    }
+
+    #[test]
+    fn a_broken_field_of_your_own_has_no_value_but_stays_a_field() {
+        let config = config(
+            r#"
+            [field.ball]
+            options = ["author"]
+            rules = [{ when = "is:pr efort:3", then = "author" }]
+
+            [view.balls]
+            filter = "ball:author"
+            "#,
+        );
+        crate::views::check(&config).unwrap_or_else(|e| panic!("{e:?}"));
+        let computed = config.rules("acme/rocket").computed;
+        let problems = texts(&computed);
+        assert!(
+            problems[0].starts_with("ball has no value. Rule 1 of [field.ball]: efort is not"),
+            "{problems:?}"
+        );
+        assert!(computed.get("ball").unwrap().rules.is_empty());
+    }
+
+    #[test]
+    fn a_table_with_rules_that_can_never_work_stops_the_config() {
+        let error = |text: &str| -> String {
+            match toml::from_str::<Config>(text) {
+                Ok(_) => panic!("{text} loaded"),
+                Err(e) => e.message().to_owned(),
+            }
+        };
+        let cases = [
+            (
+                "[field.status]\nname = \"State\"",
+                "field `status`: `name`: gh-tui knows only the status options it ships",
+            ),
+            (
+                "[field.x]\noptions = [\"a\"]\nextra = [{ before = \"a\", when = \"\", then = \"a\" }]",
+                "field `x`: `extra` adds to the rules gh-tui ships, and it ships none for `x`",
+            ),
+            (
+                "[field.x]\nrules = []",
+                "field `x`: a field worked out by rules needs `options`",
+            ),
+            (
+                "[field.x]\noptions = [\"a\"]\nrules = []\nuntil = \"never\"",
+                "field `x`: `until` is for a field you set",
+            ),
+            (
+                "[field.draft]\noptions = [\"a\"]\nrules = []",
+                "field `draft`: gh-tui has a field `draft` already",
+            ),
+            (
+                "[[field.status.extra]]\nwhen = \"is:pr\"\nthen = \"reviewed\"",
+                "missing field `before`",
+            ),
+            (
+                "[repo.\"a/b\".field.status]\noptions = [\"a\"]",
+                "field `status`: `options`:",
+            ),
+        ];
+        for (text, wanted) in cases {
+            let error = error(text);
+            assert!(error.contains(wanted), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn explain_says_which_rule_gave_the_value_and_where_each_other_failed() {
+        let config = config(
+            r#"
+            [[field.status.extra]]
+            before = "review_requested"
+            when = "is:pr label:telemetry -is:draft"
+            then = "changes_requested"
+            "#,
+        );
+        let rules = config.rules("acme/rocket");
+        let (prs, issues) = rows(&rules);
+        let pr = prs.iter().find(|row| row.pr.number == 102).unwrap();
+        let explained = rules.computed.explain("status", Item::Pr(pr), now());
+        assert_eq!(
+            explained.unwrap(),
+            format!(
+                "Pull request #102: {}
+status is Changes Requested, from rule 3.
+
+ 1  no   is:pr decision:changes_requested responded:yes → author_responded
+         decision:changes_requested fails: decision has no value
+ 2  no   is:pr decision:changes_requested → changes_requested
+         decision:changes_requested fails: decision has no value
+ 3  yes  is:pr label:telemetry -is:draft → changes_requested   (extra rule 1 of [field.status])
+ 4  yes  is:pr has:requested → review_requested
+ 5  no   is:pr has:reviewed_by → reviewed
+         has:reviewed_by fails: reviewed_by has no value
+ 6  yes  is:pr → not_reviewed
+ 7  no   is:issue has:fixes → fix_open
+         is:issue fails: it is a pull request
+ 8  no   is:issue last_word:outside team_commented:yes → needs_reply
+         is:issue fails: it is a pull request
+ 9  no   is:issue has:assignees → assigned
+         is:issue fails: it is a pull request
+10  no   is:issue team_commented:yes → answered
+         is:issue fails: it is a pull request
+11  no   is:issue → new
+         is:issue fails: it is a pull request
+",
+                pr.pr.title
+            )
+        );
+        let issue = issues.iter().find(|row| row.issue.number == 81).unwrap();
+        let explained = rules
+            .computed
+            .explain("STATUS", Item::Issue(issue), now())
+            .unwrap();
+        let lines: Vec<&str> = explained.lines().collect();
+        assert_eq!(lines[1], "status is Assigned, from rule 9.");
+        assert_eq!(
+            lines[3],
+            " 1  no   is:pr decision:changes_requested responded:yes → author_responded"
+        );
+        assert_eq!(lines[4], "         is:pr fails: it is an issue");
+        assert!(explained.contains(" 8  no   is:issue last_word:outside team_commented:yes → needs_reply\n         last_word:outside fails: last_word is team\n"), "{explained}");
+        assert_eq!(
+            rules.computed.explain("effort", Item::Issue(issue), now()),
+            None
+        );
+
+        let broken = self::config(
+            "[[field.status.extra]]\nbefore = \"new\"\nwhen = \"x:1\"\nthen = \"new\"",
+        );
+        let rules = broken.rules("acme/rocket");
+        let explained = rules
+            .computed
+            .explain("status", Item::Issue(issue), now())
+            .unwrap();
+        assert!(
+            explained.starts_with(
+                "status uses the shipped rules. Extra rule 1 of [field.status]: x is not a field."
+            ),
+            "{explained}"
+        );
+        assert!(
+            explained.contains("\n  x:1\n  ^\n\nIssue #81: "),
+            "{explained}"
+        );
+    }
+
+    #[test]
+    fn the_examples_extra_rule_joins_the_shipped_ones() {
+        let examples = include_str!("../docs/examples/config.toml");
+        let config = config(examples);
+        let computed = config.rules("acme/rocket").computed;
+        assert_eq!(computed.problems(), []);
+        let status = computed.get("status").unwrap();
+        assert!(
+            status.rules.iter().any(|rule| rule.from.is_some()),
+            "it has an extra rule"
+        );
+    }
+}
