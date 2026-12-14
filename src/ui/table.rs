@@ -1,13 +1,3 @@
-//! One table drawn from a list of columns. Each column shows one field of the
-//! [`Registry`]: it reads the field's value on each row and draws it by the field's type,
-//! or in a way of its own for the few columns that need one, such as the status in its
-//! color. The List and Issues tabs are this table, with the columns of [`pull_requests`]
-//! and [`issues`].
-//!
-//! A column can drop on a narrow terminal. Columns that never drop show first, then those
-//! that can join one by one while the title keeps enough room beside them, and the title
-//! takes what is left.
-
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Margin, Rect};
 use ratatui::style::{Color, Style};
@@ -23,42 +13,32 @@ use crate::fields::{Context, Field, Item, Kind, Registry, Type, Value};
 use crate::model::ReviewState;
 use crate::rules::{IssueStatus, Status};
 
-/// Columns between two columns.
 const SPACING: usize = 2;
-/// The width of the Notes column when it says only `noted` or `stale`.
 const NOTES: usize = 5;
-/// The width of the Notes column when the start of the note follows.
 const NOTES_WIDE: usize = 32;
-/// What the title keeps beside a column that drops early, and beside a widened column.
 const ROOMY: usize = 40;
-/// What the title keeps beside a column that drops late.
 const SNUG: usize = 24;
 
-/// One column of a table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Column {
-    /// The key of the field it shows.
     pub key: String,
     pub heading: String,
     pub width: Width,
     /// The width it grows to when there is room for it and the title still keeps
     /// [`ROOMY`] columns.
     pub wide: Option<usize>,
-    /// When it gives way to the title, or `None` when it always shows.
     pub drops: Option<Drops>,
-    /// Its cells line up on the right, as counts and ages do.
     pub right: bool,
     pub draw: Draw,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Width {
-    /// Always this many columns.
     Fixed(usize),
-    /// As wide as its widest cell on the rows shown, from `least` to `most`. A select
-    /// field's cell counts as wide as its longest option on that kind of item, so the
-    /// column does not move when a value changes.
-    Fit { least: usize, most: usize },
+    Fit {
+        least: usize,
+        most: usize,
+    },
     /// What the other columns leave, and at least this many: the title.
     Rest(usize),
 }
@@ -72,32 +52,20 @@ pub(super) struct Drops {
     pub title_keeps: usize,
 }
 
-/// How a column draws its cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Draw {
-    /// By the type of its field.
     ByType,
-    /// The title, bold on the selected row, with the search marked in it.
     Title,
-    /// The status by name, in the color of the status.
     Status,
-    /// `noted` or `stale`, then the start of the note when the column is wide.
     Notes,
-    /// The branch, in teal when it is another open pull request's.
     Target,
-    /// Reviewers, `✓` after one who approved and `▲` after one who asked for changes.
     ReviewedBy,
-    /// People as one plain run of names, with nobody marked.
     Names,
-    /// The age, with a clock when the issue is quiet.
     Updated,
-    /// A plugin's mark, in the color it asks for.
     Mark,
 }
 
 impl Column {
-    /// A column of `field`, as wide and drawn as the field's key or, for a field without
-    /// a column of its own, its type has it.
     pub fn new(field: &Field) -> Self {
         let key = field.key.as_str();
         let heading = width(&field.name);
@@ -158,16 +126,12 @@ impl Column {
         }
     }
 
-    /// The column, made to drop: see [`Drops`].
     pub fn drops(mut self, rank: u8, title_keeps: usize) -> Self {
         self.drops = Some(Drops { rank, title_keeps });
         self
     }
 }
 
-/// The List tab's columns. Number, title, status and age always show, and so does each
-/// plugin's column of marks, after the number. The others join, most useful first, while
-/// the title keeps 24 columns, and 40 for the people and the start of the note.
 pub(super) fn pull_requests(fields: &Registry) -> Vec<Column> {
     let column = |key: &str| fields.get(key).map(Column::new);
     let plugins = fields
@@ -176,7 +140,6 @@ pub(super) fn pull_requests(fields: &Registry) -> Vec<Column> {
         .filter(|field| field.plugin().is_some())
         .map(|field| Some(Column::new(field)));
     let assignees = column("assignees").map(|column| Column {
-        // Narrower than on issues, and plain like Requested beside it.
         width: Width::Fixed(12),
         draw: Draw::Names,
         ..column
@@ -199,9 +162,6 @@ pub(super) fn pull_requests(fields: &Registry) -> Vec<Column> {
         .collect()
 }
 
-/// The Issues tab's columns. Number, title, status and age always show. Fix, labels, notes
-/// and author join while the title keeps 24 columns; assignees, comments and the start of
-/// the note need 40 for it.
 pub(super) fn issues(fields: &Registry) -> Vec<Column> {
     let column = |key: &str| fields.get(key).map(Column::new);
     [
@@ -271,8 +231,6 @@ fn layout(columns: &[&Column], natural: &[usize], room: usize) -> Vec<(usize, us
         .collect()
 }
 
-/// The width of the longest name among the options of `field` that an item of `kind` can
-/// have.
 fn longest_option(field: &Field, kind: Kind) -> usize {
     let Type::Select(options) = &field.ty else {
         return 0;
@@ -285,8 +243,6 @@ fn longest_option(field: &Field, kind: Kind) -> usize {
         .unwrap_or(0)
 }
 
-/// Whether an item of `kind` can have the option `id`. The statuses of pull requests and
-/// of issues are options of one field; any other option can be on every kind.
 fn option_on(kind: Kind, id: &str) -> bool {
     if Status::from_id(id).is_some() {
         kind == Kind::Pr
@@ -297,7 +253,6 @@ fn option_on(kind: Kind, id: &str) -> bool {
     }
 }
 
-/// The name of the option `id` of a select field.
 fn option_name(field: &Field, id: &str) -> String {
     let name = match &field.ty {
         Type::Select(options) => options.iter().find(|option| option.id == id),
@@ -306,19 +261,16 @@ fn option_name(field: &Field, id: &str) -> String {
     name.map_or_else(|| id.to_owned(), |option| option.name.clone())
 }
 
-/// A table laid out for one frame, for [`App::draw_table`] to draw.
 pub(super) struct Laid {
     header: TableRow<'static>,
     rows: Vec<TableRow<'static>>,
     widths: Vec<u16>,
-    /// What a click on each row does.
     hits: Vec<Hit>,
     unread: Vec<bool>,
     selected: Option<usize>,
 }
 
 impl App {
-    /// What the fields read besides the item.
     pub(super) fn context(&self) -> Context<'_> {
         Context {
             viewer: &self.viewer,
@@ -411,8 +363,6 @@ impl App {
         }
     }
 
-    /// Draws a table laid out by [`App::lay_table`] in `block`, keeping its scroll and
-    /// selection in the state of `view`.
     pub(super) fn draw_table(
         &mut self,
         frame: &mut Frame,
@@ -468,7 +418,6 @@ impl App {
         }
     }
 
-    /// How wide the cell of `column` on `item` is, before it is cut to `most`.
     fn natural(
         &self,
         column: &Column,
@@ -483,8 +432,6 @@ impl App {
         }
     }
 
-    /// The cell of `column`, which shows `field`, on `item`, for a column `size` wide.
-    /// `selected` is true on the selected row.
     fn cell(
         &self,
         column: &Column,
@@ -583,7 +530,6 @@ impl App {
         }
     }
 
-    /// A cell drawn by the type of its field.
     fn by_type(&self, field: &Field, value: Value, cx: &Context) -> Vec<Span<'static>> {
         let p = self.palette;
         match value {
@@ -614,8 +560,6 @@ impl App {
         }
     }
 
-    /// The first of `numbers` in the color of its status, which is how `#102` in blue says
-    /// a fix waits on review, and `+1` for each further one.
     fn refs_spans(&self, numbers: &[u64], cx: &Context) -> Vec<Span<'static>> {
         let p = self.palette;
         let Some((&first, rest)) = numbers.split_first() else {
@@ -637,7 +581,6 @@ impl App {
         spans
     }
 
-    /// The color of the status whose option is `id`.
     fn status_color(&self, id: &str) -> Color {
         let p = self.palette;
         match (Status::from_id(id), IssueStatus::from_id(id)) {
@@ -657,7 +600,6 @@ impl App {
         };
         let search = self.search.trim().to_lowercase();
         let lower = title.to_lowercase();
-        // Lower-casing can change byte lengths, and then the match is not marked.
         let found = (!search.is_empty() && lower.len() == title.len())
             .then(|| lower.find(&search))
             .flatten();
@@ -678,8 +620,6 @@ impl App {
     }
 }
 
-/// Draws the dot of an unread item in its cell after the selection bar, on the row at `y`
-/// of `inner`, the inside of a list's border.
 pub(super) fn unread_dot(frame: &mut Frame, inner: Rect, y: u16, color: Color) {
     if inner.width > 1 && y >= inner.y && y < inner.bottom() {
         frame.render_widget(Span::styled(UNREAD, color), Rect::new(inner.x + 1, y, 1, 1));
@@ -690,7 +630,6 @@ pub(super) fn unread_dot(frame: &mut Frame, inner: Rect, y: u16, color: Color) {
 mod tests {
     use super::*;
 
-    /// What `columns` show in `room`, by key, as the rows of `kind` would size them.
     fn shown(columns: &[Column], kind: Kind, room: usize) -> Vec<(String, usize)> {
         let fields = Registry::new([("ci", 'c'), ("lint", 'l')]);
         let columns: Vec<&Column> = columns.iter().collect();
@@ -708,7 +647,6 @@ mod tests {
         shown.iter().map(|(key, _)| key.as_str()).collect()
     }
 
-    /// The columns' widths and the spaces between them.
     fn total(shown: &[(String, usize)]) -> usize {
         let widths: usize = shown.iter().map(|(_, size)| size).sum();
         widths + (shown.len() - 1) * SPACING

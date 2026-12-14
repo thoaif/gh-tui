@@ -273,7 +273,6 @@ pub struct App {
     host: Option<Host>,
     /// What kept a plugin or a key out. They show in the error row.
     problems: Vec<String>,
-    /// The fields the tables' columns show: the built-in ones and one for each plugin.
     fields: Registry,
 
     viewer: String,
