@@ -179,8 +179,6 @@ impl Field {
         }
     }
 
-    /// A text field that names one thing, such as a branch, rather than holding words. A
-    /// filter matches the whole of its value, where for other text a part is enough.
     pub fn is_whole(&self) -> bool {
         self.key == "base" || self.plugin().is_some()
     }
@@ -393,9 +391,6 @@ fn mark(plugin: &str, item: Item, cx: &Context) -> Option<Value> {
     Some(Value::Text(mark.to_string()))
 }
 
-/// Everyone `m` counts as involved today: on a pull request its author, the reviewers asked
-/// and the ones with a standing review, and its assignees; on an issue its author, its
-/// assignees and whoever wrote one of its latest comments.
 fn involved(item: Item) -> Vec<String> {
     let logins: Vec<&String> = match item {
         Item::Pr(row) => std::iter::once(&row.pr.author)

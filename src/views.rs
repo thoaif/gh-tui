@@ -16,27 +16,19 @@ use crate::fields::{Kind, Registry, Type};
 use crate::filter::{self, Query};
 use crate::rules::RepoRules;
 
-/// The column of each plugin's marks, in the order of the plugins.
 pub const PLUGINS: &str = "plugin.*";
 
 const DEFAULTS: &str = include_str!("defaults.toml");
 
-/// A view as `defaults.toml` and the config write it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Def {
-    /// Which items it shows.
     pub filter: String,
-    /// Field keys, in the order the columns show, or [`PLUGINS`].
     pub columns: Vec<String>,
-    /// The columns that may drop when the terminal is narrow, the first to drop first.
     pub drop: Vec<String>,
-    /// A field key, with a `-` in front to sort from the highest value or the latest time.
     pub sort: Option<String>,
-    /// The select and yes/no fields whose values the tiles count.
     #[serde(deserialize_with = "one_or_more")]
     pub tiles: Vec<String>,
-    /// A filter: the number of the view's items that pass it shows beside its name.
     pub badge: Option<String>,
     pub layout: Layout,
     pub hidden: bool,
@@ -47,26 +39,20 @@ pub struct Def {
 pub enum Layout {
     #[default]
     Table,
-    /// The trees of the Stacks tab, which only pull requests have.
     Stacks,
 }
 
-/// Views by name, in the order the file writes them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Defs(pub Vec<(String, Def)>);
 
-/// The `[views]` part of the config.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    /// The views whose tabs come first, in this order. The others follow.
     pub order: Vec<String>,
 }
 
-/// A view of one repository, as its tab will show it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
-    /// Its name in the config, such as `inbox`.
     pub name: String,
     pub filter: String,
     pub columns: Vec<Column>,
@@ -88,7 +74,6 @@ pub struct Column {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sort {
     pub field: String,
-    /// From the highest value, or the latest time, down.
     pub descending: bool,
 }
 
@@ -127,7 +112,6 @@ impl View {
     }
 }
 
-/// The views of `repo`, in the order of its tabs, leaving out the hidden ones.
 pub fn views(config: &Config, repo: &str) -> Vec<View> {
     merged(config, Some(repo))
         .into_iter()
@@ -136,10 +120,6 @@ pub fn views(config: &Config, repo: &str) -> Vec<View> {
         .collect()
 }
 
-/// Checks every view, as each repository in the config sees them and as any other does:
-/// the fields that the filter, the badge, the columns, the sort and the tiles name, the
-/// filters' syntax, and that `[views] order` names views. A plugin's field, `plugin.NAME`,
-/// passes, since the plugins load after the config.
 pub fn check(config: &Config) -> Result<()> {
     let mut names: Vec<&str> = Vec::new();
     let defaults = defaults();
@@ -170,15 +150,12 @@ pub fn check(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// A view, and where it is written, for messages.
 struct Entry {
     name: String,
     def: Def,
     from: String,
 }
 
-/// The views of `repo`, or of a repository the config does not name, in the order of the
-/// tabs, the hidden ones too.
 fn merged(config: &Config, repo: Option<&str>) -> Vec<Entry> {
     let rules = repo.map(|repo| config.rules(repo)).unwrap_or_default();
     let scope = scope(&rules);
@@ -221,7 +198,6 @@ fn merged(config: &Config, repo: Option<&str>) -> Vec<Entry> {
     entries
 }
 
-/// What `include_drafts` and `skip_bases` add to the filter of a default view.
 fn scope(rules: &RepoRules) -> String {
     let drafts = (!rules.include_drafts).then(|| "-is:draft".to_owned());
     let bases = rules
@@ -294,7 +270,6 @@ fn check_def(def: &Def) -> Result<()> {
     Ok(())
 }
 
-/// The built-in fields, and one for each plugin that `def` names.
 fn registry(def: &Def) -> Registry {
     let mut keys: Vec<String> = def.columns.iter().chain(&def.tiles).cloned().collect();
     keys.extend(def.sort.as_deref().map(|sort| Sort::new(sort).field));
@@ -315,7 +290,6 @@ fn registry(def: &Def) -> Registry {
     Registry::new(plugins.into_iter().map(|name| (name, ' ')))
 }
 
-/// `tiles = "status"` or `tiles = ["status", "quiet"]`.
 fn one_or_more<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -371,7 +345,6 @@ mod tests {
         views.iter().find(|view| view.name == name).unwrap()
     }
 
-    /// The message of each error in the chain, the outermost first.
     fn error(config: &Config) -> String {
         let error = check(config).expect_err("the check fails");
         error
@@ -442,8 +415,6 @@ mod tests {
         assert_eq!(columns("issues"), owned(&issues));
     }
 
-    /// Which numbers the view `name` of `config` passes, among every open pull request,
-    /// drafts and skipped bases too, and every open issue of the fixtures.
     fn shown(config: &Config, name: &str) -> Vec<u64> {
         let now = "2026-12-08T09:00:00Z".parse().unwrap();
         let pages = include_str!("../tests/fixtures/rocket.json");

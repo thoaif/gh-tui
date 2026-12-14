@@ -19,6 +19,11 @@ fields, so it will search a kind of item that a later version adds. On pull requ
 reaches the labels, which `/` does not today. The number matches when `#12` contains the
 word, as `/` does, so `10` finds #101.
 
+`involves` holds the people `m` counts today, so that `involves:@me` passes what `m` shows:
+on a pull request its author, the reviewers asked, those with a standing review and its
+assignees, and on an issue its author, its assignees and whoever wrote one of its latest
+comments.
+
 A view in the config with the name of a default view replaces all of it, not key by key. To
 change the columns of List you copy its filter too, but what a view does is written in one
 place. `include_drafts` and `skip_bases` add `-is:draft` and `-base:"NAME"` to the default
@@ -39,4 +44,5 @@ after the config. `gh-tui list` runs no plugins, so its filters cannot read one.
 `gh-tui list --filter` reads only the kinds of item its query can pass, which
 `Query::can_match` works out from `is:pr` and `is:issue`, so `is:pr` costs no read of the
 issues. A query that names `@me` reads the pull requests even for issues alone, because
-only that read gives the viewer.
+only that read gives the viewer. A query that no item can pass, such as `is:pr is:issue`,
+still reads the pull requests, so `list` prints none of them rather than nothing at all.

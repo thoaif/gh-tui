@@ -20,12 +20,6 @@
 //! - Any other word, or words in quotes, search the title, the author, the number and the
 //!   labels.
 //!
-//! Each type of field compares in its own way. Text matches a part, ignoring case, except
-//! for a field that names one thing, such as `base`, which matches whole. People match a
-//! login, or `@me`. A select field matches an option by its id or its name. Tags match one
-//! of the tags. Numbers and scales take `>=`, `<` and the rest. Times take an age, as in
-//! `updated:<7d`. A yes/no field takes `yes` or `no`, and refs a number.
-//!
 //! Every condition keeps its place in the query, and so does every error, so that a
 //! message can point at the problem. Places are byte offsets into the query.
 
@@ -50,7 +44,6 @@ pub enum Filter {
 }
 
 impl Filter {
-    /// The field names it writes, in `has:`, `no:`, `is:NAME` and `NAME:VALUE`, in order.
     pub fn keys(&self) -> Vec<&Key> {
         match self {
             Self::And(filters) | Self::Or(filters) => filters.iter().flat_map(Self::keys).collect(),
@@ -187,8 +180,6 @@ impl fmt::Display for Error {
 }
 
 impl Error {
-    /// The message, then `query` with carets under the part it is about, as a terminal
-    /// shows them.
     pub fn show(&self, query: &str) -> String {
         let before = query.get(..self.span.start).map_or(0, str::width);
         let under = query.get(self.span.clone()).map_or(0, str::width).max(1);
@@ -500,11 +491,8 @@ fn needs_value(name: &str) -> String {
     }
 }
 
-/// The fields a plain word searches.
 const SEARCHED: [&str; 4] = ["title", "author", "number", "labels"];
 
-/// A filter with each field looked up and each value read for its field's type, ready to
-/// test items. Every error shows when it is made, so testing an item cannot fail.
 #[derive(Clone, Debug)]
 pub struct Query {
     root: Node,
@@ -524,41 +512,27 @@ enum Check {
     Unread(bool),
     Has(Field),
     Field(Field, Want),
-    /// A plain word in lower case, and the fields it searches.
     Word(String, Vec<Field>),
 }
 
-/// What a condition asks of a field's value, read for the field's type.
 #[derive(Clone, Debug)]
 enum Want {
-    /// A part of the text, or the whole of it, in lower case.
-    Text {
-        text: String,
-        whole: bool,
-    },
-    /// The viewer is one of the people.
+    Text { text: String, whole: bool },
     Me,
-    /// This login, in lower case, is one of the people.
     Login(String),
-    /// The id of one of the field's options.
     Choice(String),
-    /// One of the tags, in lower case.
     Tag(String),
     Number(Op, i64),
-    /// How long before now the time is.
     Age(Op, SignedDuration),
     Yes(bool),
     Ref(u64),
 }
 
 impl Query {
-    /// Reads `query` and looks up its fields in `registry`.
     pub fn new(query: &str, registry: &Registry) -> Result<Self, Error> {
         Self::compile(&parse(query)?, registry)
     }
 
-    /// Looks up the fields of a parsed filter in `registry`, and reads each value for its
-    /// field's type.
     pub fn compile(filter: &Filter, registry: &Registry) -> Result<Self, Error> {
         Ok(Self {
             root: node(filter, registry)?,
@@ -569,13 +543,10 @@ impl Query {
         self.root.matches(item, cx)
     }
 
-    /// False when no item of `kind` can pass, whatever its fields say, as with `is:pr` and
-    /// an issue.
     pub fn can_match(&self, kind: Kind) -> bool {
         self.root.kind_decides(kind) != Some(false)
     }
 
-    /// Some condition asks for the viewer, with `@me`.
     pub fn names_me(&self) -> bool {
         self.root.names_me()
     }
@@ -591,7 +562,6 @@ impl Node {
         }
     }
 
-    /// `Some` when the kind of the item alone decides whether it passes.
     fn kind_decides(&self, kind: Kind) -> Option<bool> {
         // In an `All`, one that fails decides; in an `Any`, one that passes.
         let decide = |nodes: &[Node], decides: bool| {
@@ -681,8 +651,6 @@ fn compare<T: Ord>(op: Op, value: &T, wanted: &T) -> bool {
     }
 }
 
-/// A plain word is in the text of a value: in a title or a login, a label or a number
-/// written as `#12`, as `/` searches.
 fn has_word(value: &Value, word: &str) -> bool {
     let has = |text: &str| text.to_lowercase().contains(word);
     match value {
@@ -734,7 +702,6 @@ fn lookup<'r>(key: &Key, registry: &'r Registry) -> Result<&'r Field, Error> {
         .ok_or_else(|| error(key.span.clone(), not_a_field(&key.name, registry)))
 }
 
-/// Says that `name` names no field of `registry`, and lists the ones it has.
 pub fn not_a_field(name: &str, registry: &Registry) -> String {
     let keys = registry.fields().iter().map(|field| field.key.as_str());
     format!("{name} is not a field. The fields are {}.", join(keys))
@@ -768,7 +735,6 @@ fn is_yes(key: &Key, registry: &Registry) -> Result<Check, Error> {
     Err(error(key.span.clone(), message))
 }
 
-/// What `operand` asks of `field`, or why its type cannot take it.
 fn want(field: &Field, operand: &Operand) -> Result<Want, Error> {
     let key = &field.key;
     let text = operand.text.as_str();
@@ -1274,7 +1240,6 @@ mod tests {
         assert_eq!(error.show("\"login").lines().last(), Some("  ^^^^^^"));
     }
 
-    /// The evaluator, on rows made here.
     mod eval {
         use std::collections::BTreeMap;
 
@@ -1350,8 +1315,6 @@ mod tests {
             }
         }
 
-        /// Which of `rows` pass `query`, by number, as the viewer `me` on day 10, with
-        /// `records`.
         fn passing_with(query: &str, rows: &[Item], records: &Records) -> Vec<u64> {
             let registry = Registry::new([]);
             let query = Query::new(query, &registry).unwrap_or_else(|e| panic!("{query}: {e}"));
@@ -1367,7 +1330,6 @@ mod tests {
                 .collect()
         }
 
-        /// Which of the pull request #7 and the issue #9 pass `query`.
         fn passing(query: &str) -> Vec<u64> {
             let (pr, issue) = (pr(), issue());
             passing_with(
@@ -1473,7 +1435,6 @@ mod tests {
 
         #[test]
         fn times_compare_how_long_ago() {
-            // #7 was updated 7 days before day 10, #9 one day before.
             assert_eq!(passing("updated:<7d"), [9]);
             assert_eq!(passing("updated:<=7d"), [7, 9]);
             assert_eq!(passing("updated:>1d"), [7]);

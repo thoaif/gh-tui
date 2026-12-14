@@ -1,7 +1,3 @@
-//! Checks that a filter passes the pull requests and the issues that the keys of today's
-//! tabs show: `m`, `t`, `l`, the status tiles and `/`. `gh-tui list --filter` keeps the
-//! rows `list` reads that the query passes, as `listed` does here.
-
 use std::path::PathBuf;
 
 use gh_tui::config::Config;
@@ -66,7 +62,6 @@ impl Screen {
         self.draw();
     }
 
-    /// Presses each key of `keys`, `↹` for Tab and `⏎` for Enter.
     fn keys(&mut self, keys: &str) {
         for key in keys.chars() {
             self.press(match key {
@@ -77,8 +72,6 @@ impl Screen {
         }
     }
 
-    /// The numbers of the table's rows, in order. A row starts with the selection bar,
-    /// the unread dot and a space, then the number.
     fn rows(&self) -> Vec<u64> {
         let buffer = self.terminal.backend().buffer();
         (0..buffer.area.height)
@@ -134,7 +127,6 @@ fn listed(query: &str) -> Vec<u64> {
         .collect()
 }
 
-/// The pull requests' targets, most used first, as `t` steps through them.
 fn targets() -> Vec<String> {
     let rows = rules::rows(&pulls(), &Config::default().rules("acme/rocket"));
     let mut counts: Vec<(String, usize)> = Vec::new();
@@ -148,7 +140,6 @@ fn targets() -> Vec<String> {
     counts.into_iter().map(|(base, _)| base).collect()
 }
 
-/// The issues' labels, most used first, then by name, as `l` steps through them.
 fn labels() -> Vec<String> {
     let mut counts: Vec<(String, usize)> = Vec::new();
     for label in issues().issues.iter().flat_map(|issue| &issue.labels) {
@@ -161,7 +152,6 @@ fn labels() -> Vec<String> {
     counts.into_iter().map(|(label, _)| label).collect()
 }
 
-/// Presses `keys` on a fresh screen and checks that the table shows what `query` passes.
 fn same(keys: &str, query: &str) {
     let mut screen = Screen::new("same");
     screen.keys(keys);

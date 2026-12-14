@@ -36,7 +36,6 @@ pub struct Config {
     pub plugin: BTreeMap<String, PluginSettings>,
     pub unread: Unread,
     pub units: UnitSettings,
-    /// Views by name. One with the name of a default view replaces it.
     pub view: Defs,
     pub views: views::Settings,
 }

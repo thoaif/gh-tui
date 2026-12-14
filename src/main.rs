@@ -215,25 +215,19 @@ fn main() -> Result<()> {
     }
 }
 
-/// What `list` was asked for.
 struct Listed<'a> {
     json: bool,
-    /// Only the issues.
     issues: bool,
     unread: bool,
     filter: Option<&'a str>,
 }
 
-/// Which kinds `list` prints, and whether it needs the viewer, whom only the read of the
-/// pull requests gives.
 struct Reads {
     prs: bool,
     issues: bool,
     viewer: bool,
 }
 
-/// The pull requests, unless `issues` asks for the issues alone. With a query, the issues
-/// too when it can pass one, and the pull requests only when it can pass one.
 fn reads(issues: bool, query: Option<&Query>) -> Reads {
     let Some(query) = query else {
         return Reads {
@@ -244,15 +238,12 @@ fn reads(issues: bool, query: Option<&Query>) -> Reads {
     };
     let (pr, issue) = (fields::Kind::Pr, fields::Kind::Issue);
     Reads {
-        // A query that nothing can pass lists no pull request, rather than nothing at all.
         prs: !issues && (query.can_match(pr) || !query.can_match(issue)),
         issues: issues || query.can_match(issue),
         viewer: query.names_me(),
     }
 }
 
-/// Reads the pull requests, or the issues, or both when the filter can pass both, marks
-/// what changed unread, and prints what passes.
 fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
     let registry = Registry::new([]);
     let query = listed
@@ -391,7 +382,6 @@ fn printable(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
-/// What `list --json` prints. It has `prs`, `issues` or both, as `list` read them.
 #[derive(Serialize)]
 struct Listing<'a> {
     repo: &'a str,
