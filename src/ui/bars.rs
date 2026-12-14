@@ -26,7 +26,7 @@ pub(super) struct Counts {
 struct Tile {
     action: Action,
     key: &'static str,
-    /// Quiet's clock. A status has no glyph: its name says it.
+    /// Quiet's clock, and `None` for a status.
     glyph: Option<&'static str>,
     name: &'static str,
     short: &'static str,
@@ -288,8 +288,7 @@ impl App {
         tiles
     }
 
-    /// The tiles as bordered boxes: count, key and name, in the tile's color. Quiet's has
-    /// its clock before the count.
+    /// The tiles as bordered boxes: count, key and name, in the tile's color.
     pub(super) fn tiles(
         &mut self,
         frame: &mut Frame,

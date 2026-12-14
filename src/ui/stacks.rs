@@ -160,7 +160,6 @@ impl App {
             .max()
             .unwrap_or(0)
             .clamp(4, 14);
-        // The whole status name where there is room, and the short one where there is not.
         let full_status = room >= 84;
         let with_author = room >= 66;
         let now = self.now();
@@ -258,7 +257,6 @@ impl App {
             .take(inner.height as usize)
         {
             let y = inner.y + (i - offset) as u16;
-            // A row the filters leave out has a faint dot.
             if let StackLine::Pr { number, faint, .. } = line
                 && self.records.is_unread(*number)
             {

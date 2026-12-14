@@ -105,7 +105,6 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const TOAST: Duration = Duration::from_millis(2800);
 /// How long the bottom row tells of status changes, unless a key comes first.
 const NOTICE: Duration = Duration::from_secs(10);
-/// The mark of an unread item, in a cell of its own at the left of its row.
 const UNREAD: &str = "●";
 /// The selection bar, then the cell for the unread dot, then a space: the left of every
 /// row of a list.
@@ -195,7 +194,6 @@ enum Action {
     GoToFix,
     /// Goes from a pull request to the issue it will close.
     GoToIssue,
-    /// Marks the selected pull request or issue read, or unread again.
     ToggleRead,
     Help,
     Quit,
@@ -336,8 +334,7 @@ pub struct App {
     /// The bottom row tells of status changes.
     notify: bool,
     notice: Option<Notice>,
-    /// What the details or the preview showed after the last event, so that opening them
-    /// reads an item once and `u` on an open item sticks.
+    /// What the details or the preview showed after the last event.
     opened: Option<u64>,
     quit: bool,
     /// Text to put on the clipboard with OSC 52 after the next frame.
@@ -532,8 +529,6 @@ impl App {
         self.read_what_is_open();
     }
 
-    /// Applies `change` to the records file, as it is now, and shows the result. A
-    /// failure shows in the error row.
     fn update_records(&mut self, change: impl FnOnce(&mut Records)) {
         match Records::update(&self.records_path, change) {
             Ok(records) => self.records = records,
@@ -541,8 +536,6 @@ impl App {
         }
     }
 
-    /// Compares what a read of GitHub found with what the inbox saw before, keeps the
-    /// result in the records file, and gives what changed.
     fn observe(&mut self, kind: Kind, open: &[u64], statuses: &[(u64, &str)]) -> Vec<Change> {
         let now = self.now();
         let mut changes = Vec::new();
@@ -550,9 +543,7 @@ impl App {
         changes
     }
 
-    /// Tells of `moves` in the bottom row, after those it tells of already. The list says
-    /// what moved since it last showed, so a change that `gh-tui list` saw first is told
-    /// too.
+    /// Tells of `moves` in the bottom row, after those it tells of already.
     fn tell(&mut self, moves: Vec<Moved>) {
         if !self.notify || moves.is_empty() {
             return;
@@ -568,8 +559,7 @@ impl App {
         });
     }
 
-    /// Reads the item the details or the preview show, once each time they open on it, so
-    /// that `u` on an open item sticks. With `read_when = "key"`, only `u` reads.
+    /// Reads the item the details or the preview show, once each time they open on it.
     fn read_what_is_open(&mut self) {
         let open = match &self.preview {
             Some(preview) => Some(preview.number()),
@@ -588,8 +578,6 @@ impl App {
         }
     }
 
-    /// Marks `number` read, or unread again, in the records file. False when the inbox
-    /// does not have it.
     fn mark(&mut self, number: u64, read: bool) -> bool {
         let now = self.now();
         let mut found = false;
@@ -597,7 +585,6 @@ impl App {
         found
     }
 
-    /// `u`: marks the item the preview or the details are about read, or unread again.
     fn toggle_read(&mut self) {
         let shown = self.preview.as_ref().map(preview::Preview::number);
         let Some(number) = shown.or_else(|| self.selected_number()) else {
@@ -1205,7 +1192,6 @@ impl App {
                     let before = self.issue_rows[index].status;
                     self.issue_rows[index] = rules::issue_row(&issue, self.now(), self.quiet_days);
                     let status = self.issue_rows[index].status;
-                    // A status set in gh-tui is read at once.
                     if status != before {
                         let now = self.now();
                         self.update_records(|records| {
@@ -1616,7 +1602,6 @@ impl App {
     fn take(&mut self, event: &Event) {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                // A key ends the notice of status changes, and does what it does.
                 self.notice = None;
                 self.key(*key);
             }

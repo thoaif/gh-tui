@@ -255,7 +255,6 @@ fn list_issues(repo: &str, config: &Config, json: bool, unread: bool) -> Result<
     Ok(())
 }
 
-/// The mark of an unread item, as the TUI draws it, or a space.
 fn dot(records: &Records, number: u64) -> &'static str {
     if records.is_unread(number) {
         "●"
@@ -296,7 +295,6 @@ struct Entry<'a> {
     depends_on: Option<u64>,
     updated_at: Timestamp,
     status: &'static str,
-    /// The status changed, or it is new, since you last read it.
     unread: bool,
     /// For an unread one, the status it had when you last read it.
     was: Option<&'static str>,
@@ -357,7 +355,6 @@ struct IssueEntry<'a> {
     created_at: Timestamp,
     updated_at: Timestamp,
     status: &'static str,
-    /// The status changed, or it is new, since you last read it.
     unread: bool,
     /// For an unread one, the status it had when you last read it.
     was: Option<&'static str>,

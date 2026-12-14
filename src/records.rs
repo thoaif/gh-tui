@@ -2,6 +2,7 @@
 //! the status gh-tui last saw of each open one, and whether you have read it since. Records
 //! are kept in one JSON file per repository, which the TUI and the commands all write.
 //! GitHub numbers issues and pull requests from one sequence, so a number never names both.
+//! docs/adr/0003-unread-is-a-status-change.md says how the inbox decides what is unread.
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -16,8 +17,7 @@ use crate::model::{Issue, Pr};
 
 const ISSUE_BASIS: &str = "issue.";
 
-/// The field whose change makes an item unread. It is a key in [`InboxItem::seen`], so that
-/// a later version can watch more fields.
+/// The field whose change makes an item unread, and its key in [`InboxItem::seen`].
 pub const STATUS: &str = "status";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,12 +53,11 @@ pub enum Kind {
     Issue,
 }
 
-/// What the inbox keeps about one open pull request or issue.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxItem {
     pub kind: Kind,
-    /// The values gh-tui last saw, by field: [`STATUS`] only for now. JSON values, so that
-    /// a file a later version wrote with other fields still loads.
+    /// The values gh-tui last saw, by field: only [`STATUS`] so far. See
+    /// docs/adr/0001-records-file-skips-unknown-keys.md for why they are JSON values.
     #[serde(default)]
     pub seen: BTreeMap<String, serde_json::Value>,
     /// When gh-tui last saw a value change, or `None` if it never has.
@@ -489,7 +488,6 @@ mod tests {
         assert!(!text.contains("outstanding"), "{text}");
     }
 
-    /// The statuses of pull requests 7 and 8 as one read of GitHub found them.
     fn read(records: &mut Records, seven: &str, eight: &str, day: i8) -> Vec<Change> {
         records.observe(Kind::Pr, &[7, 8], &[(7, seven), (8, eight)], at(day))
     }

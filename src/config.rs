@@ -32,7 +32,6 @@ pub struct Config {
     pub repo: BTreeMap<String, RepoRules>,
     /// Settings per plugin, keyed by the plugin's name.
     pub plugin: BTreeMap<String, PluginSettings>,
-    /// How items are read, and whether a change is told of.
     pub unread: Unread,
 }
 
@@ -68,7 +67,6 @@ impl Default for Unread {
     }
 }
 
-/// What reads an item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReadWhen {

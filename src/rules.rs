@@ -61,12 +61,10 @@ impl Status {
         }
     }
 
-    /// The status the records file keeps by `id`.
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|status| status.id() == id)
     }
 
-    /// The name where there is no room for the whole one.
     pub fn short_name(self) -> &'static str {
         match self {
             Self::NotReviewed => "Not reviewed",
@@ -325,12 +323,10 @@ impl IssueStatus {
         }
     }
 
-    /// The status the records file keeps by `id`.
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|status| status.id() == id)
     }
 
-    /// The name where there is no room for the whole one.
     pub fn short_name(self) -> &'static str {
         match self {
             Self::New => "New",

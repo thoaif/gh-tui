@@ -84,7 +84,6 @@ pub(super) struct Preview {
 }
 
 impl Preview {
-    /// The number of the pull request or issue it shows.
     pub(super) fn number(&self) -> u64 {
         self.subject.number()
     }

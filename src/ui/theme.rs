@@ -1,8 +1,7 @@
 //! Catppuccin colors, and the color of each status.
 //!
-//! Each status has its own color, and its name is always printed in it. The colors alone
-//! do not hold up for color-blind readers (no five hues do), so the name, not the color,
-//! carries the status. No status has a glyph, so a plugin may use any mark.
+//! Each status has its own color, and its name is always printed in it: the name, not the
+//! color, carries the status. docs/adr/0002-statuses-have-no-glyphs.md says why.
 
 use ratatui::style::Color;
 
@@ -10,8 +9,7 @@ use crate::config::Theme;
 use crate::plugins::Hue;
 use crate::rules::{IssueStatus, Status};
 
-/// The glyph of a quiet issue: a clock. Not `◌`, which means checks are running. Quiet is
-/// a flag on top of the status, not a status.
+/// The glyph of a quiet issue: a clock. Not `◌`, which means checks are running.
 pub const QUIET_GLYPH: &str = "◷";
 
 /// The pull request status whose color and key an issue status borrows: the color of Not

@@ -32,13 +32,11 @@ fn fixture_plugins() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugins")
 }
 
-/// The pull requests of the fixture, as read at the fixture's time.
 fn fixture_pulls() -> Snapshot {
     let now = "2026-12-08T09:00:00Z".parse().unwrap();
     github::parse("acme/rocket", include_str!("fixtures/rocket.json"), now).unwrap()
 }
 
-/// The issues of the fixture.
 fn fixture_issues() -> Issues {
     let now = "2026-12-08T09:00:00Z".parse().unwrap();
     github::parse_issues("acme/rocket", include_str!("fixtures/issues.json"), now).unwrap()
@@ -59,7 +57,6 @@ impl Screen {
         Self::build_with(name, width, height, None, Some(records), &Config::default())
     }
 
-    /// A screen with `config`.
     fn with_config(name: &str, width: u16, height: u16, config: &Config) -> Self {
         Self::build_with(name, width, height, None, None, config)
     }
@@ -172,13 +169,11 @@ impl Screen {
             .collect()
     }
 
-    /// Reads GitHub again, which finds `snapshot`.
     fn read(&mut self, snapshot: Snapshot) {
         self.app.load(snapshot);
         self.draw();
     }
 
-    /// Reads the issues again, which finds `issues`.
     fn read_issues(&mut self, issues: Issues) {
         self.app.load_issues(issues);
         self.draw();
@@ -188,7 +183,6 @@ impl Screen {
         self.text().contains(needle)
     }
 
-    /// The color of the first character of `needle` where it first shows.
     fn color(&self, needle: &str) -> Color {
         let (x, y) = self.find(needle);
         self.terminal.backend().buffer()[(x, y)].fg
@@ -1044,8 +1038,6 @@ fn a_stale_note_sits_where_it_was_written_and_what_came_since_is_new() {
     assert!(!screen.has("bob · team · 4 d ago · new"));
 }
 
-/// The fixture's pull requests, with a review asked of bob on #101 and #113, so that they
-/// are Review Requested now.
 fn requested_on_101_and(more: &[u64]) -> Snapshot {
     let mut snapshot = fixture_pulls();
     for pr in &mut snapshot.prs {
