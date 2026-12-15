@@ -1,10 +1,11 @@
 //! Plugins: programs that add keys to the TUI, and fill one character of each pull
-//! request's row in the list and one row of its details.
+//! request's row in the list and one row of its details, and of each issue's when they
+//! ask for issues.
 //!
 //! A plugin is a folder in `~/.config/gh-tui/plugins/` with a `plugin.json` manifest that
 //! names its command and its keys. gh-tui runs the command with an action as its last
-//! argument, writes the pull requests as JSON to its stdin, and reads a [`Reply`] from
-//! its stdout. `docs/plugins.md` describes the protocol.
+//! argument, writes the pull requests and issues as JSON to its stdin, and reads a
+//! [`Reply`] from its stdout. `docs/plugins.md` describes the protocol.
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write as _};
@@ -24,7 +25,8 @@ use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::PluginSettings;
-use crate::rules::Row;
+use crate::records::Kind;
+use crate::rules::{IssueRow, Row};
 
 /// The version of the protocol this build speaks.
 pub const PROTOCOL: u32 = 1;
@@ -50,6 +52,7 @@ struct Manifest {
     run: Vec<String>,
     heading: Option<String>,
     show_every: Option<u64>,
+    kinds: Option<Vec<Kind>>,
     #[serde(default)]
     keys: Vec<ManifestKey>,
 }
@@ -74,6 +77,8 @@ pub struct Plugin {
     pub heading: char,
     /// How often its column is filled again by itself, besides when something changes.
     pub show_every: Option<Duration>,
+    /// The kinds of item it acts on: pull requests unless its manifest asks for issues.
+    pub kinds: Vec<Kind>,
     pub keys: Vec<Key>,
     /// How long it may take to answer.
     pub timeout: Duration,
@@ -183,6 +188,8 @@ fn read(folder: &Path) -> Result<Plugin> {
             }
         })
         .collect();
+    let kinds = manifest.kinds.unwrap_or_else(|| vec![Kind::Pr]);
+    ensure!(!kinds.is_empty(), "{at}: `kinds` is empty");
     let heading = match &manifest.heading {
         Some(heading) => one_cell(heading)
             .with_context(|| format!("{at}: the heading {heading:?} is not one character"))?,
@@ -215,12 +222,17 @@ fn read(folder: &Path) -> Result<Plugin> {
             .show_every
             .filter(|&seconds| seconds > 0)
             .map(Duration::from_secs),
+        kinds,
         keys,
         timeout: TIMEOUT,
     })
 }
 
 impl Plugin {
+    pub fn acts_on(&self, kind: Kind) -> bool {
+        self.kinds.contains(&kind)
+    }
+
     /// The plugin with the keys `settings` give in place of its own.
     fn with_settings(mut self, settings: &PluginSettings) -> Result<Self> {
         for (action, key) in &settings.keys {
@@ -273,6 +285,29 @@ struct PrInfo<'a> {
     /// The name of its status, or `None` when no rule gives it one.
     status: Option<&'a str>,
     updated_at: Timestamp,
+    /// The issues of this repository its closing references name.
+    closes: Vec<u64>,
+}
+
+/// One issue as a plugin is sent it, with what the plugin keeps about it.
+#[derive(Serialize)]
+struct IssueEntry<'a> {
+    issue: IssueInfo<'a>,
+    data: Option<&'a Value>,
+}
+
+#[derive(Serialize)]
+struct IssueInfo<'a> {
+    number: u64,
+    title: &'a str,
+    url: &'a str,
+    author: &'a str,
+    labels: &'a [String],
+    assignees: &'a [String],
+    status: Option<&'a str>,
+    updated_at: Timestamp,
+    /// The open pull requests of this repository that will close it.
+    closed_by: &'a [u64],
 }
 
 #[derive(Serialize)]
@@ -281,6 +316,9 @@ struct Request<'a> {
     repo: &'a str,
     action: &'a str,
     prs: Vec<Entry<'a>>,
+    /// Only for a plugin that acts on issues.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issues: Option<Vec<IssueEntry<'a>>>,
     /// The value of the item picked, for the action a pick named.
     #[serde(skip_serializing_if = "Option::is_none")]
     picked: Option<&'a Value>,
@@ -289,17 +327,29 @@ struct Request<'a> {
     load: Option<&'a Value>,
 }
 
-/// What a plugin reads on stdin: the action, the pull requests it is about with the name of
-/// each one's status and what the plugin keeps about it, and, after a pick, the value of the
+/// An item a plugin is sent, with the name of its status and what the plugin keeps about it.
+pub type Sent<'a, T> = (&'a T, Option<&'a str>, Option<&'a Value>);
+
+/// The items a call is about.
+#[derive(Default)]
+pub struct Items<'a> {
+    pub prs: Vec<Sent<'a, Row>>,
+    /// `None` for a plugin that acts on pull requests only, whose request has no issues.
+    pub issues: Option<Vec<Sent<'a, IssueRow>>>,
+}
+
+/// What a plugin reads on stdin: the action, the items it is about with the name of each
+/// one's status and what the plugin keeps about it, and, after a pick, the value of the
 /// item picked, or for a load, the value of the source to load.
 pub fn request(
     repo: &str,
     action: &str,
-    prs: &[(&Row, Option<&str>, Option<&Value>)],
+    items: &Items,
     picked: Option<&Value>,
     load: Option<&Value>,
 ) -> Vec<u8> {
-    let prs = prs
+    let prs = items
+        .prs
         .iter()
         .map(|&(row, status, data)| Entry {
             pr: PrInfo {
@@ -312,15 +362,36 @@ pub fn request(
                 draft: row.pr.is_draft,
                 status,
                 updated_at: row.pr.updated_at,
+                closes: row.pr.closes.iter().map(|issue| issue.number).collect(),
             },
             data,
         })
         .collect();
+    let issues = items.issues.as_ref().map(|issues| {
+        issues
+            .iter()
+            .map(|&(row, status, data)| IssueEntry {
+                issue: IssueInfo {
+                    number: row.issue.number,
+                    title: &row.issue.title,
+                    url: &row.issue.url,
+                    author: &row.issue.author,
+                    labels: &row.issue.labels,
+                    assignees: &row.issue.assignees,
+                    status,
+                    updated_at: row.issue.updated_at,
+                    closed_by: &row.issue.fixes,
+                },
+                data,
+            })
+            .collect()
+    });
     let request = Request {
         protocol: PROTOCOL,
         repo,
         action,
         prs,
+        issues,
         picked,
         load,
     };
@@ -736,7 +807,7 @@ mod tests {
             "herdr",
             &manifest(
                 "herdr",
-                r#", "show_every": 5,
+                r#", "show_every": 5, "kinds": ["pr", "issue"],
                 "keys": [{"key": "h", "action": "go", "help": "Go to the tab"}]"#,
             ),
             "",
@@ -750,7 +821,9 @@ mod tests {
         assert_eq!(herdr.show_every, Some(Duration::from_secs(5)));
         assert_eq!(herdr.keys[0].key, 'h');
         assert_eq!(herdr.run[1], dir.join("herdr/./run.sh").to_string_lossy());
+        assert!(herdr.acts_on(Kind::Pr) && herdr.acts_on(Kind::Issue));
         assert_eq!(plugins[1].heading, '⌂');
+        assert_eq!(plugins[1].kinds, [Kind::Pr], "pull requests unless it asks");
 
         let settings: BTreeMap<String, PluginSettings> = toml::from_str(
             r#"
@@ -807,6 +880,16 @@ mod tests {
                 "h-unknown",
                 &manifest("h", r#", "colour": "red""#),
                 "unknown field",
+            ),
+            (
+                "h2-kind",
+                &manifest("h2", r#", "kinds": ["unit"]"#),
+                "unknown variant `unit`",
+            ),
+            (
+                "h3-kinds",
+                &manifest("h3", r#", "kinds": []"#),
+                "`kinds` is empty",
             ),
             (
                 "i-twice",

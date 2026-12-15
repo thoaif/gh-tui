@@ -37,8 +37,9 @@ pub struct Record {
 pub struct Records {
     #[serde(default)]
     pub records: BTreeMap<u64, Record>,
-    /// What each plugin keeps about pull requests: by plugin name, then pull request
-    /// number. gh-tui stores it and hands it back to the plugin, and never reads it.
+    /// What each plugin keeps about pull requests and issues: by plugin name, then number,
+    /// which GitHub never gives a pull request and an issue both. gh-tui stores it and
+    /// hands it back to the plugin, and never reads it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugins: BTreeMap<String, BTreeMap<u64, serde_json::Value>>,
     /// What gh-tui last saw of each open pull request and issue, by number. Items that are
@@ -181,16 +182,16 @@ impl Records {
         })
     }
 
-    /// What `plugin` keeps about pull request `pr`.
-    pub fn plugin_data(&self, plugin: &str, pr: u64) -> Option<&serde_json::Value> {
-        self.plugins.get(plugin)?.get(&pr)
+    /// What `plugin` keeps about item `number`.
+    pub fn plugin_data(&self, plugin: &str, number: u64) -> Option<&serde_json::Value> {
+        self.plugins.get(plugin)?.get(&number)
     }
 
-    /// Replaces what `plugin` keeps about pull request `pr`. `null` removes it.
-    pub fn set_plugin_data(&mut self, plugin: &str, pr: u64, data: serde_json::Value) {
+    /// Replaces what `plugin` keeps about item `number`. `null` removes it.
+    pub fn set_plugin_data(&mut self, plugin: &str, number: u64, data: serde_json::Value) {
         if data.is_null() {
             if let Some(kept) = self.plugins.get_mut(plugin) {
-                kept.remove(&pr);
+                kept.remove(&number);
                 if kept.is_empty() {
                     self.plugins.remove(plugin);
                 }
@@ -199,7 +200,7 @@ impl Records {
             self.plugins
                 .entry(plugin.to_owned())
                 .or_default()
-                .insert(pr, data);
+                .insert(number, data);
         }
     }
 

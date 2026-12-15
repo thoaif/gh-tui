@@ -572,15 +572,17 @@ gh-tui list --view issues --filter "label:bug" --json
 A plugin is a program that adds keys, asks you to pick from a list (a popup that you
 search as in fzf, and that fills in as slower sources answer), draws one character in each
 pull request's row and one row in its details, and keeps a little JSON about each pull
-request. It is a folder in
+request. A plugin can ask for issues too, and then does the same for them. It is a folder in
 `~/.config/gh-tui/plugins/` with a `plugin.json`, in any language.
 [docs/plugins.md](docs/plugins.md) is the protocol.
 
 ![A plugin asking which workspace to use, searched with "ro", while one machine did not answer](docs/screenshots/picker.png)
 
-[`plugins/herdr`](plugins/herdr) links a pull request to a [herdr](https://herdr.dev) tab:
-`h` goes to the tab, or asks which workspace to make one in, on any machine saved in herdr.
-Its column shows what the agent there is doing.
+[`plugins/herdr`](plugins/herdr) links a pull request or an issue to a
+[herdr](https://herdr.dev) tab: `h` goes to the tab, or asks which workspace to make one in,
+on any machine saved in herdr. Its column shows what the agent there is doing. A tab it
+makes says in environment variables which item it is for, so an agent started there can be
+told.
 
 ```
 mkdir -p ~/.config/gh-tui/plugins
@@ -626,10 +628,11 @@ In a view of units, `n`, `a`, `o`, `y` and `p` act on the part of the selected u
 focus, and `t`, `l`, `i` and `f` do nothing.
 
 A plugin's keys come after `n` in the key bar, under the plugin's name, and in the `?`
-list. A plugin cannot take one of the keys above that works on pull requests. Plugins act on
-pull requests, so their keys do nothing in a view of issues only, where `f` and `l` are
-gh-tui's, or while an issue is selected or in focus. In a unit, they act on the pull
-request in focus.
+list. A plugin cannot take a key that gh-tui uses in a view where the plugin's keys work,
+such as `l` or a tile's number. A plugin acts on pull requests, and on issues too when it
+asks for them. Its keys work in each view that shows a kind of item it acts on, and act on
+the selected item, or in a unit on the part in focus. On an item of another kind, the key
+bar says the plugin does not act on it.
 
 `Ctrl+Enter` saves a note too in terminals with the kitty keyboard protocol, such as kitty,
 WezTerm, foot and Ghostty. Elsewhere a terminal sends it as a plain `Enter`.

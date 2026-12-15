@@ -111,6 +111,7 @@ impl App {
             issue.labels.join(", "),
             Style::new().fg(p.subtext1),
         );
+        lines.extend(self.plugin_lines(issue.number, width));
 
         if let Some(last) = issue.comments.last() {
             lines.push(Line::default());

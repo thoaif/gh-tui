@@ -9,6 +9,7 @@ use super::text::{fit, truncate, wrap};
 use super::{Action, App, Hit, ItemKind, day, put_line};
 use crate::fields::Item;
 use crate::model::{Checks, Decision};
+use crate::records::Kind;
 use crate::rules::Row;
 
 /// The width of the names in front of the facts.
@@ -63,6 +64,7 @@ impl App {
             ItemKind::Issue => {
                 let mut actions = vec![preview, note];
                 actions.extend(by_hand);
+                actions.extend(self.plugin_actions(Kind::Issue));
                 let fixes = self
                     .issue_row(id.number)
                     .is_some_and(|row| !row.issue.fixes.is_empty());
@@ -84,13 +86,42 @@ impl App {
                 if in_unit {
                     actions.extend([open, copy]);
                 }
-                for (i, (index, key)) in self.plugin_keys.iter().enumerate() {
-                    let name = self.plugins[*index].plugin.name.clone();
-                    actions.push((key.key.to_string(), name, Action::Plugin(i)));
-                }
+                actions.extend(self.plugin_actions(Kind::Pr));
                 actions
             }
         }
+    }
+
+    /// The keys of the plugins that act on items of `kind`, named after their plugin.
+    fn plugin_actions(&self, kind: Kind) -> Vec<PanelAction> {
+        let keys = self.plugin_keys.iter().enumerate();
+        keys.filter(|(_, (index, _))| self.plugins[*index].plugin.acts_on(kind))
+            .map(|(i, (index, key))| {
+                let name = self.plugins[*index].plugin.name.clone();
+                (key.key.to_string(), name, Action::Plugin(i))
+            })
+            .collect()
+    }
+
+    /// A row for each plugin that draws something about item `number`: its mark, then its
+    /// line, cut to fit.
+    pub(super) fn plugin_lines(&self, number: u64, width: usize) -> Vec<Line<'static>> {
+        let p = self.palette;
+        let mut lines = Vec::new();
+        for (index, installed) in self.plugins.iter().enumerate() {
+            let Some(shown) = self.plugin_shown(index, number) else {
+                continue;
+            };
+            let name = truncate(&installed.plugin.name, LABEL - 1);
+            let mut spans = vec![Span::styled(format!("{name:<LABEL$}"), p.overlay1)];
+            if let Some(mark) = shown.mark {
+                spans.push(Span::styled(format!("{mark} "), self.mark_color(shown)));
+            }
+            let line = shown.line.replace(['\n', '\r', '\t'], " ");
+            spans.push(Span::styled(line.trim().to_owned(), p.text));
+            lines.push(Line::from(fit(spans, width)));
+        }
+        lines
     }
 
     pub(super) fn detail_panel(
@@ -267,20 +298,7 @@ impl App {
         }
         fact("Labels", pr.labels.join(", "), Style::new().fg(p.subtext1));
         fact("Stack", self.stack_position(row), Style::new().fg(p.teal));
-        // A row for each plugin that draws something: its mark, then its line, cut to fit.
-        for (index, installed) in self.plugins.iter().enumerate() {
-            let Some(shown) = self.plugin_shown(index, pr.number) else {
-                continue;
-            };
-            let name = truncate(&installed.plugin.name, LABEL - 1);
-            let mut spans = vec![Span::styled(format!("{name:<LABEL$}"), p.overlay1)];
-            if let Some(mark) = shown.mark {
-                spans.push(Span::styled(format!("{mark} "), self.mark_color(shown)));
-            }
-            let line = shown.line.replace(['\n', '\r', '\t'], " ");
-            spans.push(Span::styled(line.trim().to_owned(), p.text));
-            lines.push(Line::from(fit(spans, width)));
-        }
+        lines.extend(self.plugin_lines(pr.number, width));
 
         lines.push(Line::default());
         lines.push(Line::from(vec![

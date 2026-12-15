@@ -512,12 +512,12 @@ impl App {
             .is_some_and(|number| self.records.is_unread(number));
         let mark = if unread { "read" } else { "unread" };
         // A plugin's keys are named after the plugin. They come after the note's key,
-        // as actions on the selected pull request that someone installed to use.
+        // as actions on the selected item that someone installed to use.
         let plugin_keys: Vec<(String, String, Action)> = self
             .plugin_keys
             .iter()
             .enumerate()
-            .filter(|_| tab.prs || tab.units)
+            .filter(|(_, (index, _))| self.plugin_works_in(*index, tab))
             .map(|(i, (index, key))| {
                 let name = self.plugins[*index].plugin.name.clone();
                 (key.key.to_string(), name, Action::Plugin(i))
@@ -809,8 +809,8 @@ impl App {
         ] {
             keys.push((k.into(), h.into()));
         }
-        if tab.prs || tab.units {
-            for (_, key) in &self.plugin_keys {
+        for (index, key) in &self.plugin_keys {
+            if self.plugin_works_in(*index, tab) {
                 keys.push((key.key.to_string(), key.help.clone()));
             }
         }

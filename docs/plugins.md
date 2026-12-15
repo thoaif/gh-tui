@@ -2,12 +2,13 @@
 
 A plugin is a program that gh-tui runs. It can:
 
-- add keys that act on the selected pull request,
+- add keys that act on the selected pull request, or issue when it asks for issues,
 - ask which of a list of items to use, in a searchable popup gh-tui draws, which can open
   at once and fill in as slower sources answer,
 - draw one character in each pull request's row of a table, and in Stacks,
 - draw one row in each pull request's details,
-- keep a little JSON about each pull request, which gh-tui stores and hands back.
+- keep a little JSON about each pull request, which gh-tui stores and hands back,
+- do the same for issues, when it asks for them.
 
 It can be written in any language. [`plugins/herdr`](../plugins/herdr) is a complete one in
 bash.
@@ -35,7 +36,8 @@ A plugin that cannot be loaded is left out, and why is shown in red under the ta
   "run": ["./gh-tui-herdr"],
   "heading": "⌂",
   "show_every": 5,
-  "keys": [{ "key": "h", "action": "go", "help": "Go to the pull request's herdr tab" }]
+  "kinds": ["pr", "issue"],
+  "keys": [{ "key": "h", "action": "go", "help": "Go to the item's herdr tab" }]
 }
 ```
 
@@ -46,18 +48,24 @@ A plugin that cannot be loaded is left out, and why is shown in red under the ta
 | `run` | The command. Parts that start with `./` or `../` are paths in the plugin's folder; a first part without a `/` is found on `PATH`. |
 | `heading` | One character over the plugin's column in the list. The default is the first letter of the name. |
 | `show_every` | Seconds between `show` calls, besides the ones gh-tui makes when something changes. Leave it out unless what you show changes without gh-tui knowing. |
+| `kinds` | The kinds of item it acts on: `pr`, `issue` or both. The default is `["pr"]`. See [Issues](#issues). |
 | `keys` | Each key is one character and runs one action. `help` is its line in the `?` list. |
 
-A key that gh-tui uses in a view of pull requests, or that an earlier plugin has, is left
-out, with a message. A later gh-tui can take a key for itself, as it took `u` to mark a pull
-request read or unread, `v` and `s` for views and sorting, `[` and `]` for the parts of a
-unit of work, and `e` and `R` to set a value by hand and make a rule from it: a plugin that
-had the key loses it in the same way. Plugins act on pull requests, so their keys and columns
-are not in a view of issues only. In a view of units of work, their keys act on the pull
-request in focus, and a unit has no mark of theirs. A view shows the plugins' columns where
-its `columns` has `"plugin.*"`, as Waiting does in
-[`docs/examples/config.toml`](examples/config.toml). Unknown fields are an error, so that a
-misspelt one is not quietly ignored.
+A key that gh-tui uses in a view where the plugin's keys work, or that an earlier plugin
+has, is left out, with a message that names the view when only some views use it: `l` is
+gh-tui's in views that show issues, and a number is a tile's in a view with that many
+tiles. A later gh-tui can take a key for itself, as it took `u` to mark a pull request read
+or unread, `v` and `s` for views and sorting, `[` and `]` for the parts of a unit of work,
+and `e` and `R` to set a value by hand and make a rule from it: a plugin that had the key
+loses it in the same way.
+
+A plugin's keys work in each view that shows a kind of item it acts on. They act on the
+selected item, and in a view of units of work, on the part in focus. On an item of a kind
+it does not act on, the key bar says so, and the plugin is not called. A unit has no mark
+of its own. A view shows the plugins' columns where its `columns` has `"plugin.*"`, as
+Waiting does in [`docs/examples/config.toml`](examples/config.toml). In a view of units,
+`issue.plugin.NAME` and `pr.plugin.NAME` reach the marks of the parts in filters. Unknown
+fields are an error, so that a misspelt one is not quietly ignored.
 
 The config file can turn a plugin off or move its keys:
 
@@ -84,14 +92,14 @@ writes a request as JSON to stdin, closes it, and reads a reply as JSON from std
 
 ### Actions
 
-- A key's action, such as `go`, about the selected pull request.
-- The action a pick names, such as `create`, about the same pull requests, with the item
+- A key's action, such as `go`, about the selected item.
+- The action a pick names, such as `create`, about the same items, with the item
   picked. See [Picks](#picks).
 - The action of a pick's load, such as `workspaces`, with the source to load. See
   [Loading more items](#loading-more-items).
-- `show`, about every open pull request: when gh-tui starts, after each read of GitHub,
-  when the plugin's data changes, and every `show_every` seconds. Several `show` calls that
-  are waiting become one. A plugin cannot use `show` as a key's action.
+- `show`, about every open item of the kinds it acts on: when gh-tui starts, after each
+  read of GitHub, when the plugin's data changes, and every `show_every` seconds. Several
+  `show` calls that are waiting become one. A plugin cannot use `show` as a key's action.
 
 ### The request
 
@@ -111,7 +119,8 @@ writes a request as JSON to stdin, closes it, and reads a reply as JSON from std
         "head": "feature/101",
         "draft": false,
         "status": "Not Reviewed",
-        "updated_at": "2026-12-07T16:20:00Z"
+        "updated_at": "2026-12-07T16:20:00Z",
+        "closes": [12]
       },
       "data": { "tab": "w1:t3" }
     }
@@ -120,8 +129,49 @@ writes a request as JSON to stdin, closes it, and reads a reply as JSON from std
 ```
 
 `data` is what the plugin keeps about that pull request, or `null`. `status` is the name of
-its status, such as `Not Reviewed`, or `null` when no rule gives it one. After a pick, the request also has `picked`: the `value` of the item
-picked. For a load, it has `load`: the `value` of the source.
+its status, such as `Not Reviewed`, or `null` when no rule gives it one. `closes` lists the
+issues of this repository that its closing references name, open or closed. After a pick,
+the request also has `picked`: the `value` of the item picked. For a load, it has `load`:
+the `value` of the source.
+
+### Issues
+
+A plugin whose `kinds` has `issue` is sent issues too, in a list of their own beside `prs`.
+Its request always has `issues`, even when the list is empty. A plugin that acts on pull
+requests only is never sent `issues`. A key on an issue sends that issue alone, with `prs` empty.
+
+```json
+{
+  "protocol": 1,
+  "repo": "acme/rocket",
+  "action": "go",
+  "prs": [],
+  "issues": [
+    {
+      "issue": {
+        "number": 12,
+        "title": "Launch window parser drops leap seconds",
+        "url": "https://github.com/acme/rocket/issues/12",
+        "author": "bo",
+        "labels": ["bug"],
+        "assignees": ["ann"],
+        "status": "Fix Open",
+        "updated_at": "2026-12-07T16:20:00Z",
+        "closed_by": [101]
+      },
+      "data": null
+    }
+  ]
+}
+```
+
+`closed_by` lists the open pull requests that will close the issue when they merge. With a
+pull request's `closes`, it lets a plugin find the other parts of a unit of work, as the
+herdr plugin does to offer one tab for an issue and the pull request that closes it.
+
+GitHub numbers issues and pull requests from one sequence in each repository, so a number
+names one item. The reply's `data` and `show`, and `gh-tui data`, take an issue's number as
+they take a pull request's.
 
 ### The reply
 
@@ -142,12 +192,12 @@ Every field may be left out, and so may the whole reply.
 |---|---|
 | `message` | Shown in the key bar for a few seconds. The message of a `show` reply is not shown. |
 | `tone` | `good`, `info` (the default) or `bad`: the message's color. |
-| `data` | By pull request number: JSON to keep in place of what was kept. `null` removes it. Pull requests it leaves out keep their data. |
-| `show` | By pull request number: what to draw. A `show` reply replaces everything the plugin drew; another reply changes only the pull requests it names. |
+| `data` | By number of a pull request or an issue: JSON to keep in place of what was kept. `null` removes it. Items it leaves out keep their data. |
+| `show` | By number: what to draw. A `show` reply replaces everything the plugin drew; another reply changes only the items it names. |
 | `pick` | A list to pick one item from. See [Picks](#picks). A `show` reply cannot have one. |
 | `items` | Only in the reply to a load. See [Loading more items](#loading-more-items). |
 
-What to draw for one pull request:
+What to draw for one item:
 
 | Field | Meaning |
 |---|---|
@@ -155,7 +205,7 @@ What to draw for one pull request:
 | `color` | The mark's color, by Catppuccin name, so that it suits both themes: `rosewater`, `pink`, `mauve`, `red`, `peach`, `yellow`, `green`, `teal`, `sky`, `blue`, `lavender`, `text`, `subtext` or `overlay`. The default is `text`. |
 | `line` | The plugin's row in the details. It is cut to fit, and line breaks become spaces. |
 
-A pull request with neither a mark nor a line has no row in the details. Colors do not
+An item with neither a mark nor a line has no row in the details. Colors do not
 hold up for color-blind readers, so give each meaning its own mark, not only its own color.
 
 A reply that breaks these rules is refused as a whole, and the key bar says why.
@@ -189,7 +239,7 @@ works like fzf: a search bar at the top, and the items that match under it, best
 | Field | Meaning |
 |---|---|
 | `title` | The popup's title. |
-| `action` | The action gh-tui runs when an item is picked, about the same pull requests as the call that asked. It cannot be `show`. |
+| `action` | The action gh-tui runs when an item is picked, about the same pull requests or issues as the call that asked. It cannot be `show`. |
 | `items` | The items there are at once, in the order shown while nothing is typed. |
 | `load` | Up to 20 sources of more items, slower to read. |
 
