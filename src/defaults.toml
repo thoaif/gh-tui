@@ -52,21 +52,44 @@ tiles = ["status", "quiet"]
 
 # The status of each pull request and issue. The first rule that matches gives it, so a
 # pull request that matches none of the first four is Not Reviewed. Your config can add
-# rules with [[field.status.extra]], or replace them: docs/fields.md says how. The options
-# are fixed for now: a rule's `then` names one of them. An issue option borrows the color
-# and number key of the pull request option it is the same move as.
+# rules with [[field.status.extra]], or replace them, and add options or change these:
+# docs/fields.md says how. An issue option borrows the color and number key of the pull
+# request option it is the same move as. `short` is the name where the name does not fit,
+# and the details print `meaning` under the name.
 [field.status]
 options = [
-  { id = "not_reviewed",      name = "Not Reviewed",      color = "overlay2", key = 1 },
-  { id = "review_requested",  name = "Review Requested",  color = "blue",     key = 2 },
-  { id = "changes_requested", name = "Changes Requested", color = "peach",    key = 3 },
-  { id = "author_responded",  name = "Author Responded",  color = "mauve",    key = 4 },
-  { id = "reviewed",          name = "Reviewed",          color = "green",    key = 5 },
-  { id = "new",         name = "New",         color = "overlay2", key = 1, same_as = "not_reviewed" },
-  { id = "assigned",    name = "Assigned",    color = "blue",     key = 2, same_as = "review_requested" },
-  { id = "answered",    name = "Answered",    color = "peach",    key = 3, same_as = "changes_requested" },
-  { id = "needs_reply", name = "Needs Reply", color = "mauve",    key = 4, same_as = "author_responded" },
-  { id = "fix_open",    name = "Fix Open",    color = "green",    key = 5, same_as = "reviewed" },
+  { id = "not_reviewed", name = "Not Reviewed", short = "Not reviewed",
+    color = "overlay2", key = 1,
+    meaning = "Nobody has reviewed it and no review is requested." },
+  { id = "review_requested", name = "Review Requested", short = "Requested",
+    color = "blue", key = 2,
+    meaning = "A review is requested and still open." },
+  { id = "changes_requested", name = "Changes Requested", short = "Changes",
+    color = "peach", key = 3,
+    meaning = "A reviewer asked for changes. No answer from the author yet." },
+  { id = "author_responded", name = "Author Responded", short = "Responded",
+    color = "mauve", key = 4,
+    meaning = """\
+      The author pushed and replied since the last request for changes. Nothing has said \
+      yet whether that deals with it.""" },
+  { id = "reviewed", name = "Reviewed",
+    color = "green", key = 5,
+    meaning = "Reviewed, with no changes requested and no review open." },
+  { id = "new", name = "New",
+    color = "overlay2", key = 1, same_as = "not_reviewed",
+    meaning = "Nobody on the team has commented, and nobody is assigned." },
+  { id = "assigned", name = "Assigned",
+    color = "blue", key = 2, same_as = "review_requested",
+    meaning = "Someone is assigned, and no pull request will close it yet." },
+  { id = "answered", name = "Answered",
+    color = "peach", key = 3, same_as = "changes_requested",
+    meaning = "Someone on the team commented last, so the next move is the other side's." },
+  { id = "needs_reply", name = "Needs Reply", short = "Reply",
+    color = "mauve", key = 4, same_as = "author_responded",
+    meaning = "Someone outside the team commented after the team did." },
+  { id = "fix_open", name = "Fix Open", short = "Fix open",
+    color = "green", key = 5, same_as = "reviewed",
+    meaning = "An open pull request will close it when it merges." },
 ]
 rules = [
   { when = "is:pr decision:changes_requested responded:yes", then = "author_responded" },

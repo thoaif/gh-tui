@@ -4,9 +4,9 @@
 use ratatui::widgets::{ListState, TableState};
 
 use super::theme;
-use crate::fields::{Item, Kind, Registry, Type};
+use crate::fields::{Choice, Item, Kind, Registry, Type};
 use crate::filter::{self, Cond, Filter, Key, Op, Operand, Query, Test};
-use crate::rules::{IssueStatus, Status};
+use crate::stored::{COLORS, OptionConfig};
 use crate::views::{Sort, View};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +50,7 @@ pub(super) enum Temp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Paint {
-    Status(Status),
+    Named(&'static str),
     Yellow,
     /// The place of an option of a select field of your own, for a color in turn.
     Other(usize),
@@ -211,7 +211,7 @@ impl Keys {
     pub const PULL_REQUESTS: Self = Self {
         prs: true,
         issues: false,
-        tiles: Status::ALL.len(),
+        tiles: 5,
     };
 }
 
@@ -253,39 +253,10 @@ fn tiles(keys: &[String], registry: &Registry, prs: bool, issues: bool) -> Vec<T
         };
         match &field.ty {
             Type::Select(options) => {
-                // The ids each tile counts, its name, its short name and its color.
-                let mut found: Vec<(Vec<&str>, String, String, Paint)> = Vec::new();
-                for (index, option) in options.iter().enumerate() {
-                    let id = option.id.as_str();
-                    let (pr_status, issue_status) = (Status::from_id(id), IssueStatus::from_id(id));
-                    let on_pr = issue_status.is_none();
-                    let on_issue = pr_status.is_none();
-                    if !((prs && on_pr) || (issues && on_issue)) {
-                        continue;
-                    }
-                    if let Some(status) = issue_status.filter(|_| prs) {
-                        let pr = theme::same_move(status).id();
-                        if let Some((ids, name, short, _)) =
-                            found.iter_mut().find(|(ids, ..)| ids.first() == Some(&pr))
-                        {
-                            ids.push(id);
-                            *name = format!("{name} / {}", status.name());
-                            *short = format!("{short} / {}", status.short_name());
-                            continue;
-                        }
-                    }
-                    let (paint, short) = match (pr_status, issue_status) {
-                        (Some(status), _) => (Paint::Status(status), status.short_name()),
-                        (None, Some(status)) => {
-                            (Paint::Status(theme::same_move(status)), status.short_name())
-                        }
-                        (None, None) => (Paint::Other(index), option.name.as_str()),
-                    };
-                    found.push((vec![id], option.name.clone(), short.to_owned(), paint));
-                }
-                for (ids, name, short, paint) in found {
-                    let values = ids.iter().map(|id| condition(&field.key, id, true));
-                    tiles.push(tile(name, short, paint, Filter::Or(values.collect())));
+                for found in option_tiles(field, options, prs, issues) {
+                    let values = found.ids.iter().map(|id| condition(&field.key, id, true));
+                    let filter = Filter::Or(values.collect());
+                    tiles.push(tile(found.name, found.short, found.paint, filter));
                 }
             }
             Type::YesNo => {
@@ -307,6 +278,71 @@ fn tiles(keys: &[String], registry: &Registry, prs: bool, issues: bool) -> Vec<T
         }
     }
     tiles
+}
+
+struct Found<'f> {
+    ids: Vec<&'f str>,
+    name: String,
+    short: String,
+    paint: Paint,
+    key: Option<u8>,
+}
+
+/// The tiles of the options of `field` that the items of the kinds shown can have, in the
+/// order of their keys. Of a field that rules work out, those are the options a rule can give
+/// those kinds. In a view of pull requests and issues, an option shares the tile of the
+/// option it names in `same_as`.
+fn option_tiles<'f>(
+    field: &'f crate::fields::Field,
+    options: &'f [Choice],
+    prs: bool,
+    issues: bool,
+) -> Vec<Found<'f>> {
+    let computed = field.computed();
+    let shown = |id: &str| match computed {
+        Some(computed) => {
+            (prs && computed.gives(id, Kind::Pr)) || (issues && computed.gives(id, Kind::Issue))
+        }
+        None => true,
+    };
+    let config = |id: &str| computed.and_then(|computed| computed.option(id));
+    let short = |choice: &Choice, option: Option<&OptionConfig>| {
+        let short = option.and_then(|option| option.short.clone());
+        short.unwrap_or_else(|| choice.name.clone())
+    };
+    let own = |index: usize, choice: &'f Choice| {
+        let option = config(&choice.id);
+        let color = option.and_then(|option| option.color.as_deref());
+        let named = color.and_then(|color| COLORS.into_iter().find(|&known| known == color));
+        Found {
+            ids: vec![choice.id.as_str()],
+            name: choice.name.clone(),
+            short: short(choice, option),
+            paint: named.map_or(Paint::Other(index), Paint::Named),
+            key: option.and_then(|option| option.key),
+        }
+    };
+    let mut found: Vec<Found> = Vec::new();
+    let mut joining: Vec<(usize, &Choice, &str)> = Vec::new();
+    for (index, choice) in options.iter().enumerate().filter(|(_, c)| shown(&c.id)) {
+        let same = config(&choice.id).and_then(|option| option.same_as.as_deref());
+        match same.filter(|&same| prs && issues && shown(same)) {
+            Some(same) => joining.push((index, choice, same)),
+            None => found.push(own(index, choice)),
+        }
+    }
+    for (index, choice, same) in joining {
+        match found.iter_mut().find(|found| found.ids.contains(&same)) {
+            Some(shared) => {
+                shared.ids.push(&choice.id);
+                shared.name = format!("{} / {}", shared.name, choice.name);
+                shared.short = format!("{} / {}", shared.short, short(choice, config(&choice.id)));
+            }
+            None => found.push(own(index, choice)),
+        }
+    }
+    found.sort_by_key(|found| found.key.unwrap_or(u8::MAX));
+    found
 }
 
 fn nothing() -> Query {
@@ -367,7 +403,7 @@ mod tests {
         let mine = tab("mine");
         assert_eq!(names(&mine)[3], "Author Responded / Needs Reply");
         assert_eq!(mine.tiles[3].short, "Responded / Reply");
-        assert_eq!(mine.tiles[3].paint, Paint::Status(Status::AuthorResponded));
+        assert_eq!(mine.tiles[3].paint, Paint::Named("mauve"));
         assert_eq!(mine.tiles.len(), 5);
     }
 

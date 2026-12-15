@@ -12,8 +12,8 @@ use jiff::Timestamp;
 use crate::computed;
 use crate::model::{Checks, Decision, MergedPr, ReviewState};
 use crate::plugins::Shown;
-use crate::records::{Records, Standing};
-use crate::rules::{ChangesAsked, IssueRow, IssueStatus, Row, Status};
+use crate::records::{Records, Seen, Standing};
+use crate::rules::{ChangesAsked, IssueRow, Row};
 use crate::stored::{self, StoredField};
 use crate::units::Parts;
 
@@ -125,6 +125,17 @@ impl Value {
             Self::Number(_) | Self::Time(_) | Self::YesNo(_) => false,
         }
     }
+
+    pub fn json(&self) -> serde_json::Value {
+        match self {
+            Self::Text(text) | Self::Select(text) => text.as_str().into(),
+            Self::People(list) | Self::Tags(list) => list.clone().into(),
+            Self::Number(number) => (*number).into(),
+            Self::Time(at) => at.to_string().into(),
+            Self::YesNo(yes) => (*yes).into(),
+            Self::Refs(numbers) => numbers.clone().into(),
+        }
+    }
 }
 
 /// What the values of a field are, which decides how a filter compares them and how a
@@ -224,6 +235,13 @@ impl Field {
         }
     }
 
+    pub fn computed(&self) -> Option<&computed::Field> {
+        match &self.source {
+            Source::Computed(field) => Some(field),
+            Source::Builtin(_) | Source::Mark(_) | Source::Stored => None,
+        }
+    }
+
     pub fn is_whole(&self) -> bool {
         self.key == "base" || self.plugin().is_some()
     }
@@ -256,20 +274,24 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// The built-in fields, and a field for the marks of each of `plugins`, given by its
-    /// name and its heading. A plugin's field is `plugin.` and its name.
+    /// The built-in fields, with those that the shipped rules work out, such as `status`,
+    /// and a field for the marks of each of `plugins`, given by its name and its heading. A
+    /// plugin's field is `plugin.` and its name. [`Registry::with_computed`] puts a
+    /// repository's rules in place of the shipped ones.
     pub fn new<'p>(plugins: impl IntoIterator<Item = (&'p str, char)>) -> Self {
+        let shipped = computed::Computed::default();
+        let mut registry = Self::builtin([]).with_computed(shipped.fields());
+        registry.fields.extend(marks(plugins));
+        registry
+    }
+
+    /// The fields of [`Registry::new`] without those that rules work out, which rules are
+    /// compiled against.
+    pub fn builtin<'p>(plugins: impl IntoIterator<Item = (&'p str, char)>) -> Self {
         let mut fields = builtin();
         fields.extend(signals());
         fields.extend(on_units());
-        fields.extend(plugins.into_iter().map(|(name, heading)| Field {
-            key: format!("{PLUGIN}{name}"),
-            aliases: &[],
-            name: heading.to_string(),
-            ty: Type::Text,
-            only: Some(Kind::Pr),
-            source: Source::Mark(name.to_owned()),
-        }));
+        fields.extend(marks(plugins));
         Self { fields }
     }
 
@@ -285,20 +307,34 @@ impl Registry {
         self
     }
 
+    /// Adds `computed`, each in place of a field that rules work out with the same key. A
+    /// built-in field or a field you set keeps its key.
     pub fn with_computed<'c>(
         mut self,
         computed: impl IntoIterator<Item = &'c Arc<computed::Field>>,
     ) -> Self {
         for field in computed {
-            if self.get(&field.key).is_none() {
-                self.fields.push(Field {
-                    key: field.key.clone(),
-                    aliases: &[],
-                    name: field.name.clone(),
-                    ty: Type::Select(field.choices.clone()),
-                    only: field.only,
-                    source: Source::Computed(Arc::clone(field)),
-                });
+            let new = Field {
+                key: field.key.clone(),
+                aliases: &[],
+                name: field.name.clone(),
+                ty: Type::Select(field.choices.clone()),
+                only: field.only,
+                source: Source::Computed(Arc::clone(field)),
+            };
+            match self
+                .fields
+                .iter_mut()
+                .find(|other| other.is_named(&field.key))
+            {
+                Some(other) if other.computed().is_some() => *other = new,
+                Some(_) => continue,
+                None => self.fields.push(new),
+            }
+            if field.key == "status"
+                && let Some(was) = self.fields.iter_mut().find(|other| other.key == "was")
+            {
+                was.ty = Type::Select(field.choices.clone());
             }
         }
         self
@@ -314,6 +350,32 @@ impl Registry {
     pub fn fields(&self) -> &[Field] {
         &self.fields
     }
+
+    /// The values of the fields `keys` on `item`, as the inbox keeps them, with `null` for
+    /// no value. A key that names no field is left out.
+    pub fn seen(&self, keys: &[String], item: Item, cx: &Context) -> Seen {
+        keys.iter()
+            .filter_map(|key| {
+                let field = self.get(key)?;
+                let value = field.value(item, cx);
+                Some((
+                    field.key.clone(),
+                    value.map_or(serde_json::Value::Null, |v| v.json()),
+                ))
+            })
+            .collect()
+    }
+}
+
+fn marks<'p>(plugins: impl IntoIterator<Item = (&'p str, char)>) -> impl Iterator<Item = Field> {
+    plugins.into_iter().map(|(name, heading)| Field {
+        key: format!("{PLUGIN}{name}"),
+        aliases: &[],
+        name: heading.to_string(),
+        ty: Type::Text,
+        only: Some(Kind::Pr),
+        source: Source::Mark(name.to_owned()),
+    })
 }
 
 fn field(
@@ -354,20 +416,6 @@ fn builtin() -> Vec<Field> {
                 Item::Merged(pr) => pr.title.clone(),
             }))
         }),
-        field(
-            "status",
-            "Status",
-            Type::Select(statuses()),
-            None,
-            |item, _| {
-                let id = match item {
-                    Item::Pr(row) => status_id(row.status),
-                    Item::Issue(row) => issue_status_id(row.status),
-                    Item::Unit(_) | Item::Merged(_) => return None,
-                };
-                Some(Value::Select(id.to_owned()))
-            },
-        ),
         field("notes", "Notes", Type::Select(notes()), None, |item, cx| {
             let word = if standing(item, cx)?.is_stale() {
                 "stale"
@@ -462,7 +510,7 @@ fn builtin() -> Vec<Field> {
                 Item::Merged(pr) => pr.merged_at,
             }))
         }),
-        field("was", "Was", Type::Select(statuses()), None, |item, cx| {
+        field("was", "Was", Type::Select(Vec::new()), None, |item, cx| {
             Some(Value::Select(cx.records.was(own(item)?)?.to_owned()))
         }),
         field("changed", "Changed", Type::Time, None, |item, cx| {
@@ -668,12 +716,6 @@ fn kind_id(kind: Kind) -> &'static str {
     }
 }
 
-fn statuses() -> Vec<Choice> {
-    let prs = Status::ALL.map(|status| (status_id(status), status.name()));
-    let issues = IssueStatus::ALL.map(|status| (issue_status_id(status), status.name()));
-    prs.into_iter().chain(issues).map(choice).collect()
-}
-
 fn notes() -> Vec<Choice> {
     [("noted", "noted"), ("stale", "stale")]
         .into_iter()
@@ -739,26 +781,6 @@ fn choice((id, name): (&str, &str)) -> Choice {
     }
 }
 
-fn status_id(status: Status) -> &'static str {
-    match status {
-        Status::NotReviewed => "not_reviewed",
-        Status::ReviewRequested => "review_requested",
-        Status::ChangesRequested => "changes_requested",
-        Status::AuthorResponded => "author_responded",
-        Status::Reviewed => "reviewed",
-    }
-}
-
-fn issue_status_id(status: IssueStatus) -> &'static str {
-    match status {
-        IssueStatus::New => "new",
-        IssueStatus::Assigned => "assigned",
-        IssueStatus::Answered => "answered",
-        IssueStatus::NeedsReply => "needs_reply",
-        IssueStatus::FixOpen => "fix_open",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,7 +804,7 @@ mod tests {
                 is_draft: false,
                 is_fork: false,
                 updated_at: at(3),
-                decision: None,
+                decision: Some(Decision::ChangesRequested),
                 labels: vec!["ui".into()],
                 assignees: vec!["cat".into()],
                 requested: vec!["bob".into()],
@@ -793,7 +815,6 @@ mod tests {
                 threads: Threads::default(),
                 closes: Vec::new(),
             },
-            status: Status::ChangesRequested,
             standing: vec![
                 ("dan".into(), ReviewState::ChangesRequested),
                 ("eve".into(), ReviewState::Approved),
@@ -822,7 +843,6 @@ mod tests {
                 latest: None,
                 fixes: vec![7, 8],
             },
-            status: IssueStatus::FixOpen,
             quiet: true,
         }
     }
@@ -1227,7 +1247,8 @@ mod tests {
         let row = pr_row();
         let mut records = Records::default();
         let kind = crate::records::Kind::Pr;
-        records.observe(kind, &[7], &[(7, "author_responded")], at(4));
+        let status = |id: &str| Seen::from([(crate::records::STATUS.to_owned(), id.into())]);
+        records.observe(kind, &[7], &[(7, status("author_responded"))], at(4));
         let marks = BTreeMap::new();
         let registry = Registry::new([]);
         let value = |key: &str, records: &Records| {
@@ -1236,7 +1257,7 @@ mod tests {
         };
         assert_eq!(value("was", &records), None, "read on the first run");
         assert_eq!(value("changed", &records), None, "never seen to change");
-        records.observe(kind, &[7], &[(7, "changes_requested")], at(5));
+        records.observe(kind, &[7], &[(7, status("changes_requested"))], at(5));
         assert_eq!(value("was", &records), select("author_responded"));
         assert_eq!(value("changed", &records), Some(Value::Time(at(5))));
         records.mark(7, true, at(6));

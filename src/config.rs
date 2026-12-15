@@ -62,11 +62,12 @@ impl Default for Config {
     }
 }
 
-/// The `[unread]` section: when an item counts as read, and whether the bottom row says
-/// what a read of GitHub changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+/// The `[unread]` section: which fields make an item unread when their value changes, when
+/// an item counts as read, and whether the bottom row says what a read of GitHub changed.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Unread {
+    pub fields: Vec<String>,
     pub read_when: ReadWhen,
     pub notify: bool,
 }
@@ -74,6 +75,7 @@ pub struct Unread {
 impl Default for Unread {
     fn default() -> Self {
         Self {
+            fields: vec!["status".to_owned()],
             read_when: ReadWhen::Details,
             notify: true,
         }
@@ -272,6 +274,11 @@ mod tests {
         assert!(config.unread.notify, "the default stays");
         let config: Config = toml::from_str("[unread]\nnotify = false").unwrap();
         assert!(!config.unread.notify);
+        assert_eq!(
+            config.unread.fields,
+            ["status"],
+            "status makes an item unread"
+        );
         assert!(toml::from_str::<Config>("[unread]\nread_when = \"open\"").is_err());
     }
 }

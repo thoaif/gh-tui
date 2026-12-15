@@ -11,6 +11,7 @@ use super::tab::Id;
 use super::table::unread_dot;
 use super::text::{fit, spans_width, width};
 use super::{App, GUTTER, Hit, ago};
+use crate::fields::Item;
 use crate::rules::Node;
 
 /// One line of the stacks view.
@@ -196,12 +197,17 @@ impl App {
                         let dim = |color| if *faint { p.overlay0 } else { color };
                         let selected = self.here().selected == Some(Id::pr(*number)) && !faint;
                         let mut right = Vec::new();
-                        let status = if full_status {
-                            format!("{:<17}  ", row.status.name())
-                        } else {
-                            format!("{:<12}  ", row.status.short_name())
+                        let id = self.status_id(Item::Pr(row)).unwrap_or_default();
+                        let name = self.status_field().name_of(id);
+                        let status = match self.status_field().option(id) {
+                            _ if full_status => format!("{name:<17}  "),
+                            Some(option) => {
+                                let short = option.short.as_deref().unwrap_or(name);
+                                format!("{short:<12}  ")
+                            }
+                            None => format!("{name:<12}  "),
                         };
-                        right.push(Span::styled(status, dim(p.status(row.status))));
+                        right.push(Span::styled(status, dim(self.status_color(id))));
                         if with_author {
                             let author = format!("{:<author_width$}  ", row.pr.author);
                             right.push(Span::styled(author, dim(p.subtext1)));

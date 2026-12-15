@@ -9,7 +9,7 @@ use gh_tui::fields::{Context, Item, Registry, Value};
 use gh_tui::filter::Query;
 use gh_tui::github;
 use gh_tui::model::{IssueRef, MergedPr};
-use gh_tui::records::{FieldValue, Kind, Records};
+use gh_tui::records::{FieldValue, Kind, Records, STATUS, Seen};
 use gh_tui::rules::{self, IssueRow, RepoRules, Row};
 use gh_tui::stored;
 use gh_tui::units::{self, Parts, Unit};
@@ -74,7 +74,7 @@ impl Fixtures {
         Self {
             units,
             prs: units::rows(&snapshot, &RepoRules::default()),
-            issues: rules::issue_rows(&issues, &RepoRules::default(), now(), 30),
+            issues: rules::issue_rows(&issues, now(), 30),
             merged: all_merged,
             viewer: snapshot.viewer,
             registry: Registry::new([]).with_stored(&stored),
@@ -388,8 +388,9 @@ fn a_unit_is_unread_when_one_of_its_parts_is() {
     let fixtures = Fixtures::new();
     let mut records = Records::default();
     let open: Vec<u64> = fixtures.prs.iter().map(|row| row.pr.number).collect();
-    records.observe(Kind::Pr, &open, &[(102, "not_reviewed")], now());
-    records.observe(Kind::Pr, &open, &[(102, "review_requested")], now());
+    let status = |id: &str| Seen::from([(STATUS.to_owned(), id.into())]);
+    records.observe(Kind::Pr, &open, &[(102, status("not_reviewed"))], now());
+    records.observe(Kind::Pr, &open, &[(102, status("review_requested"))], now());
     assert_eq!(
         fixtures.passing_with("is:unread", &records),
         [95],

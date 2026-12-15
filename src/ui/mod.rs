@@ -44,8 +44,8 @@ use crate::config::{Config, ReadWhen};
 use crate::fields::{Item, Kind as ItemKind, Registry};
 use crate::model::{Issues, Snapshot};
 use crate::plugins::{self, Answer, Host, Plugin, Reply, Shown};
-use crate::records::{self, Change, Kind, Record, Records, basis, issue_basis};
-use crate::rules::{self, IssueRow, IssueStatus, RepoRules, Row, Stack, Status};
+use crate::records::{self, Change, Kind, Record, Records, Seen, basis, issue_basis};
+use crate::rules::{self, IssueRow, RepoRules, Row, Stack};
 use crate::stored::{self, StoredField};
 use crate::views::{self, Sort};
 use crate::worker::{self, Worker};
@@ -208,14 +208,15 @@ struct Toast {
     until: Instant,
 }
 
-/// A status that a read of GitHub changed: the number, then the status before and after.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Moved {
-    Pr(u64, Status, Status),
-    Issue(u64, IssueStatus, IssueStatus),
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Moved {
+    number: u64,
+    key: String,
+    from: serde_json::Value,
+    to: serde_json::Value,
 }
 
-/// The status changes the bottom row tells of, until a key or `until`.
+/// The changes the bottom row tells of, until a key or `until`.
 struct Notice {
     moves: Vec<Moved>,
     until: Instant,
@@ -285,9 +286,10 @@ pub struct App {
     last_tag: u64,
     help_open: bool,
     toast: Option<Toast>,
+    unread_fields: Vec<String>,
     /// Opening the details or the preview reads the item it shows.
     read_on_open: bool,
-    /// The bottom row tells of status changes.
+    /// The bottom row tells what a read of GitHub changed.
     notify: bool,
     notice: Option<Notice>,
     /// What the details or the preview showed after the last event.
@@ -366,6 +368,7 @@ impl App {
             last_tag: 0,
             help_open: false,
             toast: None,
+            unread_fields: config.unread.fields.clone(),
             read_on_open: config.unread.read_when == ReadWhen::Details,
             notify: config.unread.notify,
             notice: None,
@@ -391,27 +394,14 @@ impl App {
     /// Shows `snapshot`. The worker calls this through an event, and a headless render
     /// calls it directly.
     pub fn load(&mut self, snapshot: Snapshot) {
-        let shown: HashMap<u64, Status> = self
-            .rows
-            .iter()
-            .map(|row| (row.pr.number, row.status))
-            .collect();
+        let shown: HashMap<u64, Seen> = self.watched(ItemKind::Pr).into_iter().collect();
+        self.viewer.clone_from(&snapshot.viewer);
         self.rows = rules::rows(&snapshot, &self.rules);
         self.stacks = rules::stacks(&self.rows);
         let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
-        let current: Vec<(u64, Status)> = self
-            .rows
-            .iter()
-            .map(|row| (row.pr.number, row.status))
-            .collect();
-        let statuses: Vec<(u64, &str)> = current
-            .iter()
-            .map(|&(n, status)| (n, status.id()))
-            .collect();
-        let changes = self.observe(Kind::Pr, &open, &statuses);
-        let moved = moved(&shown, &current, &changes, Status::from_id, &self.records);
-        self.tell(moved.map(|(n, from, to)| Moved::Pr(n, from, to)).collect());
-        self.viewer = snapshot.viewer;
+        let current = self.watched(ItemKind::Pr);
+        let changes = self.observe(Kind::Pr, &open, &current);
+        self.tell(moved(&shown, &current, &changes, &self.records));
         self.fetched_at = Some(snapshot.fetched_at);
         self.rate_remaining = snapshot.rate_remaining;
         if self.forget_closed(ItemKind::Pr) {
@@ -435,35 +425,12 @@ impl App {
     /// Shows the open `issues`. The worker calls this through an event, and a headless
     /// render calls it directly.
     pub fn load_issues(&mut self, issues: Issues) {
-        let shown: HashMap<u64, IssueStatus> = self
-            .issue_rows
-            .iter()
-            .map(|row| (row.issue.number, row.status))
-            .collect();
-        self.issue_rows = rules::issue_rows(&issues, &self.rules, self.now(), self.quiet_days);
-        let current: Vec<(u64, IssueStatus)> = self
-            .issue_rows
-            .iter()
-            .map(|row| (row.issue.number, row.status))
-            .collect();
-        let open: Vec<u64> = current.iter().map(|&(number, _)| number).collect();
-        let statuses: Vec<(u64, &str)> = current
-            .iter()
-            .map(|&(n, status)| (n, status.id()))
-            .collect();
-        let changes = self.observe(Kind::Issue, &open, &statuses);
-        let moved = moved(
-            &shown,
-            &current,
-            &changes,
-            IssueStatus::from_id,
-            &self.records,
-        );
-        self.tell(
-            moved
-                .map(|(n, from, to)| Moved::Issue(n, from, to))
-                .collect(),
-        );
+        let shown: HashMap<u64, Seen> = self.watched(ItemKind::Issue).into_iter().collect();
+        self.issue_rows = rules::issue_rows(&issues, self.now(), self.quiet_days);
+        let current = self.watched(ItemKind::Issue);
+        let open: Vec<u64> = current.iter().map(|(number, _)| *number).collect();
+        let changes = self.observe(Kind::Issue, &open, &current);
+        self.tell(moved(&shown, &current, &changes, &self.records));
         self.issues_read = Some(issues.fetched_at);
         self.issues_enabled = issues.enabled;
         self.issues_asked = true;
@@ -509,11 +476,37 @@ impl App {
         }
     }
 
-    fn observe(&mut self, kind: Kind, open: &[u64], statuses: &[(u64, &str)]) -> Vec<Change> {
+    fn observe(&mut self, kind: Kind, open: &[u64], seen: &[(u64, Seen)]) -> Vec<Change> {
         let now = self.now();
         let mut changes = Vec::new();
-        self.update_records(|records| changes = records.observe(kind, open, statuses, now));
+        self.update_records(|records| changes = records.observe(kind, open, seen, now));
         changes
+    }
+
+    fn watched(&self, kind: ItemKind) -> Vec<(u64, Seen)> {
+        let cx = self.context(&self.records);
+        let seen = |item: Item| {
+            let values = self.fields.seen(&self.unread_fields, item, &cx);
+            (item.number(), values)
+        };
+        match kind {
+            ItemKind::Pr => self.rows.iter().map(|row| seen(Item::Pr(row))).collect(),
+            ItemKind::Issue => self
+                .issue_rows
+                .iter()
+                .map(|row| seen(Item::Issue(row)))
+                .collect(),
+            ItemKind::Unit => Vec::new(),
+        }
+    }
+
+    fn watched_one(&self, number: u64) -> Option<(Kind, Seen)> {
+        let (kind, item) = match self.row(number) {
+            Some(row) => (Kind::Pr, Item::Pr(row)),
+            None => (Kind::Issue, Item::Issue(self.issue_row(number)?)),
+        };
+        let cx = self.context(&self.records);
+        Some((kind, self.fields.seen(&self.unread_fields, item, &cx)))
     }
 
     /// Tells of `moves` in the bottom row, after those it tells of already.
@@ -1302,34 +1295,50 @@ impl App {
     }
 
     /// Takes GitHub's answer to an assignment. The pull request or issue shows its new
-    /// assignees at once, without a read of GitHub, and an issue its new status.
+    /// assignees at once, without a read of GitHub, and so its new status. You made that
+    /// change, so it is read.
     fn assigned(&mut self, number: u64, assigned: Result<Vec<String>, String>) {
         match assigned {
             Ok(assignees) => {
+                let before = self.watched_one(number);
                 if let Some(row) = self.rows.iter_mut().find(|row| row.pr.number == number) {
                     row.pr.assignees = assignees;
-                } else if let Some(index) = self
+                } else if let Some(row) = self
                     .issue_rows
-                    .iter()
-                    .position(|row| row.issue.number == number)
+                    .iter_mut()
+                    .find(|row| row.issue.number == number)
                 {
-                    let mut issue = self.issue_rows[index].issue.clone();
-                    issue.assignees = assignees;
-                    let before = self.issue_rows[index].status;
-                    self.issue_rows[index] =
-                        rules::issue_row(&issue, &self.rules, self.now(), self.quiet_days);
-                    let status = self.issue_rows[index].status;
-                    if status != before {
-                        let now = self.now();
-                        self.update_records(|records| {
-                            records.set_here(number, Kind::Issue, status.id(), now);
-                        });
-                    }
+                    row.issue.assignees = assignees;
+                }
+                if let Some((kind, before)) = before
+                    && let Some((_, after)) = self.watched_one(number)
+                    && after != before
+                {
+                    let now = self.now();
+                    self.update_records(|records| records.set_here(number, kind, after, now));
                 }
                 self.toast(format!("Assigned you to #{number}"), Tone::Good);
             }
             Err(e) => self.toast(format!("Could not assign you to #{number}: {e}"), Tone::Bad),
         }
+    }
+
+    /// What plugin `index` is sent about pull requests `numbers`: each row, the name of its
+    /// status and what the plugin keeps about it.
+    #[allow(clippy::type_complexity)]
+    fn sent(
+        &self,
+        index: usize,
+        numbers: &[u64],
+    ) -> Vec<(&Row, Option<&str>, Option<&serde_json::Value>)> {
+        let name = &self.plugins[index].plugin.name;
+        let sent = numbers.iter().filter_map(|&number| self.row(number));
+        sent.map(|row| {
+            let status = self.status_id(Item::Pr(row));
+            let status = status.map(|id| self.status_field().name_of(id));
+            (row, status, self.records.plugin_data(name, row.pr.number))
+        })
+        .collect()
     }
 
     /// Sends plugin `index` the action about pull requests `numbers`, with the value of
@@ -1341,12 +1350,7 @@ impl App {
         numbers: &[u64],
         picked: Option<&serde_json::Value>,
     ) {
-        let name = &self.plugins[index].plugin.name;
-        let prs: Vec<(&Row, Option<&serde_json::Value>)> = numbers
-            .iter()
-            .filter_map(|&number| self.row(number))
-            .map(|row| (row, self.records.plugin_data(name, row.pr.number)))
-            .collect();
+        let prs = self.sent(index, numbers);
         let input = plugins::request(&self.repo, action, &prs, picked, None);
         if action != plugins::SHOW {
             let asking = asking(&self.plugins[index].plugin.name);
@@ -1371,12 +1375,7 @@ impl App {
     /// Starts loading the items of a pick's source, at once and beside any other call, so
     /// that the picker can show the items it has meanwhile.
     fn start_load(&mut self, index: usize, numbers: &[u64], load: &plugins::Load, tag: u64) {
-        let name = &self.plugins[index].plugin.name;
-        let prs: Vec<(&Row, Option<&serde_json::Value>)> = numbers
-            .iter()
-            .filter_map(|&number| self.row(number))
-            .map(|row| (row, self.records.plugin_data(name, row.pr.number)))
-            .collect();
+        let prs = self.sent(index, numbers);
         let input = plugins::request(&self.repo, &load.action, &prs, None, Some(&load.value));
         match &self.host {
             Some(host) => host.call_now(index, &load.action, numbers.to_vec(), input, tag),
@@ -2148,23 +2147,39 @@ fn spinner(started: Instant) -> &'static str {
     FRAMES[(started.elapsed().as_millis() / 90) as usize % FRAMES.len()]
 }
 
-/// The items of `current` whose status moved: from the one the list showed `before`, or,
-/// for one it did not show, from the one the inbox saw. Only unread ones count, so a
-/// change you made, or one read since, is not told.
-fn moved<'a, S: Copy + PartialEq>(
-    before: &'a HashMap<u64, S>,
-    current: &'a [(u64, S)],
-    changes: &'a [Change],
-    from_id: fn(&str) -> Option<S>,
-    records: &'a Records,
-) -> impl Iterator<Item = (u64, S, S)> + 'a {
-    current.iter().filter_map(move |&(number, status)| {
-        let from = before.get(&number).copied().or_else(|| {
-            let change = changes.iter().find(|change| change.number == number)?;
-            from_id(change.from.as_deref()?)
-        })?;
-        (from != status && records.is_unread(number)).then_some((number, from, status))
-    })
+/// The values of `current` that moved: from the one the list showed `before`, or, for an
+/// item it did not show, from the one the inbox saw. Only unread items count, so a change
+/// you made, or one read since, is not told.
+fn moved(
+    before: &HashMap<u64, Seen>,
+    current: &[(u64, Seen)],
+    changes: &[Change],
+    records: &Records,
+) -> Vec<Moved> {
+    let mut moves = Vec::new();
+    for (number, values) in current {
+        if !records.is_unread(*number) {
+            continue;
+        }
+        for (key, to) in values {
+            let from = match before.get(number) {
+                Some(shown) => shown.get(key),
+                None => changes
+                    .iter()
+                    .find(|change| change.number == *number && change.key == *key)
+                    .map(|change| &change.from),
+            };
+            if let Some(from) = from.filter(|&from| from != to) {
+                moves.push(Moved {
+                    number: *number,
+                    key: key.clone(),
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+            }
+        }
+    }
+    moves
 }
 
 /// What the key bar says while a plugin works on a key's action.
@@ -2305,9 +2320,13 @@ mod tests {
     #[test]
     fn a_status_set_in_gh_tui_is_read_at_once() {
         let mut app = fixture_app("set-here");
-        assert_eq!(app.issue_row(78).unwrap().status, IssueStatus::New);
+        let status = |app: &App| -> String {
+            let row = app.issue_row(78).unwrap();
+            app.status_id(Item::Issue(row)).unwrap().to_owned()
+        };
+        assert_eq!(status(&app), "new");
         app.assigned(78, Ok(vec!["ann".to_owned()]));
-        assert_eq!(app.issue_row(78).unwrap().status, IssueStatus::Assigned);
+        assert_eq!(status(&app), "assigned");
         assert!(!app.records.is_unread(78));
         // The next read finds what the assignment made.
         let now = "2026-12-08T09:00:00Z".parse().unwrap();
@@ -2328,15 +2347,16 @@ mod tests {
     fn the_notice_goes_after_ten_seconds_or_at_a_key() {
         let mut app = fixture_app("notice");
         app.show_view(1);
-        let moved = Moved::Pr(101, Status::NotReviewed, Status::ReviewRequested);
-        app.tell(vec![moved]);
+        let moved = |number: u64, from: &str, to: &str| Moved {
+            number,
+            key: "status".to_owned(),
+            from: from.into(),
+            to: to.into(),
+        };
+        app.tell(vec![moved(101, "not_reviewed", "review_requested")]);
         let until = app.notice.as_ref().unwrap().until;
         assert!(until > Instant::now() + NOTICE - Duration::from_secs(1));
-        app.tell(vec![Moved::Issue(
-            78,
-            IssueStatus::New,
-            IssueStatus::Assigned,
-        )]);
+        app.tell(vec![moved(78, "new", "assigned")]);
         assert_eq!(
             app.notice.as_ref().unwrap().moves.len(),
             2,
@@ -2349,7 +2369,7 @@ mod tests {
         terminal.draw(|frame| app.render(frame)).unwrap();
         assert!(app.notice.is_none(), "it ran out");
 
-        app.tell(vec![moved]);
+        app.tell(vec![moved(101, "not_reviewed", "review_requested")]);
         app.handle(&Event::Key(KeyEvent::new(
             KeyCode::Char('j'),
             KeyModifiers::NONE,

@@ -10,10 +10,10 @@ use ratatui::widgets::{
 use super::tab::Id;
 use super::text::{fit, pad, spans_width, width};
 use super::{App, GUTTER, Hit, UNREAD, ago, theme};
+use crate::computed;
 use crate::fields::{Context, Field, Item, Kind, Registry, Type, Value};
 use crate::model::ReviewState;
 use crate::records::Records;
-use crate::rules::{IssueStatus, Status};
 use crate::views::{self, View};
 
 const SPACING: usize = 2;
@@ -213,26 +213,22 @@ fn layout(columns: &[&Column], natural: &[usize], room: usize) -> Vec<(usize, us
         .collect()
 }
 
-fn longest_option(field: &Field, kind: Kind) -> usize {
+/// The width of the longest name of an option that an item of `kind` can have.
+fn longest_option(field: &Field, kind: Kind, registry: &Registry) -> usize {
     let Type::Select(options) = &field.ty else {
         return 0;
     };
+    let rules = match field.key.as_str() {
+        "was" => registry.get("status").and_then(Field::computed),
+        _ => field.computed(),
+    };
+    let on = |id: &str| rules.is_none_or(|rules| rules.gives(id, kind));
     options
         .iter()
-        .filter(|option| option_on(kind, &option.id))
+        .filter(|option| on(&option.id))
         .map(|option| width(&option.name))
         .max()
         .unwrap_or(0)
-}
-
-fn option_on(kind: Kind, id: &str) -> bool {
-    if Status::from_id(id).is_some() {
-        kind == Kind::Pr
-    } else if IssueStatus::from_id(id).is_some() {
-        kind == Kind::Issue
-    } else {
-        true
-    }
 }
 
 fn option_name(field: &Field, id: &str) -> String {
@@ -253,6 +249,22 @@ pub(super) struct Laid {
 }
 
 impl App {
+    pub(super) fn status_field(&self) -> &computed::Field {
+        let status = self.rules.computed.get("status");
+        status.expect("gh-tui ships the rules of status")
+    }
+
+    pub(super) fn status_id(&self, item: Item) -> Option<&str> {
+        let cx = self.context(&self.records);
+        self.status_field().value(item, &cx)
+    }
+
+    /// The name of the status the rules give `item`, or nothing when they give none.
+    pub(super) fn status_name(&self, item: Item) -> &str {
+        let id = self.status_id(item).unwrap_or_default();
+        self.status_field().name_of(id)
+    }
+
     pub(super) fn context<'a>(&'a self, records: &'a Records) -> Context<'a> {
         Context {
             viewer: &self.viewer,
@@ -400,7 +412,7 @@ impl App {
         most: usize,
     ) -> usize {
         match &field.ty {
-            Type::Select(_) => longest_option(field, item.kind()),
+            Type::Select(_) => longest_option(field, item.kind(), &self.fields),
             _ => spans_width(&self.cell(column, field, item, cx, most, false)),
         }
     }
@@ -554,13 +566,17 @@ impl App {
         spans
     }
 
-    fn status_color(&self, id: &str) -> Color {
-        let p = self.palette;
-        match (Status::from_id(id), IssueStatus::from_id(id)) {
-            (Some(status), _) => p.status(status),
-            (None, Some(status)) => p.issue_status(status),
-            (None, None) => p.subtext1,
-        }
+    pub(super) fn status_color(&self, id: &str) -> Color {
+        self.option_color("status", id)
+            .unwrap_or(self.palette.subtext1)
+    }
+
+    /// The color that the option `id` of the field `key` names, when rules work out the
+    /// field.
+    pub(super) fn option_color(&self, key: &str, id: &str) -> Option<Color> {
+        let field = self.fields.get(key)?.computed()?;
+        let color = field.option(id)?.color.as_deref()?;
+        self.palette.named(color)
     }
 
     pub(super) fn title_spans(&self, title: &str, bold: bool) -> Vec<Span<'static>> {
@@ -617,7 +633,7 @@ mod tests {
         let columns: Vec<&Column> = columns.iter().collect();
         let natural: Vec<usize> = columns
             .iter()
-            .map(|column| longest_option(fields.get(&column.key).unwrap(), kind))
+            .map(|column| longest_option(fields.get(&column.key).unwrap(), kind, &fields))
             .collect();
         layout(&columns, &natural, room)
             .into_iter()
@@ -708,10 +724,16 @@ mod tests {
     fn the_status_is_as_wide_as_its_longest_name_on_that_kind() {
         let fields = Registry::new([]);
         let status = fields.get("status").unwrap();
-        assert_eq!(longest_option(status, Kind::Pr), "Changes Requested".len());
-        assert_eq!(longest_option(status, Kind::Issue), "Needs Reply".len());
+        assert_eq!(
+            longest_option(status, Kind::Pr, &fields),
+            "Changes Requested".len()
+        );
+        assert_eq!(
+            longest_option(status, Kind::Issue, &fields),
+            "Needs Reply".len()
+        );
         let notes = fields.get("notes").unwrap();
-        assert_eq!(longest_option(notes, Kind::Issue), "noted".len());
+        assert_eq!(longest_option(notes, Kind::Issue, &fields), "noted".len());
     }
 
     #[test]

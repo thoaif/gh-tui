@@ -6,7 +6,7 @@ use gh_tui::filter::Query;
 use gh_tui::github;
 use gh_tui::model::{Issues, Snapshot};
 use gh_tui::records::Records;
-use gh_tui::rules::{self, IssueRow, RepoRules, Row};
+use gh_tui::rules::{self, IssueRow, Row};
 use gh_tui::ui::App;
 use gh_tui::views;
 use jiff::Timestamp;
@@ -126,7 +126,7 @@ fn listed_by(
     snapshot: &Snapshot,
 ) -> Vec<u64> {
     let prs: Vec<Row> = rules::rows(snapshot, &Config::default().rules("acme/rocket"));
-    let issues: Vec<IssueRow> = rules::issue_rows(&issues(), &RepoRules::default(), now(), 30);
+    let issues: Vec<IssueRow> = rules::issue_rows(&issues(), now(), 30);
     let registry = Registry::new([]);
     let query = Query::new(query, &registry).unwrap_or_else(|e| panic!("{e}"));
     let cx = Context {
@@ -294,7 +294,7 @@ fn mine_mixes_pull_requests_and_issues_and_its_keys_work_on_both() {
     bases.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     same("t", &format!("base:{}", bases[0].0));
     same("tt", &format!("base:{}", bases[1].0));
-    let issues = rules::issue_rows(&issues(), &RepoRules::default(), now(), 30);
+    let issues = rules::issue_rows(&issues(), now(), 30);
     let mut labels: Vec<(&String, usize)> = Vec::new();
     let pr_labels = rows.iter().filter(|row| mine.contains(&row.pr.number));
     let issue_labels = issues.iter().filter(|row| mine.contains(&row.issue.number));
