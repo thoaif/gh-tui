@@ -49,7 +49,6 @@ impl StackLine {
 /// The lines of the stacks view as the filters leave it. A stack shows when any of its
 /// pull requests passes the filters.
 pub(super) fn lines(app: &App) -> Vec<StackLine> {
-    // Stacks are of pull requests, and never of units.
     let listed: Vec<u64> = app
         .passing(app.tab, true, &[])
         .iter()

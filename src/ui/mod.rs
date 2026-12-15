@@ -163,7 +163,6 @@ enum Action {
     GoToFix,
     /// Goes from a pull request to the issue it will close.
     GoToIssue,
-    /// `[` and `]`: the previous or the next part of the selected unit.
     Focus(isize),
     ToggleRead,
     Help,
@@ -268,15 +267,10 @@ pub struct App {
     issue_wanted_for: Option<u64>,
 
     unit_settings: UnitSettings,
-    /// The pull requests merged within `keep_done`, as last read.
     merged: Vec<MergedPr>,
-    /// The closed issues that links name, which no other read gives.
     linked: Vec<IssueRef>,
-    /// The worker has been asked to read the pull requests merged lately.
     units_asked: bool,
-    /// The units of work, grouped again after each read and before each frame.
     units: Vec<Unit>,
-    /// `[` or `]` moved the focus, so the details scroll to the part in focus.
     focus_moved: bool,
 
     tabs: Vec<Tab>,
@@ -419,8 +413,6 @@ impl App {
     pub fn load(&mut self, snapshot: Snapshot) {
         let shown: HashMap<u64, Seen> = self.watched(ItemKind::Pr).into_iter().collect();
         self.viewer.clone_from(&snapshot.viewer);
-        // Every open pull request, drafts and those into `skip_bases` too: the default
-        // views leave them out with their filters, and units need them.
         self.rows = units::rows(&snapshot, &self.rules);
         self.stacks = rules::stacks(&self.rows);
         let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
@@ -479,9 +471,6 @@ impl App {
         self.read_what_is_open();
     }
 
-    /// Shows the pull requests `merged` lately, which units that are done hold, and the
-    /// closed issues `linked` that links name. The worker calls this through an event, and a
-    /// headless render calls it directly.
     pub fn load_merged(&mut self, merged: Merged, linked: Vec<IssueRef>) {
         self.merged = merged.prs;
         if merged.rate_remaining.is_some() {
@@ -494,9 +483,6 @@ impl App {
         self.read_what_is_open();
     }
 
-    /// Groups the open pull requests and issues, and the pull requests merged within
-    /// `keep_done` of now, into units, when a tab lists units. Until the issues are read
-    /// there are none, since a pull request would stand alone until its issue came.
     fn regroup(&mut self) {
         if !self.tabs.iter().any(|tab| tab.units) || self.issues_read.is_none() {
             self.units.clear();
@@ -521,7 +507,6 @@ impl App {
         );
     }
 
-    /// The units with their parts, for a list of items.
     fn parts(&self) -> Vec<Parts<'_>> {
         units::parts(&self.units, &self.rows, &self.issue_rows, &self.merged)
     }
@@ -599,8 +584,6 @@ impl App {
         });
     }
 
-    /// Reads the item the details or the preview show, once each time they open on it. A
-    /// unit is read with all its parts.
     fn read_what_is_open(&mut self) {
         let open = match &self.preview {
             Some(preview) => Some(preview.id()),
@@ -619,8 +602,6 @@ impl App {
         }
     }
 
-    /// The numbers that the inbox keeps an item's read or unread under: an open pull
-    /// request's or issue's own, or those of a unit's open parts.
     fn inbox_numbers(&self, id: Id) -> Vec<u64> {
         if id.kind != ItemKind::Unit {
             return vec![id.number];
@@ -637,8 +618,6 @@ impl App {
 
     fn mark(&mut self, id: Id, read: bool) -> bool {
         let numbers = self.inbox_numbers(id);
-        // A row read in a view stays while you are in it, and so does the unit a part of it
-        // is read in.
         let listed = read && {
             let order = self.order();
             let unit = self.here().selected.filter(|&unit| {
@@ -745,8 +724,6 @@ impl App {
         ));
         self.fetching = true;
         self.want_issues();
-        // Units are made of issues and pull requests, so a view of units needs both from
-        // the start, and the pull requests merged lately.
         if self.tabs.iter().any(|tab| tab.units) {
             self.ask_for_issues();
             self.ask_for_units();
@@ -844,7 +821,6 @@ impl App {
                         })
                         .collect();
                     self.records = records;
-                    // A link set from the command line can join a unit.
                     self.regroup();
                     self.keep_selection_listed();
                     for index in changed {
@@ -896,8 +872,6 @@ impl App {
         &mut self.tabs[self.tab]
     }
 
-    /// The open pull request or issue `id` names. A unit's parts are looked up with
-    /// [`App::parts`].
     fn item(&self, id: Id) -> Option<Item<'_>> {
         match id.kind {
             ItemKind::Pr => self.row(id.number).map(Item::Pr),
@@ -913,8 +887,6 @@ impl App {
         }
     }
 
-    /// The pull request or issue that the keys act on: the one selected, or the part in
-    /// focus of the selected unit.
     fn target(&self) -> Option<Id> {
         let id = self.here().selected?;
         if id.kind != ItemKind::Unit {
@@ -961,7 +933,6 @@ impl App {
         Cow::Owned(records)
     }
 
-    /// The items `tab` can list. A tab of units lists `parts`, which [`App::parts`] gives.
     fn items_of<'a>(&'a self, tab: &Tab, parts: &'a [Parts<'a>]) -> Vec<Item<'a>> {
         if tab.units {
             return parts.iter().map(Item::Unit).collect();
@@ -1081,8 +1052,6 @@ impl App {
         }
     }
 
-    /// The pull requests and issues that pass the view's own filter. A tab of units has
-    /// none.
     fn in_view(&self) -> Vec<Item<'_>> {
         let tab = self.here();
         let Ok(saved) = &tab.saved else {
@@ -1399,7 +1368,6 @@ impl App {
         let url = match self.item(id) {
             Some(Item::Pr(row)) => &row.pr.url,
             Some(Item::Issue(row)) => &row.issue.url,
-            // A unit's merged pull request has a link too.
             _ => {
                 let merged = self.merged.iter().find(|pr| pr.number == id.number);
                 &merged.filter(|_| id.kind == ItemKind::Pr)?.url
@@ -2005,7 +1973,6 @@ impl App {
         let detail = self.detail_open && self.selected_number().is_some();
         let tab = self.here();
         Self::builtin_action(tab.keys(), code, detail).or_else(|| match code {
-            // A plugin acts on a pull request: the one selected, or a unit's part in focus.
             KeyCode::Char(c) if tab.prs || tab.units => self
                 .plugin_keys
                 .iter()
@@ -2162,7 +2129,6 @@ impl App {
         {
             self.notice = None;
         }
-        // Merged work leaves once `keep_done` has passed, between reads too.
         self.regroup();
         self.keep_selection_listed();
         let p = self.palette;
@@ -2252,7 +2218,6 @@ impl App {
             Ok(_) if (tab.prs || tab.units) && self.fetched_at.is_none() => {
                 reading("pull requests")
             }
-            // A unit waits for its issues as well.
             Ok(_) if tab.units && self.issues_read.is_none() => reading("issues"),
             Ok(_) => None,
         };

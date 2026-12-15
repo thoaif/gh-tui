@@ -117,7 +117,6 @@ pub fn units(
     group(&prs, &issues, &merged, links, linked, join_stacks)
 }
 
-/// [`units`] of borrowed parts, as the TUI groups the pull requests and issues of its rows.
 pub fn group(
     prs: &[&Pr],
     issues: &[&Issue],

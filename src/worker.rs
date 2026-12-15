@@ -23,8 +23,6 @@ pub enum Event {
     Loaded(Result<Snapshot, String>),
     /// The open issues were read.
     Issues(Result<Issues, String>),
-    /// The pull requests merged within `keep_done` were read, with the closed issues that
-    /// links name, which no other read gives.
     Merged(Result<(Merged, Vec<IssueRef>), String>),
     /// The records file changed.
     Records(Result<Records, String>),
@@ -37,7 +35,6 @@ enum Request {
     Refresh,
     /// Read the issues now, and with every read after this.
     Issues,
-    /// Read the pull requests merged lately now, and with every read after this.
     Units,
     /// Assign this login to this pull request or issue.
     Assign(u64, String),
@@ -50,7 +47,7 @@ pub struct Worker {
 
 impl Worker {
     /// Starts the thread, which reads GitHub at once. `wake` is called after every event,
-    /// to make the interface take it. `units` says how far back merged work counts.
+    /// to make the interface take it.
     pub fn spawn(
         repo: String,
         records_path: PathBuf,
@@ -73,7 +70,6 @@ impl Worker {
             let mut read_issues = false;
             let mut units_wanted = false;
             let mut read_units = false;
-            // The last pull requests and issues read, for the links to closed issues.
             let mut prs: Vec<Pr> = Vec::new();
             let mut issues: Vec<Issue> = Vec::new();
             let mut assigns: Vec<(u64, String)> = Vec::new();
@@ -162,8 +158,6 @@ impl Worker {
         let _ = self.requests.send(Request::Issues);
     }
 
-    /// Asks for the pull requests merged lately now, and with every read after this. Ask for
-    /// the issues first, since the links to read depend on which are open.
     pub fn want_units(&self) {
         let _ = self.requests.send(Request::Units);
     }
@@ -180,8 +174,6 @@ impl Worker {
     }
 }
 
-/// The pull requests merged within `keep_done`, and the closed issues that the links of
-/// the records file name and no other read gives.
 fn read_merged(
     repo: &str,
     units: &UnitSettings,

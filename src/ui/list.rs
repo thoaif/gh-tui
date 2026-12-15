@@ -1,6 +1,3 @@
-//! A view's table: the pull requests and issues, or the units of work, that pass its filter
-//! and the conditions on top, in its columns.
-
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;

@@ -27,8 +27,6 @@ fn issues() -> Issues {
     github::parse_issues("acme/rocket", include_str!("fixtures/issues.json"), now()).unwrap()
 }
 
-/// The default views, and after them the List tab that Work took the place of, as a view of
-/// the config: a table of the pull requests that are not drafts.
 fn config() -> Config {
     toml::from_str(
         r#"
@@ -121,7 +119,6 @@ impl Screen {
             .collect()
     }
 
-    /// The keys of the units a table of units shows: each row's first number.
     fn units(&self) -> Vec<u64> {
         let buffer = self.terminal.backend().buffer();
         (0..buffer.area.height)
@@ -181,8 +178,6 @@ fn view(name: &str) -> views::View {
     views.into_iter().find(|view| view.name == name).unwrap()
 }
 
-/// The units `gh-tui list --view` prints from the fixtures for the view's `query`, with no
-/// pull request merged lately.
 fn listed_units(query: &str, records: &Records, snapshot: &Snapshot) -> Vec<u64> {
     let read = issues();
     let grouped = units::units(

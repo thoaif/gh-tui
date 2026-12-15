@@ -1,5 +1,3 @@
-//! The section of the details that shows an issue, alone or as a part of a unit of work.
-
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -23,8 +21,6 @@ impl App {
         }
     }
 
-    /// The section of an issue: its title, status and the rule behind it, the pull requests
-    /// that fix it, its facts, its latest comment and your note.
     pub(super) fn issue_section(&self, row: &IssueRow, width: usize) -> Vec<Line<'static>> {
         let p = self.palette;
         let issue = &row.issue;

@@ -65,8 +65,6 @@ fn statuses<'a>(
     seen.collect()
 }
 
-/// The List tab that Work took the place of: a table of the pull requests with every column
-/// of theirs. Most tests here read it, as a view of the config.
 const LIST: &str = r#"
 [view.list]
 filter = "is:pr -is:draft"
@@ -79,7 +77,6 @@ sort = "number"
 tiles = "status"
 "#;
 
-/// `config` with the List view after its own, unless it has one.
 fn with_list(config: &Config) -> Config {
     let mut config = config.clone();
     if !config.view.0.iter().any(|(name, _)| name == "list") {
@@ -1870,7 +1867,6 @@ fn a_status_set_by_hand_shows_in_the_table_and_the_details() {
     assert!(screen.has("│ Rule 8: is:issue has:assignees "));
 }
 
-/// The keys of the units a table of units lists, in order: each line's first number.
 fn unit_keys(screen: &Screen) -> Vec<u64> {
     let lines = screen.lines();
     let table = lines.iter().skip_while(|line| !line.contains("Issue ← PR"));
@@ -1883,7 +1879,6 @@ fn unit_keys(screen: &Screen) -> Vec<u64> {
         .collect()
 }
 
-/// The line of unit `key` in a table of units.
 fn unit_line(screen: &Screen, key: u64) -> String {
     let lines = screen.lines();
     let found = lines.iter().find(|line| {
@@ -1916,7 +1911,6 @@ fn merged_pr(number: u64, closes: &[u64]) -> MergedPr {
 
 #[test]
 fn work_draws_one_line_per_unit_with_its_stage_and_next() {
-    // Work on #72 has started, and #92 merged into main and closes #63, which stays open.
     let read = fixture_issues();
     let issue = read.issues.iter().find(|issue| issue.number == 72).unwrap();
     let mut records = Records::default();

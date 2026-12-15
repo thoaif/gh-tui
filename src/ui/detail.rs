@@ -1,8 +1,3 @@
-//! The detail panel: everything about the selected pull request, issue or unit of work. A
-//! pull request and an issue each have a section renderer, [`App::pr_section`] here and
-//! [`App::issue_section`] in `issues.rs`, and a unit's panel stacks a section for each of its
-//! parts (`unit.rs`).
-
 use ratatui::Frame;
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::Style;
@@ -23,8 +18,6 @@ const LABEL: usize = 12;
 pub(super) type PanelAction = (String, String, Action);
 
 impl App {
-    /// Draws the details of the selected pull request, issue or unit. `over` is true when
-    /// they cover the list on a narrow screen.
     pub(super) fn details(&mut self, frame: &mut Frame, area: Rect, over: bool) {
         let Some(id) = self.here().selected else {
             return;
@@ -52,8 +45,6 @@ impl App {
         }
     }
 
-    /// The keys along the bottom of the details that act on pull request or issue `id`. In a
-    /// unit, `f` is not among them, since the unit holds the fix.
     pub(super) fn actions(&self, id: Id, in_unit: bool) -> Vec<PanelAction> {
         let note = if self.records.records.contains_key(&id.number) {
             "edit note"
@@ -77,11 +68,8 @@ impl App {
                 actions.push(("a".into(), "assign".into(), Action::Assign));
                 actions
             }
-            // A unit's pull request that merged.
-            _ if self.row(id.number).is_none() => vec![open, copy],
+            _ if self.merged.iter().any(|pr| pr.number == id.number) => vec![open, copy],
             _ => {
-                // After `[ ]` the row has less room, so the note goes before `o` and `y`,
-                // which the key bar has.
                 let mut actions = if in_unit {
                     vec![preview, note, open, copy]
                 } else {
@@ -96,10 +84,6 @@ impl App {
         }
     }
 
-    /// Draws a details panel titled `title` of the lines that `lines` makes for a width,
-    /// scrolled, with `actions` along the bottom. `lines` also gives the line of the part in
-    /// focus, which the panel scrolls to after `[` or `]`. `over` is true when it covers the
-    /// list on a narrow screen.
     pub(super) fn detail_panel(
         &mut self,
         frame: &mut Frame,
@@ -186,8 +170,6 @@ impl App {
         }
     }
 
-    /// The section of a pull request: its title, branches, status and the rule behind it,
-    /// its reviews, threads, checks, place in its stack, plugins' rows and your note.
     pub(super) fn pr_section(&self, row: &Row, width: usize) -> Vec<Line<'static>> {
         let p = self.palette;
         let pr = &row.pr;

@@ -89,7 +89,6 @@ impl Preview {
         self.subject.number()
     }
 
-    /// The pull request or issue it shows.
     pub(super) fn id(&self) -> Id {
         match self.subject {
             Subject::Issue { .. } => Id::issue(self.number()),

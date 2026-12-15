@@ -469,8 +469,6 @@ impl Field {
 }
 
 impl Compiled {
-    /// For a rule of a people field: the field it copies, and the kind of part it reads it
-    /// on, as in `pr.author`.
     pub fn copies(&self) -> Option<(Option<Part>, &fields::Field)> {
         self.copies.as_ref().map(|(part, field)| (*part, field))
     }

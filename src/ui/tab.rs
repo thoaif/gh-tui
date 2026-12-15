@@ -30,7 +30,6 @@ impl Id {
         }
     }
 
-    /// A unit of work, by its key.
     pub fn unit(number: u64) -> Self {
         Self {
             kind: Kind::Unit,
@@ -82,14 +81,12 @@ pub(super) struct Tab {
     pub badge: Option<Query>,
     pub prs: bool,
     pub issues: bool,
-    /// It lists units of work, and no pull request or issue.
     pub units: bool,
     pub tiles: Vec<Tile>,
     pub temps: Vec<(Temp, Query)>,
     pub search: String,
     pub sort: Option<Sort>,
     pub selected: Option<Id>,
-    /// The part of the selected unit that `[` or `]` moved the focus to.
     pub focus: Option<Id>,
     pub table: TableState,
     pub list: ListState,
@@ -151,7 +148,6 @@ impl Tab {
                 Some(tile) => tile.filter.clone(),
                 None => return Ok(()),
             },
-            // A unit involves you when you have a role in it.
             Temp::Mine if self.units => has("role"),
             Temp::Mine => condition("involves", "@me", false),
             Temp::Target(branch) => condition("base", branch, true),
@@ -237,7 +233,6 @@ impl Keys {
     };
 }
 
-/// The kinds of item a tab lists.
 #[derive(Clone, Copy)]
 struct Kinds {
     prs: bool,
@@ -245,7 +240,6 @@ struct Kinds {
     units: bool,
 }
 
-/// `has:KEY`.
 fn has(key: &str) -> Filter {
     Filter::Cond(Cond {
         span: 0..0,

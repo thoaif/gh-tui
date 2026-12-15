@@ -77,7 +77,6 @@ impl App {
             Span::styled(self.repo.clone(), Style::new().fg(p.text).bold()),
         ];
         let tab = self.here();
-        // A view of units counts the pull requests and issues they are made of.
         let prs = self
             .fetched_at
             .filter(|_| tab.prs || tab.units)

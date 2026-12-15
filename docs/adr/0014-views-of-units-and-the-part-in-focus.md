@@ -46,7 +46,9 @@ link), and before each frame. A merged pull request counts while it merged withi
 
 The keys that act on one item, `n`, `a`, `o`, `y`, `p` and a plugin's, act on the part of
 the selected unit in focus. `u`, and opening the details, read or mark every open part of
-the unit together, as the plan says.
+the unit together, as the plan says. A unit read in a view stays there until you leave it,
+as a row read in the Inbox does (ADR 0009): reading it, or one of its parts, keeps its open
+parts unread to the view's filter.
 
 The parts that can be in focus are its open issues, its open pull requests and its pull
 requests merged lately, in that order. A closed issue cannot: gh-tui has only its number
@@ -70,8 +72,18 @@ sentence written for each stage. Then comes a section for each part: an issue an
 request each have a section renderer, the details of an issue or a pull request alone are
 one section, and the unit stacks them under a heading that marks the one in focus.
 
+The row of keys at the bottom is for the part in focus, after `[ ]`. With less room left,
+the note comes before `o` and `y` there, since the key bar has those. `f` is not in it,
+since the unit holds the fix.
+
 ## Other keys in a view of units
 
 `m` adds `has:role`, the units you have a part in, since `involves` has no value on a unit.
 `t`, `l`, `i` and `f` do nothing there, since a unit has no target branch, labels or fix of
 its own. `[` and `]` are gh-tui's in every view, so a plugin that uses one loses it.
+
+## Tests
+
+The tests that read a table of pull requests, as most of `tests/ui.rs` and `tests/filter.rs`
+do, use the List tab that Work replaced, written as a view of the config. They keep checking
+what they checked, and the tests of the default views check Work and the other new tabs.

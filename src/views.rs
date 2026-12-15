@@ -498,9 +498,6 @@ mod tests {
         assert_eq!(view(&views, "mine").tiles, ["status"]);
     }
 
-    /// The columns of the Issues tab as `columns()` of `src/ui/issues.rs` had them, and those
-    /// of the views of units: in the order they show, and the order they join while the
-    /// title keeps its room, which is the reverse of the order they drop.
     #[test]
     fn issues_and_the_views_of_units_have_their_columns() {
         let views = views(&Config::default(), "acme/rocket");

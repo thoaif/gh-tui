@@ -63,11 +63,8 @@ pub(super) enum Draw {
     Names,
     Updated,
     Mark,
-    /// A unit's issue, then its pull request: `#95 ←#104 +1`.
     Refs,
-    /// A step out of the options, as pips, then its name: `▮▮▮▮▮▯▯▯ Reviewed`.
     Strip,
-    /// People, with the viewer as `you`.
     Next,
 }
 
@@ -227,8 +224,6 @@ fn layout(columns: &[&Column], natural: &[usize], room: usize) -> Vec<(usize, us
         .collect()
 }
 
-/// The width of a select field drawn as a strip: a pip for each option, a space and the
-/// longest name.
 fn strip_width(field: &Field) -> usize {
     let Type::Select(options) = &field.ty else {
         return 0;
@@ -607,8 +602,6 @@ impl App {
         spans
     }
 
-    /// A unit's first issue, open or closed, padded so that the arrows line up, then its
-    /// first pull request, open or merged, and how many more of each it has.
     fn unit_refs(&self, item: Item) -> Vec<Span<'static>> {
         let p = self.palette;
         let Item::Unit(unit) = item else {
@@ -664,8 +657,6 @@ impl App {
         spans
     }
 
-    /// The option `id` of the select field `field` as a strip: a filled pip for it and each
-    /// option before it, an empty one for each after, then its name in its color.
     pub(super) fn pips(&self, field: &Field, id: &str) -> Vec<Span<'static>> {
         let p = self.palette;
         let Type::Select(options) = &field.ty else {
@@ -757,7 +748,6 @@ mod tests {
     }
 
     fn default_columns(name: &str, fields: &Registry) -> Vec<Column> {
-        // The List tab, which Work took the place of, has the columns of pull requests.
         let config: crate::config::Config = toml::from_str(
             r#"
             [view.list]

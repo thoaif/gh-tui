@@ -1,8 +1,3 @@
-//! A unit of work in the details panel: where it is in the workflow, whose move it is and the
-//! rule that says so, then a section for each of its parts, as the details of a pull request
-//! or an issue show it. `[` and `]` move the focus from part to part, and the keys that act on
-//! one item act on the part in focus. The focus starts on the part where the next move is.
-
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -17,8 +12,6 @@ use crate::computed::Compiled;
 use crate::fields::{Item, Value};
 use crate::units::Parts;
 
-/// The parts of `unit` that the keys can act on, in the order `]` goes through them: its open
-/// issues, its open pull requests and those merged lately.
 pub(super) fn focusable(unit: &Parts) -> Vec<Id> {
     let issues = unit.issues.iter().map(|row| Id::issue(row.issue.number));
     let prs = unit.prs.iter().map(|row| Id::pr(row.pr.number));
@@ -27,8 +20,6 @@ pub(super) fn focusable(unit: &Parts) -> Vec<Id> {
 }
 
 impl App {
-    /// The part of `unit` in focus: the one `[` or `]` moved to, or else the one where the
-    /// next move is.
     pub(super) fn focus(&self, unit: &Parts) -> Option<Id> {
         let parts = focusable(unit);
         let moved = self.here().focus.filter(|id| parts.contains(id));
@@ -37,8 +28,6 @@ impl App {
             .or(parts.first().copied())
     }
 
-    /// The part where the next move is: of the parts the rule of `next` copies people from,
-    /// the first that names one of them, or else the first.
     fn next_part(&self, unit: &Parts) -> Option<Id> {
         let field = self.rules.computed.get("next")?;
         let cx = self.context(&self.records);
@@ -58,7 +47,6 @@ impl App {
         Some(Id::of(*found))
     }
 
-    /// `[` and `]`: moves the focus `by` parts of the selected unit, round, and shows it.
     pub(super) fn move_focus(&mut self, by: isize) {
         let Some(id) = self.here().selected.filter(|id| id.kind == ItemKind::Unit) else {
             return;
@@ -80,8 +68,6 @@ impl App {
         self.focus_moved = true;
     }
 
-    /// Draws the details of the selected unit. `over` is true when they cover the list on a
-    /// narrow screen.
     pub(super) fn unit_detail(&mut self, frame: &mut Frame, area: Rect, over: bool) {
         let Some(id) = self.here().selected else {
             return;
@@ -117,7 +103,6 @@ impl App {
         });
     }
 
-    /// The lines of a unit's details, and the line where the part in focus starts.
     fn unit_lines(&self, unit: &Parts, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
         let p = self.palette;
         let item = Item::Unit(unit);
@@ -187,8 +172,6 @@ impl App {
         (lines, focus_line)
     }
 
-    /// The stages of the workflow, one to a line, the one the unit is at marked, then the
-    /// rule that gave it.
     fn stage_lines(&self, item: Item, width: usize) -> Vec<Line<'static>> {
         let p = self.palette;
         let Some(field) = self.rules.computed.get("stage") else {
@@ -224,8 +207,6 @@ impl App {
         lines
     }
 
-    /// Whose move it is, `you` first among them when it is yours, then the rule that says
-    /// so.
     fn next_lines(&self, item: Item, width: usize) -> Vec<Line<'static>> {
         let p = self.palette;
         let Some(field) = self.rules.computed.get("next") else {
@@ -263,8 +244,6 @@ impl App {
         lines
     }
 
-    /// The rule at `place` that gave a unit's field its value, with the field it copies when
-    /// `copies`, and what the fields it reads hold on `item`.
     fn rule_lines(
         &self,
         place: usize,
@@ -299,7 +278,6 @@ impl App {
     }
 }
 
-/// The parts of a unit in words: `Issue #95 and pull request #104`.
 fn in_words(unit: &Parts) -> String {
     let mut parts: Vec<String> = Vec::new();
     parts.extend(
@@ -327,7 +305,6 @@ fn in_words(unit: &Parts) -> String {
     }
 }
 
-/// The heading of a part's section, marked when the part is in focus.
 fn heading(title: &str, on: bool, width: usize, p: &Palette) -> Line<'static> {
     let rule = width.saturating_sub(text::width(title) + 3);
     let name = if on { p.text } else { p.subtext1 };

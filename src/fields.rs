@@ -654,7 +654,6 @@ fn on_units() -> Vec<Field> {
             };
             Some(Value::Tags(roles(unit, cx.viewer)))
         }),
-        // The numbers of its parts, which the Issue ← PR column of Work draws.
         field(
             "refs",
             "Issue ← PR",
