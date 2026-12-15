@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
 
 use anyhow::{Result, anyhow, bail};
@@ -19,8 +20,8 @@ use serde::{Deserialize, Deserializer};
 
 use crate::computed::{self, Computed, Extra, Step};
 use crate::config::Config;
-use crate::fields::{Choice, Item, Kind, Registry, Type, Value};
-use crate::records::{FieldValue, is_issue_basis};
+use crate::fields::{Choice, Context, Item, Kind, Registry, Type, Value};
+use crate::records::{self, FieldValue, Records, is_issue_basis};
 
 const RESERVED: [&str; 4] = ["pr", "issue", "merged", "all"];
 
@@ -150,6 +151,7 @@ pub struct StoredField {
     /// The options of a select field, or the tags a tags field allows. Empty for other
     /// types, and for a tags field that takes any tag.
     pub options: Vec<Choice>,
+    pub colors: BTreeMap<String, String>,
     /// The kind of item it is on, or `None` for pull requests and issues.
     pub only: Option<Kind>,
     pub until: Until,
@@ -334,6 +336,7 @@ impl FieldConfig {
             description: self.description.clone(),
             ty,
             options,
+            colors: colors(&self.options),
             only,
             until,
             by_hand: false,
@@ -385,6 +388,14 @@ impl OptionConfig {
             name: self.name.clone().unwrap_or_else(|| words(id, false)),
         })
     }
+}
+
+fn colors(options: &[OptionConfig]) -> BTreeMap<String, String> {
+    let colored = options.iter().filter_map(|option| {
+        let color = option.color.clone()?;
+        Some((option.id.clone(), color))
+    });
+    colored.collect()
 }
 
 pub(crate) fn words(key: &str, heading: bool) -> String {
@@ -594,6 +605,11 @@ pub fn settable(fields: &[StoredField], computed: &Computed, key: &str) -> Resul
     found.ok_or_else(|| anyhow!("{}", unknown(fields, computed, key)))
 }
 
+pub fn all_settable(fields: &[StoredField], computed: &Computed) -> Vec<StoredField> {
+    let by_hand = computed.fields().iter().filter_map(|field| by_hand(field));
+    by_hand.chain(fields.iter().cloned()).collect()
+}
+
 fn by_hand(field: &computed::Field) -> Option<StoredField> {
     let manual = field.manual.as_ref()?;
     Some(StoredField {
@@ -602,6 +618,7 @@ fn by_hand(field: &computed::Field) -> Option<StoredField> {
         description: None,
         ty: Type::Select(field.choices.clone()),
         options: field.choices.clone(),
+        colors: colors(&field.options),
         only: field.only,
         until: manual.until,
         by_hand: true,
@@ -663,6 +680,81 @@ pub fn assign(
         seen: BTreeMap::new(),
     };
     Ok((field.key, Some(value)))
+}
+
+pub fn kept(
+    fields: &[StoredField],
+    computed: &Computed,
+    item: Item,
+    cx: &Context,
+    setting: Setting,
+) -> Result<(String, Option<FieldValue>)> {
+    let number = item.number();
+    let basis = item
+        .basis()
+        .expect("an open pull request or issue has a basis");
+    if let Some(given) = &setting.basis
+        && *given != basis
+    {
+        bail!(
+            "#{number} has changed since you read it: its basis is {basis} now, not {given}. \
+             Read it again before you set it"
+        );
+    }
+    let setting = Setting {
+        basis: Some(basis),
+        ..setting
+    };
+    let (key, value) = assign(fields, computed, number, setting)?;
+    let by_hand = computed.get(&key).filter(|field| field.manual.is_some());
+    let value = match (value, by_hand) {
+        (Some(value), Some(field)) => {
+            Some(field.set_by_hand(item, cx, value).map_err(|e| anyhow!(e))?)
+        }
+        (value, _) => value,
+    };
+    Ok((key, value))
+}
+
+pub struct Watched<'a> {
+    pub registry: &'a Registry,
+    pub watching: &'a [String],
+    pub viewer: &'a str,
+}
+
+pub fn keep(
+    path: &Path,
+    values: Vec<(Item, String, Option<FieldValue>)>,
+    watched: &Watched,
+    now: Timestamp,
+) -> Result<Records> {
+    Records::update(path, |records| {
+        for (item, key, value) in values {
+            let number = item.number();
+            records.set_field(number, &key, value);
+            let Some(before) = records
+                .inbox
+                .get(&number)
+                .filter(|kept| kept.read.is_some())
+            else {
+                continue;
+            };
+            let cx = Context {
+                viewer: watched.viewer,
+                now,
+                records,
+                marks: Vec::new(),
+            };
+            let seen = watched.registry.seen(watched.watching, item, &cx);
+            if before.seen != seen {
+                let kind = match item.kind() {
+                    Kind::Issue => records::Kind::Issue,
+                    _ => records::Kind::Pr,
+                };
+                records.set_here(number, kind, seen, now);
+            }
+        }
+    })
 }
 
 fn unknown(fields: &[StoredField], computed: &Computed, key: &str) -> String {
@@ -825,10 +917,26 @@ mod tests {
     }
 
     #[test]
-    fn gh_tui_ships_started_and_a_field_of_yours_replaces_it() {
+    fn gh_tui_ships_addressed_and_started_and_a_field_of_yours_replaces_one() {
         let shipped = super::fields(&Config::default(), "a/b").unwrap();
-        assert_eq!(shipped.len(), 1);
-        let started = &shipped[0];
+        assert_eq!(shipped.len(), 2);
+        let addressed = &shipped[0];
+        let options: Vec<&str> = addressed.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(
+            (
+                addressed.key.as_str(),
+                options,
+                addressed.only,
+                addressed.until
+            ),
+            (
+                "addressed",
+                vec!["yes", "partly", "no"],
+                Some(Kind::Pr),
+                Until::Change
+            )
+        );
+        let started = &shipped[1];
         assert_eq!(
             (
                 started.key.as_str(),
@@ -840,8 +948,8 @@ mod tests {
         );
         let config = config("[field.started]\ntype = \"text\"").unwrap();
         let yours = super::fields(&config, "a/b").unwrap();
-        assert_eq!((yours.len(), &yours[0].ty), (1, &Type::Text));
-        assert_eq!(yours[0].only, None, "nothing of the shipped one stays");
+        assert_eq!((yours.len(), &yours[1].ty), (2, &Type::Text));
+        assert_eq!(yours[1].only, None, "nothing of the shipped one stays");
     }
 
     #[test]
@@ -1044,8 +1152,8 @@ mod tests {
             effort (1 to 5), on issues\n  \
             started (yes or no), on issues\n  \
             status (not_reviewed, review_requested, changes_requested, author_responded, \
-            reviewed, new, assigned, answered, needs_reply, fix_open), on pull requests and \
-            issues";
+            review_addressed, reviewed, new, assigned, answered, needs_reply, fix_open), on pull \
+            requests and issues";
         let wrong = |assignment: &str| error(&fields, 114, setting(assignment));
         assert_eq!(
             wrong("adressed=yes"),

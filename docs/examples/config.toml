@@ -50,7 +50,7 @@ sort = "-effort"
 # it gives.
 [field.status]
 options = [
-  { id = "blocked", name = "Blocked", color = "red", key = 6, meaning = "A label says it waits." },
+  { id = "blocked", name = "Blocked", color = "red", key = 7, meaning = "A label says it waits." },
   { id = "reviewed", color = "teal" },
 ]
 
@@ -60,11 +60,12 @@ when = "is:pr label:blocked"
 then = "blocked"
 
 # A status rule of your own, among the shipped ones: failing checks keep a pull request in
-# Changes Requested after the author responds. It goes just before the first shipped rule
-# that gives author_responded. `gh-tui explain NUMBER` shows where it sits.
+# Changes Requested even when addressed says yes. It goes just before the first shipped rule
+# that gives review_addressed. `gh-tui explain NUMBER` shows where it sits. `R` in the TUI
+# writes a rule such as this for you.
 [[field.status.extra]]
-before = "author_responded"
-when = "is:pr decision:changes_requested responded:yes checks:failing"
+before = "review_addressed"
+when = "is:pr decision:changes_requested addressed:yes checks:failing"
 then = "changes_requested"
 
 # Hear about more than status changes: a new label makes an item unread too.

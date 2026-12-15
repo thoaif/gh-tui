@@ -478,7 +478,7 @@ fn no_screen_size_breaks_any_view() {
     let heights = [1, 2, 3, 4, 6, 8, 12, 24, 50];
     let issues = |s: &mut Screen| s.open("issues");
     let work = |s: &mut Screen| s.open("work");
-    let states: [&dyn Fn(&mut Screen); 29] = [
+    let states: [&dyn Fn(&mut Screen); 33] = [
         &|_| {},
         &|s| s.press(KeyCode::Enter),
         &|s| s.open("stacks"),
@@ -533,7 +533,7 @@ fn no_screen_size_breaks_any_view() {
         },
         &|s| {
             work(s);
-            s.keys("7");
+            s.keys("8");
             s.press(KeyCode::Enter);
         },
         &|s| {
@@ -541,6 +541,22 @@ fn no_screen_size_breaks_any_view() {
             s.keys("?");
         },
         &|s| s.open("my move"),
+        &|s| s.keys("Ge"),
+        &|s| {
+            s.keys("Ge");
+            s.press(KeyCode::Down);
+            s.press(KeyCode::Down);
+            s.press(KeyCode::Enter);
+            s.keys("R");
+        },
+        &|s| {
+            issues(s);
+            s.keys("jjje");
+        },
+        &|s| {
+            work(s);
+            s.keys("jjjjj]e");
+        },
     ];
     let plugins = fixture_plugins();
     for (i, state) in states.iter().enumerate() {
@@ -573,7 +589,7 @@ fn a_plugin_marks_its_column_and_fills_a_row_of_the_details() {
     assert!(screen.has("102  !  Retry telemetry"));
     assert!(screen.has("103     Split the guidance loop"), "no mark");
     assert!(
-        screen.has("p preview   n note   h fake   w fake   a assign   u unread"),
+        screen.has("p preview   n note   h fake   w fake   e edit   a assign   u unread"),
         "the key bar has the plugin's key after the note's"
     );
     screen.press(KeyCode::Enter);
@@ -637,10 +653,12 @@ fn a_plugin_that_takes_a_key_of_gh_tuis_loses_it_and_says_so() {
             {"key": "v", "action": "v", "help": "Nor the views"},
             {"key": "s", "action": "s", "help": "Nor the sort"},
             {"key": "]", "action": "]", "help": "Nor the focus"},
+            {"key": "e", "action": "e", "help": "Nor the fields"},
+            {"key": "R", "action": "R", "help": "Nor the rules"},
             {"key": "x", "action": "x", "help": "This one"}]}"#,
     )
     .unwrap();
-    let mut screen = Screen::with_plugins("plugin-clash", 200, 36, &dir);
+    let mut screen = Screen::with_plugins("plugin-clash", 260, 36, &dir);
     assert!(
         screen.has("plugin clash: the key n is gh-tui's"),
         "{}",
@@ -650,6 +668,8 @@ fn a_plugin_that_takes_a_key_of_gh_tuis_loses_it_and_says_so() {
     assert!(screen.has("plugin clash: the key v is gh-tui's"));
     assert!(screen.has("plugin clash: the key s is gh-tui's"));
     assert!(screen.has("plugin clash: the key ] is gh-tui's"));
+    assert!(screen.has("plugin clash: the key e is gh-tui's"));
+    assert!(screen.has("plugin clash: the key R is gh-tui's"));
     assert!(screen.has("x clash"));
     screen.keys("n");
     assert!(screen.has(" Note on #101 "), "n still writes a note");
@@ -834,14 +854,14 @@ fn issue_details_give_the_rule_and_the_latest_comment() {
     screen.press(KeyCode::Enter);
     assert!(screen.has("│ Assigned "), "{}", screen.text());
     assert!(screen.has("│ Someone is assigned, and no pull request"));
-    assert!(screen.has("│ Rule 8: is:issue has:assignees "));
+    assert!(screen.has("│ Rule 10: is:issue has:assignees "));
     assert!(screen.has("│ assignees is ann "));
     assert!(screen.has("2: 1 from the team, 1 from"));
     assert!(screen.has("ann, on the team, 4 d ago"));
     assert!(screen.has("I can reproduce it with the lunar flyby"));
     screen.keys("jj");
     assert!(
-        screen.has("Rule 6: is:issue has:fixes"),
+        screen.has("Rule 8: is:issue has:fixes"),
         "{}",
         screen.text()
     );
@@ -1696,13 +1716,14 @@ fn each_view_keeps_its_own_conditions_selection_and_sort() {
 
 #[test]
 fn in_a_view_of_both_kinds_an_issue_status_shares_the_tile_of_the_same_move() {
-    let mut wide = Screen::new("views-mixed-wide", 180, 36);
+    let mut wide = Screen::new("views-mixed-wide", 212, 36);
     wide.open("mine");
     for tile in [
         "Not Reviewed / New",
         "Review Requested / Assigned",
         "Changes Requested / Answered",
         "Author Responded / Needs Reply",
+        "Review Addressed",
         "Reviewed / Fix Open",
     ] {
         assert!(wide.has(tile), "{tile}: {}", wide.text());
@@ -1714,7 +1735,7 @@ fn in_a_view_of_both_kinds_an_issue_status_shares_the_tile_of_the_same_move() {
         "the short names when narrow"
     );
     assert!(screen.has("l any label") && screen.has("t any target"));
-    assert!(screen.has("1-5 status"), "{}", screen.text());
+    assert!(screen.has("1-6 status"), "{}", screen.text());
     let tiles = screen.lines()[4].clone();
     let counts: Vec<usize> = tiles
         .split('│')
@@ -1843,28 +1864,344 @@ fn a_status_set_by_hand_shows_in_the_table_and_the_details() {
         at: "2026-12-08T08:00:00Z".parse().unwrap(),
         basis: gh_tui::records::issue_basis(issue),
         until: "change".into(),
-        why: None,
+        why: Some("The reporter has the answer in the thread".into()),
         rules_said: Some("assigned".into()),
         seen: Default::default(),
     };
     records.set_field(81, "status", Some(value));
-    let mut screen = Screen::with_records("status-by-hand", 132, 36, &records);
+    let mut screen = Screen::with_records("status-by-hand", 160, 36, &records);
     issues(&mut screen);
     let lines = screen.lines();
     let row = lines
         .iter()
         .find(|line| line.contains("Star tracker loses lock"))
         .unwrap_or_else(|| panic!("{}", screen.text()));
-    assert!(row.contains(" Answered "), "{row}");
+    assert!(row.contains(" Answered ✎ "), "{row}");
     screen.keys("jjj");
     screen.press(KeyCode::Enter);
-    assert!(screen.has("│ Answered "), "{}", screen.text());
+    for line in [
+        "│ Answered ✎ ",
+        "│ Set by hand by you 1 h ago, until the next comment. ",
+        "│ The rules say Assigned. ",
+        "│ Why: The reporter has the answer in the thread ",
+        "│ R makes a rule from it. ",
+        "│ Rule 10: is:issue has:assignees ",
+    ] {
+        assert!(screen.has(line), "{line}: {}", screen.text());
+    }
+    assert!(screen.has("e edit   R rule"), "{}", screen.text());
+}
+
+fn on_114(name: &str) -> Screen {
+    let mut screen = Screen::new(name, 160, 40);
+    screen.keys("G");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("│ Author Responded "), "{}", screen.text());
+    screen
+}
+
+fn kept_on(screen: &Screen, number: u64, key: &str) -> Option<gh_tui::records::FieldValue> {
+    let records = Records::load(&screen.records).unwrap();
+    records.field(number, key).cloned()
+}
+
+#[test]
+fn e_sets_the_status_by_hand_and_tab_changes_how_long_it_lasts() {
+    let mut screen = on_114("e-status");
+    screen.keys("e");
+    assert!(screen.has(" Fields of #114 "), "{}", screen.text());
     assert!(
-        screen.has("│ Set by hand by ann. The rules give "),
+        screen.has("▌ Author Responded     status, now"),
+        "it starts on the status now: {}",
+        screen.text()
+    );
+    assert!(screen.has("↺ Back to the rules  status, gives Author Responded"));
+    for value in ["yes", "partly", "no"] {
+        assert!(
+            screen.has(&format!("  {value:<21}addressed")),
+            "{value}: {}",
+            screen.text()
+        );
+    }
+    assert!(!screen.has(" New "), "an issue's status is not offered");
+    assert!(screen.has("Until  [any change]  next push  rules change  never"));
+    assert!(screen.has("tab until"));
+    assert!(
+        screen.has("The rules give Author Responded too, so this clears the "),
         "{}",
         screen.text()
     );
-    assert!(screen.has("│ Rule 8: is:issue has:assignees "));
+    screen.press(KeyCode::Down);
+    screen.press(KeyCode::Down);
+    assert!(screen.has("Ends at the next push, review or comment by a person."));
+    screen.press(KeyCode::Tab);
+    assert!(screen.has("Until  any change  [next push]  rules change  never"));
+    assert!(screen.has("Ends at the next push."));
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("Set #114 to Reviewed by hand, until the next push. R makes a rule"),
+        "{}",
+        screen.text()
+    );
+    let kept = kept_on(&screen, 114, "status").expect("kept in the records file");
+    assert_eq!(kept.v, "reviewed");
+    assert_eq!((kept.by.as_str(), kept.until.as_str()), ("ann", "push"));
+    assert_eq!(kept.rules_said.as_deref(), Some("author_responded"));
+    assert_eq!(kept.seen["responded"], true, "what the rules read");
+    assert!(screen.has(" Reviewed ✎ "), "{}", screen.text());
+    assert!(screen.has("│ Set by hand by you 0 s ago, until the next push. "));
+    assert!(screen.has("│ The rules say Author Responded. "));
+
+    screen.keys("e");
+    assert!(screen.has("▌ Reviewed             status, set by hand"));
+    assert!(screen.has("Author Responded     status, what the rules say"));
+    assert!(screen.has("[next push]"), "it lasts as it was set");
+    screen.keys("back");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("#114 follows the rules again: Author Responded"));
+    assert_eq!(kept_on(&screen, 114, "status"), None);
+    assert!(screen.has("│ Author Responded "), "{}", screen.text());
+
+    screen.keys("e");
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("The rules give Author Responded too, so nothing is set by hand on #114"),
+        "{}",
+        screen.text()
+    );
+    assert_eq!(kept_on(&screen, 114, "status"), None);
+}
+
+#[test]
+fn addressed_set_with_e_says_whether_the_response_deals_with_the_request() {
+    let mut screen = on_114("e-addressed");
+    screen.keys("e");
+    screen.keys("yes");
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("Set addressed to yes on #114"),
+        "{}",
+        screen.text()
+    );
+    let row = screen.lines()[21].clone();
+    assert!(row.contains(" Review Addressed "), "{row}");
+    assert!(screen.has("│ Review Addressed "));
+    assert!(screen.has("│ Rule 1: is:pr decision:changes_requested "));
+    assert!(
+        screen.has("│ Addressed   yes · you 0 s ago "),
+        "{}",
+        screen.text()
+    );
+    assert!(!screen.has("✎"), "a field you set has no mark");
+
+    screen.keys("e");
+    screen.keys("partly");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("│ Changes Requested "), "{}", screen.text());
+    assert!(screen.has("│ Rule 2: is:pr decision:changes_requested "));
+    assert!(screen.has("│ Addressed   partly · you 0 s ago "));
+    let kept = kept_on(&screen, 114, "addressed").unwrap();
+    assert_eq!(
+        (kept.v.as_str(), kept.until.as_str()),
+        (Some("partly"), "change")
+    );
+}
+
+#[test]
+fn the_details_give_the_reason_a_script_set_with_why() {
+    let pulls = fixture_pulls();
+    let pr = pulls.prs.iter().find(|pr| pr.number == 114).unwrap();
+    let mut records = Records::default();
+    let value = gh_tui::records::FieldValue {
+        v: "partly".into(),
+        by: "triage-script".into(),
+        at: "2026-12-08T07:00:00Z".parse().unwrap(),
+        basis: gh_tui::records::basis(pr),
+        until: "change".into(),
+        why: Some("The point about the cold-start overshoot has no reply".into()),
+        rules_said: None,
+        seen: Default::default(),
+    };
+    records.set_field(114, "addressed", Some(value));
+    let mut screen = Screen::with_records("addressed-why", 160, 40, &records);
+    screen.keys("G");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("│ Changes Requested "), "{}", screen.text());
+    assert!(
+        screen.has("│ Addressed   partly · triage-script 2 h ago "),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("│             The point about the cold-start "));
+}
+
+#[test]
+fn r_makes_a_rule_from_a_value_set_by_hand_and_keeps_the_comments() {
+    let dir = std::env::temp_dir().join(format!("gh-tui-ui-rule-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let before = "# How often gh-tui reads GitHub again.\nrefresh_minutes = 5\n\n\
+                  # Reviews by the bot do not count.\n[repo.\"acme/rocket\"]\n\
+                  ignore_reviewers = [\"ci-bot\"]\n";
+    std::fs::write(&path, before).unwrap();
+    let mut screen = on_114("rule");
+    screen.app.set_config_path(Some(path.clone()));
+    screen.keys("R");
+    assert!(
+        screen.has("#114 follows the rules. Set a value by hand with e first."),
+        "{}",
+        screen.text()
+    );
+
+    screen.keys("e");
+    screen.press(KeyCode::Down);
+    screen.press(KeyCode::Down);
+    screen.press(KeyCode::Enter);
+    screen.keys("R");
+    assert!(screen.has(" Make a rule from #114 "), "{}", screen.text());
+    assert!(screen.has("You set Reviewed. The rules say Author Responded, from rule 3."));
+    assert!(screen.has("[x] is:pr "), "{}", screen.text());
+    assert!(screen.has("[x] decision:changes_requested "));
+    assert!(screen.has("[x] responded:yes "));
+    assert!(screen.has("from the rule that matched"));
+    assert!(screen.has("[ ] checks:passing "));
+    assert!(screen.has("true on #114"));
+    assert!(screen.has("Changes  #114  set by hand: the rule gives it, so it is cleared"));
+    assert!(
+        screen.has("#104  Author Responded → Reviewed"),
+        "{}",
+        screen.text()
+    );
+    assert!(
+        screen.has("before = \"author_responded\""),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("makes it rule 3."));
+    assert!(screen.has("space tick   enter save   esc drop"));
+
+    let line = screen
+        .lines()
+        .iter()
+        .position(|l| l.contains("[ ] checks:passing"))
+        .unwrap();
+    let at = screen
+        .lines()
+        .iter()
+        .position(|l| l.contains("▌[x] is:pr"))
+        .unwrap();
+    for _ in at..line {
+        screen.press(KeyCode::Down);
+    }
+    screen.keys(" ");
+    assert!(screen.has("[x] checks:passing "), "{}", screen.text());
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("Added a rule to config.toml, as rule 3. It gives what you set by hand on #114"),
+        "{}",
+        screen.text()
+    );
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        after.starts_with(before),
+        "the file as it was comes first:\n{after}"
+    );
+    assert!(
+        after.contains(
+            "\n# Made with R from #114 on 2026-12-08: you set Reviewed where the rules gave \
+             Author Responded.\n[[field.status.extra]]\nbefore = \"author_responded\"\n\
+             when = \"is:pr decision:changes_requested responded:yes checks:passing\"\n\
+             then = \"reviewed\"\n"
+        ),
+        "{after}"
+    );
+    let config = Config::load(Some(&path)).unwrap();
+    assert_eq!(config.rules("acme/rocket").computed.problems(), []);
+    assert_eq!(
+        kept_on(&screen, 114, "status"),
+        None,
+        "the rule gives it now"
+    );
+    assert!(screen.has("│ Reviewed "), "{}", screen.text());
+    assert!(screen.has("│ Rule 3, extra rule 1 of [field.status]: is:pr "));
+    assert!(!screen.has("✎"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_rule_made_where_a_rule_of_yours_matched_goes_just_above_it() {
+    let dir = std::env::temp_dir().join(format!("gh-tui-ui-rule-above-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let text = "# Passing checks are enough after a response.\n[[field.status.extra]]\n\
+                before = \"author_responded\"\n\
+                when = \"is:pr decision:changes_requested responded:yes checks:passing\"\n\
+                then = \"reviewed\"\n";
+    std::fs::write(&path, text).unwrap();
+    let mut screen = Screen::build_with("rule-above", 160, 40, None, None, &config(text));
+    screen.app.set_config_path(Some(path.clone()));
+    screen.keys("G");
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("│ Rule 3, extra rule 1 of [field.status]: is:pr "),
+        "{}",
+        screen.text()
+    );
+    screen.keys("echanges");
+    screen.press(KeyCode::Enter);
+    screen.keys("R");
+    assert!(
+        screen.has("You set Changes Requested. The rules say Reviewed, from rule 3."),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("[x] checks:passing "), "{}", screen.text());
+    let line = screen
+        .lines()
+        .iter()
+        .position(|l| l.contains("[ ] author:bob"))
+        .unwrap();
+    let at = screen
+        .lines()
+        .iter()
+        .position(|l| l.contains("▌[x] is:pr"))
+        .unwrap();
+    for _ in at..line {
+        screen.press(KeyCode::Down);
+    }
+    screen.keys(" ");
+    assert!(screen.has("makes it rule 3."), "{}", screen.text());
+    screen.press(KeyCode::Enter);
+    let after = std::fs::read_to_string(&path).unwrap();
+    let new = after.find("author:bob").expect("the new rule");
+    let yours = after.find("# Passing checks").expect("the comment stays");
+    assert!(new < yours, "the new rule comes first:\n{after}");
+    assert!(
+        screen.has("│ Rule 3, extra rule 1 of [field.status]: is:pr "),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("│ Changes Requested "), "{}", screen.text());
+    assert_eq!(
+        kept_on(&screen, 114, "status"),
+        None,
+        "the rule gives it now"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn e_and_r_are_in_the_list_of_keys() {
+    let mut screen = Screen::new("keys-e-r", 132, 40);
+    screen.keys("?");
+    assert!(
+        screen.has("Set the status or a field by hand"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("Make a rule from a value by hand"));
 }
 
 fn unit_keys(screen: &Screen) -> Vec<u64> {
@@ -1987,7 +2324,67 @@ fn work_draws_one_line_per_unit_with_its_stage_and_next() {
     );
     assert!(unit_line(&screen, 101).contains("      #101  Parse launch windows"));
     assert!(unit_line(&screen, 97).contains("#97  ←#117"), "a draft");
-    assert!(screen.has("1-7 stage"), "{}", screen.text());
+    assert!(screen.has("1-8 stage"), "{}", screen.text());
+}
+
+#[test]
+fn e_on_a_unit_sets_the_pull_request_in_focus_and_addressed_moves_its_stage() {
+    let config = Config::default();
+    // Narrow, so that the details cover the list and their row of keys has room.
+    let mut screen = Screen::opening("units-e", 100, 60, None, None, &config);
+    screen.keys("gjjjjjjjj");
+    assert!(
+        unit_line(&screen, 93).starts_with("│▌  #93 "),
+        "{}",
+        screen.text()
+    );
+    assert!(unit_line(&screen, 93).contains("▮▮▮▮▮▯▯▯ Reviewed"));
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("│ ▌ Pull request #114 ─"), "{}", screen.text());
+    assert!(
+        screen.has("n write note   e edit   o open"),
+        "{}",
+        screen.text()
+    );
+    assert!(!screen.has("R rule"), "nothing is set by hand yet");
+
+    screen.keys("e");
+    assert!(
+        screen.has(" Fields of #114 "),
+        "the part in focus: {}",
+        screen.text()
+    );
+    screen.keys("yes");
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("Set addressed to yes on #114"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("│ ▌▮ Addressed "), "{}", screen.text());
+    assert!(screen.has("│ Addressed   yes · you 0 s ago "));
+    screen.press(KeyCode::Esc);
+    let line = unit_line(&screen, 93);
+    assert!(line.contains("▮▮▮▮▮▮▯▯ Addressed"), "{line}");
+
+    screen.press(KeyCode::Enter);
+    screen.keys("e");
+    assert!(
+        screen.has("▌ Review Addressed     status, now"),
+        "{}",
+        screen.text()
+    );
+    screen.press(KeyCode::Down);
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("Set #114 to Reviewed by hand"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("│ ▌▮ Reviewed "), "{}", screen.text());
+    assert!(screen.has("e edit   R rule"), "{}", screen.text());
+    screen.keys("R");
+    assert!(screen.has(" Make a rule from #114 "), "{}", screen.text());
 }
 
 #[test]
@@ -2027,7 +2424,7 @@ fn an_issue_one_of_its_two_pull_requests_closed_stays_one_line_at_the_open_ones_
 fn a_done_unit_leaves_after_keep_done() {
     let defaults = Config::default();
     let mut screen = Screen::opening("units-done", 132, 40, None, None, &defaults);
-    screen.keys("7");
+    screen.keys("8");
     assert_eq!(
         unit_keys(&screen),
         [89, 98],
@@ -2047,7 +2444,7 @@ fn a_done_unit_leaves_after_keep_done() {
 
     let off = config("[units]\nkeep_done = \"0d\"");
     let mut screen = Screen::opening("units-done-off", 132, 40, None, None, &off);
-    screen.keys("7");
+    screen.keys("8");
     assert_eq!(unit_keys(&screen), [0; 0], "{}", screen.text());
 }
 
@@ -2064,7 +2461,7 @@ fn a_units_details_show_its_parts_and_keys_act_on_the_one_in_focus() {
         "│ Issue #88 and pull request #108 ",
         "│ ▌▮ PR open ",
         "│  ▯ Reviewed ",
-        "│ Rule 4: has:pr pr.draft:no ",
+        "│ Rule 5: has:pr pr.draft:no ",
         "│ Next  cy ",
         "│ Rule 3: stage:pr_open → pr.author ",
         "│   Issue #88 ─",

@@ -62,7 +62,9 @@ sort = "number"
 tiles = ["status", "quiet"]
 
 # The status of each pull request and issue. The first rule that matches gives it, so a
-# pull request that matches none of the first four is Not Reviewed. Your config can add
+# pull request that matches none of the first six is Not Reviewed. Whether an answer deals
+# with a request for changes takes reading, so no rule decides it: `addressed`, below, is
+# a field you set, and the first two rules read it. Your config can add
 # rules with [[field.status.extra]], or replace them, and add options or change these:
 # docs/fields.md says how. An issue option borrows the color and number key of the pull
 # request option it is the same move as. `short` is the name where the name does not fit,
@@ -77,14 +79,21 @@ options = [
     meaning = "A review is requested and still open." },
   { id = "changes_requested", name = "Changes Requested", short = "Changes",
     color = "peach", key = 3,
-    meaning = "A reviewer asked for changes. No answer from the author yet." },
+    meaning = """\
+      A reviewer asked for changes. The author has not both pushed and replied since, or \
+      addressed says partly or no.""" },
   { id = "author_responded", name = "Author Responded", short = "Responded",
     color = "mauve", key = 4,
     meaning = """\
       The author pushed and replied since the last request for changes. Nothing has said \
       yet whether that deals with it.""" },
+  { id = "review_addressed", name = "Review Addressed", short = "Addressed",
+    color = "teal", key = 5,
+    meaning = """\
+      Addressed says yes: the answer deals with every point of the last request for \
+      changes. Nobody has reviewed it again yet.""" },
   { id = "reviewed", name = "Reviewed",
-    color = "green", key = 5,
+    color = "green", key = 6,
     meaning = "Reviewed, with no changes requested and no review open." },
   { id = "new", name = "New",
     color = "overlay2", key = 1, same_as = "not_reviewed",
@@ -99,22 +108,24 @@ options = [
     color = "mauve", key = 4, same_as = "author_responded",
     meaning = "Someone outside the team commented after the team did." },
   { id = "fix_open", name = "Fix Open", short = "Fix open",
-    color = "green", key = 5, same_as = "reviewed",
+    color = "green", key = 6, same_as = "reviewed",
     meaning = "An open pull request will close it when it merges." },
 ]
 manual = { until = "change" }  # gh-tui set can set it by hand, over every rule below the step
 rules = [
   { manual = true },
-  { when = "is:pr decision:changes_requested responded:yes", then = "author_responded" },
-  { when = "is:pr decision:changes_requested",               then = "changes_requested" },
-  { when = "is:pr has:requested",                            then = "review_requested" },
-  { when = "is:pr has:reviewed_by",                          then = "reviewed" },
-  { when = "is:pr",                                          then = "not_reviewed" },
-  { when = "is:issue has:fixes",                             then = "fix_open" },
-  { when = "is:issue last_word:outside team_commented:yes",  then = "needs_reply" },
-  { when = "is:issue has:assignees",                         then = "assigned" },
-  { when = "is:issue team_commented:yes",                    then = "answered" },
-  { when = "is:issue",                                       then = "new" },
+  { when = "is:pr decision:changes_requested addressed:yes",       then = "review_addressed" },
+  { when = "is:pr decision:changes_requested addressed:partly,no", then = "changes_requested" },
+  { when = "is:pr decision:changes_requested responded:yes",       then = "author_responded" },
+  { when = "is:pr decision:changes_requested",                     then = "changes_requested" },
+  { when = "is:pr has:requested",                                  then = "review_requested" },
+  { when = "is:pr has:reviewed_by",                                then = "reviewed" },
+  { when = "is:pr",                                                then = "not_reviewed" },
+  { when = "is:issue has:fixes",                                   then = "fix_open" },
+  { when = "is:issue last_word:outside team_commented:yes",        then = "needs_reply" },
+  { when = "is:issue has:assignees",                               then = "assigned" },
+  { when = "is:issue team_commented:yes",                          then = "answered" },
+  { when = "is:issue",                                             then = "new" },
 ]
 
 # Where a unit of work is in the workflow. A stage borrows the color of the status that
@@ -134,6 +145,7 @@ options = [
 rules = [
   { when = "has:merged no:pr no:issue",                             then = "done" },
   { when = "pr.decision:approved",                                  then = "approved" },
+  { when = "pr.status:review_addressed",                            then = "addressed" },
   { when = "pr.status:changes_requested,author_responded,reviewed", then = "reviewed" },
   { when = "has:pr pr.draft:no",                                    then = "pr_open" },
   { when = "has:pr",                                                then = "started" },
@@ -157,7 +169,20 @@ rules = [
   { when = "stage:approved",                            then = "pr.author" },
 ]
 
-# Fields you set with `gh-tui set`. A [field.KEY] of your own with the same key replaces one.
+# Fields you set with `e` in the TUI or with `gh-tui set`. A [field.KEY] of your own with the
+# same key replaces one.
+
+# The status rules read it: yes gives Review Addressed, and partly or no Changes Requested.
+# A new push, review or comment ends it, so the question comes back.
+[field.addressed]
+on = "pr"
+description = "Does the answer deal with every point of the last request for changes?"
+options = [
+  { id = "yes",    color = "green" },
+  { id = "partly", color = "yellow" },
+  { id = "no",     color = "red" },
+]
+until = "change"
 
 # Work on the issue has started.
 [field.started]

@@ -8,10 +8,12 @@ mod bars;
 mod confirm;
 mod detail;
 mod editor;
+mod hand;
 mod issues;
 mod list;
 mod picker;
 mod preview;
+mod rule;
 mod stacks;
 mod tab;
 mod table;
@@ -60,9 +62,10 @@ use text::truncate;
 use theme::Palette;
 
 /// Runs the TUI in the controlling terminal until the user quits.
-pub fn run(repo: String, config: &Config) -> Result<()> {
+pub fn run(repo: String, config: &Config, config_path: Option<PathBuf>) -> Result<()> {
     let records_path = records::path(&repo)?;
     let mut app = App::new(repo, config, records_path)?;
+    app.set_config_path(config_path);
     if let Some(dir) = crate::config::dir() {
         let (plugins, problems) = plugins::load(&dir.join("plugins"), &config.plugin);
         app.use_plugins(plugins, problems);
@@ -118,7 +121,6 @@ const UNREAD: &str = "●";
 /// The selection bar, then the cell for the unread dot, then a space: the left of every
 /// row of a list.
 const GUTTER: &str = "▌  ";
-/// Below this many columns, the five status tiles fold into one line.
 const TILES_FROM: u16 = 106;
 /// From this many columns, Quiet, and any yes/no tile after the first field's, is a tile of
 /// its own rather than a chip.
@@ -165,6 +167,8 @@ enum Action {
     GoToIssue,
     Focus(isize),
     ToggleRead,
+    Edit,
+    MakeRule,
     Help,
     Quit,
     /// Esc: closes what is open, then clears the search, then the filters.
@@ -195,6 +199,7 @@ enum Hit {
     Confirm(confirm::Hit),
     /// An item of a plugin's pick, by its place.
     Pick(usize),
+    Rule(rule::RuleHit),
     /// A popup's backdrop, which keeps the click from what is under it.
     Nothing,
 }
@@ -245,6 +250,8 @@ pub struct App {
     problems: Vec<String>,
     fields: Registry,
     stored: Vec<StoredField>,
+    config: Config,
+    config_path: Option<PathBuf>,
 
     viewer: String,
     fetched_at: Option<Timestamp>,
@@ -285,6 +292,7 @@ pub struct App {
     picker: Option<Picker>,
     /// An assignment waiting for a yes.
     confirm: Option<Confirm>,
+    rule: Option<rule::MakeRule>,
     /// The preview of a pull request or an issue.
     preview: Option<preview::Preview>,
     /// The preview shows Latte, for the rest of the session.
@@ -350,6 +358,8 @@ impl App {
             problems: Vec::new(),
             fields,
             stored,
+            config: config.clone(),
+            config_path: None,
             viewer: String::new(),
             fetched_at: None,
             rate_remaining: None,
@@ -378,6 +388,7 @@ impl App {
             editor: None,
             picker: None,
             confirm: None,
+            rule: None,
             preview: None,
             preview_light: config.preview_theme == crate::config::Theme::Light,
             pictures: preview::Pictures::new(),
@@ -398,6 +409,10 @@ impl App {
             detail_area: None,
             last_click: None,
         })
+    }
+
+    pub fn set_config_path(&mut self, path: Option<PathBuf>) {
+        self.config_path = path;
     }
 
     /// For drawing without a terminal: measures ages from `now` and draws in 24-bit color,
@@ -697,6 +712,10 @@ impl App {
                 self.show_plugin(index);
             }
         }
+        self.compile_fields();
+    }
+
+    fn compile_fields(&mut self) {
         self.fields = Registry::new(
             self.plugins
                 .iter()
@@ -1579,6 +1598,13 @@ impl App {
                 }
                 return;
             }
+            Purpose::Fields { number, until } => {
+                let key = value["key"].as_str().unwrap_or_default();
+                if let Some(&until) = until.get(key) {
+                    self.set_value(number, key, value["v"].as_str(), until);
+                }
+                return;
+            }
         };
         let numbers: Vec<u64> = numbers
             .into_iter()
@@ -1772,11 +1798,7 @@ impl App {
         };
         let note = editor.note.text().trim().to_owned();
         let removed = note.is_empty();
-        let by = if self.viewer.is_empty() {
-            std::env::var("USER").unwrap_or_else(|_| "unknown".to_owned())
-        } else {
-            self.viewer.clone()
-        };
+        let by = self.who();
         let updated = Records::update(&self.records_path, |records| {
             if removed {
                 records.records.remove(&editor.number);
@@ -1843,6 +1865,8 @@ impl App {
             }
             Action::Focus(by) => self.move_focus(by),
             Action::ToggleRead => self.toggle_read(),
+            Action::Edit => self.open_fields(),
+            Action::MakeRule => self.open_rule(),
             Action::Help => self.help_open = !self.help_open,
             Action::Quit => self.quit = true,
             Action::Back => {
@@ -1913,6 +1937,18 @@ impl App {
                 picker::Outcome::Continue => {}
                 picker::Outcome::Pick(value) => self.picked(value),
                 picker::Outcome::Cancel => self.picker = None,
+                picker::Outcome::Tab { back } => self.cycle_until(back),
+            }
+            return;
+        }
+        if let Some(rule) = &mut self.rule {
+            match key.code {
+                KeyCode::Esc => self.rule = None,
+                KeyCode::Enter => self.save_rule(),
+                KeyCode::Char(' ') => rule.toggle(rule.selected),
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => rule.move_by(1),
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => rule.move_by(-1),
+                _ => {}
             }
             return;
         }
@@ -2017,6 +2053,8 @@ impl App {
             KeyCode::Char('n') => Action::Note,
             KeyCode::Char('a') => Action::Assign,
             KeyCode::Char('u') => Action::ToggleRead,
+            KeyCode::Char('e') => Action::Edit,
+            KeyCode::Char('R') => Action::MakeRule,
             KeyCode::Char('?') => Action::Help,
             KeyCode::Char('q') => Action::Quit,
             _ => return None,
@@ -2070,6 +2108,14 @@ impl App {
                     }
                     Hit::Confirm(confirm::Hit::Yes) => self.assign(),
                     Hit::Confirm(confirm::Hit::No) => self.confirm = None,
+                    Hit::Rule(rule::RuleHit::Cond(place)) => {
+                        if let Some(rule) = &mut self.rule {
+                            rule.selected = place;
+                            rule.toggle(place);
+                        }
+                    }
+                    Hit::Rule(rule::RuleHit::Save) => self.save_rule(),
+                    Hit::Rule(rule::RuleHit::Drop) => self.rule = None,
                     Hit::Pick(place) => {
                         let outcome = match &mut self.picker {
                             Some(picker) => picker.click(place),
@@ -2088,7 +2134,11 @@ impl App {
                     picker.move_by(if down { 1 } else { -1 });
                     return;
                 }
-                if self.help_open || self.editor.is_some() || self.confirm.is_some() {
+                if self.help_open
+                    || self.editor.is_some()
+                    || self.confirm.is_some()
+                    || self.rule.is_some()
+                {
                     return;
                 }
                 if self.preview.is_some() {
@@ -2190,6 +2240,7 @@ impl App {
             || self.editor.is_some()
             || self.picker.is_some()
             || self.confirm.is_some()
+            || self.rule.is_some()
             || self.preview.is_some();
         let focus = !popup && !over && !self.searching;
         let side_width = if side {
@@ -2277,6 +2328,10 @@ impl App {
                     .map(|(rect, hit)| (rect, Hit::Confirm(hit))),
             );
         }
+        if self.rule.is_some() {
+            self.rule_popup(frame, area);
+        }
+        self.note_fields();
         if let Some(picker) = &mut self.picker {
             let mut hits = Vec::new();
             let spinner = spinner(self.started);

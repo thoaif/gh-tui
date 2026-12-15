@@ -258,7 +258,7 @@ fn the_list_tab_and_its_keys_show_what_their_filters_pass() {
         ('2', "review_requested"),
         ('3', "changes_requested"),
         ('4', "author_responded"),
-        ('5', "reviewed"),
+        ('6', "reviewed"),
     ] {
         same(&key.to_string(), &format!("is:pr status:{status}"));
     }
@@ -274,7 +274,7 @@ fn the_list_tab_and_its_keys_show_what_their_filters_pass() {
     }
     same("/stage 2⏎", "is:pr stage 2");
     same("/\"stage 2\"⏎", "is:pr \"stage 2\"");
-    same("m5", "is:pr involves:@me status:reviewed");
+    same("m6", "is:pr involves:@me status:reviewed");
     same(
         "t1",
         &format!("is:pr base:{} status:not_reviewed", targets[0]),
@@ -331,7 +331,7 @@ fn mine_mixes_pull_requests_and_issues_and_its_keys_work_on_both() {
         ('2', "review_requested,assigned"),
         ('3', "changes_requested,answered"),
         ('4', "author_responded,needs_reply"),
-        ('5', "reviewed,fix_open"),
+        ('6', "reviewed,fix_open"),
     ] {
         same(&key.to_string(), &format!("status:{statuses}"));
     }

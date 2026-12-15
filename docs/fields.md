@@ -4,8 +4,8 @@ A field is one thing gh-tui knows about a pull request, an issue or a
 [unit of work](#units-of-work): its author, its status, whether the author responded to a
 request for changes, or a value of your own such as `effort`. Each has a key, a type and a
 value on each item. A view's columns, filter, sort and tiles read them from this one list,
-so a view can show a field of your own as any other. `gh-tui set` writes the fields of your
-own, and values set by hand over the rules of a field such as `status`.
+so a view can show a field of your own as any other. `e` in the TUI and `gh-tui set` write
+the fields of your own, and values set by hand over the rules of a field such as `status`.
 `gh-tui list --json` prints their values.
 
 | Kind | Who sets the value | Examples |
@@ -105,13 +105,12 @@ The first rule that matches gives the stage:
 |---|---|
 | `done` | `has:merged no:pr no:issue`: something merged and nothing is left open. |
 | `approved` | `pr.decision:approved` |
+| `addressed` | `pr.status:review_addressed`: `addressed` says yes |
 | `reviewed` | `pr.status:changes_requested,author_responded,reviewed` |
 | `pr_open` | `has:pr pr.draft:no` |
 | `started` | `has:pr` (a draft), `has:merged` (merged, with the issue still open), or `issue.started:yes`, set by hand with `gh-tui set 81 started=yes` |
 | `assigned` | `has:issue.assignees` |
 | `new` | `is:unit`: any other. |
-
-No rule gives `addressed` yet. It waits for a Review Addressed status.
 
 `pr.` reaches only open pull requests, so after the first rule the stage comes from those:
 an issue with one merged and one open pull request takes the stage of the open one.
@@ -133,15 +132,15 @@ an issue with one merged and one open pull request takes the stage of the open o
 `[field.KEY]` in the config defines a field whose value you set:
 
 ```toml
-[field.addressed]
+[field.risk]
 on = "pr"
-description = "Does the answer deal with every point of the last request for changes?"
+description = "How much could this change break?"
 options = [
-  { id = "yes",    color = "green" },
-  { id = "partly", color = "yellow" },
-  { id = "no",     color = "red" },
+  { id = "low",    color = "green" },
+  { id = "medium", color = "yellow" },
+  { id = "high",   color = "red" },
 ]
-until = "change"
+until = "push"
 
 [field.effort]
 on   = "issue"
@@ -173,9 +172,20 @@ each `[field.KEY]` when it reads the config, and a mistake is an error that name
 `[field.KEY]` with the same key there. A field of your own is on pull requests or issues,
 not on units: a unit keeps no values of its own.
 
-gh-tui ships one field of this kind, in [`src/defaults.toml`](../src/defaults.toml):
+gh-tui ships two fields of this kind, in [`src/defaults.toml`](../src/defaults.toml):
 
 ```toml
+# Whether the author's answer deals with the last request for changes.
+[field.addressed]
+on = "pr"
+description = "Does the answer deal with every point of the last request for changes?"
+options = [
+  { id = "yes",    color = "green" },
+  { id = "partly", color = "yellow" },
+  { id = "no",     color = "red" },
+]
+until = "change"
+
 # Work on the issue has started.
 [field.started]
 on = "issue"
@@ -183,7 +193,28 @@ type = "yes/no"
 until = "never"
 ```
 
-A `[field.started]` of yours takes its place, whole.
+A `[field.addressed]` or `[field.started]` of yours takes its place, whole.
+
+### Addressed
+
+Whether the author's answer deals with a request for changes takes reading, so no rule
+decides it. `addressed` is a field you set, and the first two status rules read it:
+
+```toml
+{ when = "is:pr decision:changes_requested addressed:yes",       then = "review_addressed" },
+{ when = "is:pr decision:changes_requested addressed:partly,no", then = "changes_requested" },
+```
+
+- Until it is set, a pull request whose author pushed and replied stays Author Responded.
+  `yes` makes it Review Addressed, and `partly` or `no` Changes Requested.
+- It lasts until the next push, review or comment by a person, so a new push asks the
+  question again.
+- Set it with `e` on the pull request, or with `gh-tui set 114 addressed=partly --why "…"`.
+  The details show it under the status, with who set it, when, and the reason.
+- A unit whose pull request is Review Addressed is at the stage `addressed`, and the next
+  move is whoever asked for changes.
+- A `[field.addressed]` of yours that the shipped rules cannot read, one without `yes`, say,
+  leaves them reading gh-tui's own, and the error row says so.
 
 | Type | `set` takes | Kept as |
 |---|---|---|
@@ -214,13 +245,15 @@ options = [
   # …
 ]
 rules = [
-  { when = "is:pr decision:changes_requested responded:yes", then = "author_responded" },
-  { when = "is:pr decision:changes_requested",               then = "changes_requested" },
-  { when = "is:pr has:requested",                            then = "review_requested" },
-  { when = "is:pr has:reviewed_by",                          then = "reviewed" },
-  { when = "is:pr",                                          then = "not_reviewed" },
+  { when = "is:pr decision:changes_requested addressed:yes",       then = "review_addressed" },
+  { when = "is:pr decision:changes_requested addressed:partly,no", then = "changes_requested" },
+  { when = "is:pr decision:changes_requested responded:yes",       then = "author_responded" },
+  { when = "is:pr decision:changes_requested",                     then = "changes_requested" },
+  { when = "is:pr has:requested",                                  then = "review_requested" },
+  { when = "is:pr has:reviewed_by",                                then = "reviewed" },
+  { when = "is:pr",                                                then = "not_reviewed" },
   # … and the same for issues, down to
-  { when = "is:issue",                                       then = "new" },
+  { when = "is:issue",                                             then = "new" },
 ]
 ```
 
@@ -243,8 +276,9 @@ fields that rule reads hold:
 
 ```
 Changes Requested
-A reviewer asked for changes. No answer from the author yet.
-Rule 2: is:pr decision:changes_requested
+A reviewer asked for changes. The author has not both pushed and replied since, or
+addressed says partly or no.
+Rule 4: is:pr decision:changes_requested
 decision is changes_requested
 ```
 
@@ -282,7 +316,7 @@ shipped one changes only the keys it gives, so you keep the rest:
 ```toml
 [field.status]
 options = [
-  { id = "blocked", name = "Blocked", color = "red", key = 6, meaning = "A label says it waits." },
+  { id = "blocked", name = "Blocked", color = "red", key = 7, meaning = "A label says it waits." },
   { id = "reviewed", color = "teal" },
 ]
 
@@ -362,14 +396,18 @@ another field worked out by rules.
 ```
 $ gh-tui explain 105
 Pull request #105: Rewrite the build in a new build system
-status is Changes Requested, from rule 2.
+status is Changes Requested, from rule 4.
 
     no   { manual = true }
          nothing is set by hand
- 1  no   is:pr decision:changes_requested responded:yes → author_responded
+ 1  no   is:pr decision:changes_requested addressed:yes → review_addressed
+         addressed:yes fails: addressed has no value
+ 2  no   is:pr decision:changes_requested addressed:partly,no → changes_requested
+         addressed:partly,no fails: addressed has no value
+ 3  no   is:pr decision:changes_requested responded:yes → author_responded
          responded:yes fails: responded is no
- 2  yes  is:pr decision:changes_requested → changes_requested
- 3  no   is:pr has:requested → review_requested
+ 4  yes  is:pr decision:changes_requested → changes_requested
+ 5  no   is:pr has:requested → review_requested
          has:requested fails: requested has no value
  …
 ```
@@ -384,7 +422,7 @@ wrong. `status` ships with one:
 manual = { until = "change" }
 rules = [
   { manual = true },
-  { when = "is:pr decision:changes_requested responded:yes", then = "author_responded" },
+  { when = "is:pr decision:changes_requested addressed:yes", then = "review_addressed" },
   # …
 ]
 ```
@@ -408,20 +446,50 @@ rules = [
 ```
 $ gh-tui explain 105
 Pull request #105: Rewrite the build in a new build system
-status is Reviewed, set by hand. The rules give Changes Requested, from rule 2.
+status is Reviewed, set by hand. The rules give Changes Requested, from rule 4.
 
     yes  { manual = true } → reviewed
          set by NAME at 2026-12-14T10:00:00Z, until change
          why: The point about the cache was answered in the thread
- 1  no   is:pr decision:changes_requested responded:yes → author_responded
+ 1  no   is:pr decision:changes_requested addressed:yes → review_addressed
  …
 ```
 
 A status set by hand shows wherever the status does: the table, the tiles, the details,
 `gh-tui list`, `status:` in a filter, and the rules of other fields that read `status`, such
-as `stage`. The details say who set it and what the rules give.
+as `stage`. The table marks it with `✎` after the status, and with a yellow `✎` one that has
+ended. The details say who set it, when, until when, what the rules say and why:
+
+```
+Reviewed ✎
+Reviewed, with no changes requested and no review open.
+Set by hand by you 2 h ago, until the next push.
+The rules say Changes Requested.
+Why: The point about the cache was answered in the thread
+R makes a rule from it.
+Rule 4: is:pr decision:changes_requested
+```
 
 ## Setting a value
+
+### In the TUI
+
+`e` on a pull request or an issue, or on the part in focus in a unit of work, opens the
+values its fields can take in a popup: the options of `status` that fit that kind of item,
+with "Back to the rules", then the options of each field of yours with options, `yes` and
+`no`, or the steps of a scale, with "No value". The row it starts on is the status now, and
+each row says which field it sets and which value the rules give. Type to narrow them.
+
+- `Tab` changes how long the value lasts, and `Shift+Tab` goes back: any change, the next
+  push on a pull request, until the rules change on a field worked out by rules, or never.
+  The line under the values says when the value ends. A date is set with
+  `gh-tui set --until`, and `Tab` keeps one a value has.
+- `Enter` sets the value, as `gh-tui set` does, with the item's basis now and you as `by`.
+- "Back to the rules" clears a value set by hand, and so does picking what the rules give.
+- A text or number field, or tags, are set with `gh-tui set`.
+- A change to the status you make this way is read at once.
+
+### From the command line
 
 ```
 gh-tui list --json
@@ -469,6 +537,95 @@ It stays in the file either way.
 gh-tui reads no basis for a merged pull request, so there a value until `change` or `push`
 lasts.
 
+### From a script
+
+A program can do the setting by hand: read the items as JSON, decide, and set the value with
+who decided and why. `list --json` gives each item's `basis`, its `status`, the facts the
+rules read and the values set already, under `fields`:
+
+```
+gh-tui list --json --filter "is:pr status:author_responded" > responded.json
+# … read each pull request, and decide whether the answer deals with the request …
+gh-tui set 114 addressed=partly --basis a1b2c3d.1765706400 --by review-script \
+  --why "The point about the deadline has no reply"
+```
+
+- Pass the `basis` the JSON gave. If the item has changed since, a value until `change` ends
+  at once on a field of your own, and on the status `set` stops and says so, so a decision
+  made on an old state never sticks.
+- `--by` names the program, so the details and `fields` say who decided, and `--why` keeps
+  its reason, which the details print under the value.
+- `gh-tui set --filter QUERY` sets one value on many items at once.
+- An open TUI shows the value within a few seconds, and `addressed` changes the status
+  there at once.
+
+## From values set by hand to rules
+
+When you keep setting the same value for the same reason, that is a rule you have not
+written yet.
+
+### Make a rule from an item
+
+`R` on an item with a value set by hand, or on such a part in focus in a unit of work, opens
+a popup with the conditions true for it: the kind of item, the conditions of the rule that
+matched, ticked, then what the fields the rules read hold on it, its checks, labels, author
+and target, and the values of your fields.
+`Space` ticks or unticks one.
+
+Under them it lists the open items the rule would change, split into those with a value set
+by hand and the others, whose value the rule would decide for you. `Enter` adds the rule to
+your config file as an `extra` rule just above the rule that matched, with a comment that
+says where it came from, and leaves the rest of the file, its comments included, as it was:
+
+```toml
+# Made with R from #114 on 2026-12-08: you set Reviewed where the rules gave Author Responded.
+[[field.status.extra]]
+before = "author_responded"
+when = "is:pr decision:changes_requested responded:yes checks:passing"
+then = "reviewed"
+```
+
+When the rule that matched is an extra rule of yours, the new one goes in the file just ahead
+of it, and so just above it. Otherwise `before` names what the rule that matched gives, so the
+new rule goes before the first rule that gives it, which can be a rule above the one that
+matched. The popup says which place it takes, and the list of changes counts that in. When `[repo."OWNER/NAME".field.status]`
+replaces the status rules in the repository, the rule goes there. gh-tui reads the config
+again, and clears the values set by hand that the new rule now gives.
+
+### Suggest rules
+
+`gh-tui rules suggest` looks for rules in what you set by hand on `status`.
+`gh-tui rules suggest KEY` looks in another field worked out by rules that takes values set
+by hand. Each value set by hand keeps what the fields its
+rules read held when you set it, `seen`. For each change you made, from what the rules gave
+to what you set, it lists the conditions on those fields that held on the items you changed,
+with how many of the open items the rules give the same now they hold on. It builds a rule
+from the condition that held on all of yours and on the fewest of the others, and says which
+open items it would change now. It applies none of them.
+
+```
+$ gh-tui rules suggest
+1 value of status set by hand. These rules are only suggestions: gh-tui applies none of them.
+
+Changes Requested → Reviewed, on 1 pull request: #105
+  Rule 4 gave Changes Requested: is:pr decision:changes_requested
+  Condition                      yours    others
+  no:requested                  1 of 1    0 of 1
+  decision:changes_requested    1 of 1    1 of 1
+  …
+  A rule to try. It would change 1 open pull request now: #105
+
+    [[field.status.extra]]
+    before = "changes_requested"
+    when = 'is:pr decision:changes_requested no:requested -responded:yes'
+    then = "reviewed"
+```
+
+The rule goes before the first rule that gives what the rules gave, so it asks that the
+rules between fail, as `-responded:yes` does here. When nothing tells your items apart from
+the others, it says so: the reason takes reading, and a field of your own that rules read, as
+`addressed` is, says it better than a rule.
+
 ## In the records file
 
 The values are kept in the records file, `~/.local/share/gh-tui/OWNER/NAME.json`, in a
@@ -486,8 +643,8 @@ The values are kept in the records file, `~/.local/share/gh-tui/OWNER/NAME.json`
 long it lasts, and `why` the reason, if one was given. A value set by hand on a field worked
 out by rules also keeps `rules_said`, what the rules gave then, and `seen`, the values they
 read, with `null` for no value, such as
-`"seen": { "decision": "changes_requested", "requested": null, "responded": false }`. A later
-version can suggest rules from them. `gh-tui list --json` prints each item's map as
+`"seen": { "decision": "changes_requested", "requested": null, "responded": false }`.
+`gh-tui rules suggest` reads them. `gh-tui list --json` prints each item's map as
 `fields`.
 
 A value that no longer fits its field, because you took an option out, narrowed a scale or

@@ -10,7 +10,7 @@ use ratatui::widgets::{
 use super::tab::Id;
 use super::text::{fit, pad, spans_width, width};
 use super::{App, GUTTER, Hit, UNREAD, ago, theme};
-use crate::computed;
+use crate::computed::{self, HandState};
 use crate::fields::{Context, Field, Item, Kind, Registry, Type, Value};
 use crate::model::ReviewState;
 use crate::records::Records;
@@ -431,9 +431,10 @@ impl App {
         cx: &Context,
         most: usize,
     ) -> usize {
+        let drawn = spans_width(&self.cell(column, field, item, cx, most, false));
         match &field.ty {
-            Type::Select(_) => longest_option(field, item.kind(), &self.fields),
-            _ => spans_width(&self.cell(column, field, item, cx, most, false)),
+            Type::Select(_) => longest_option(field, item.kind(), &self.fields).max(drawn),
+            _ => drawn,
         }
     }
 
@@ -454,10 +455,18 @@ impl App {
         match (column.draw, value) {
             (Draw::Title, Value::Text(title)) => self.title_spans(&title, selected),
             (Draw::Status, Value::Select(id)) => {
-                vec![Span::styled(
+                let mut spans = vec![Span::styled(
                     option_name(field, &id),
                     self.status_color(&id),
-                )]
+                )];
+                let rules = field.computed();
+                let hand = rules.and_then(|rules| rules.hand(item, cx));
+                if rules.is_some_and(|rules| rules.by_hand(item, cx).is_some()) {
+                    spans.push(Span::styled(" ✎", p.subtext0));
+                } else if hand.is_some_and(|hand| hand.state == HandState::Ended) {
+                    spans.push(Span::styled(" ✎", p.yellow));
+                }
+                spans
             }
             (Draw::Notes, Value::Select(id)) => {
                 let (color, text) = match id.as_str() {

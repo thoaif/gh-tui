@@ -44,8 +44,8 @@ link), and before each frame. A merged pull request counts while it merged withi
 
 ## The part in focus
 
-The keys that act on one item, `n`, `a`, `o`, `y`, `p` and a plugin's, act on the part of
-the selected unit in focus. `u`, and opening the details, read or mark every open part of
+The keys that act on one item, `n`, `a`, `o`, `y`, `p`, `e`, `R` and a plugin's, act on the
+part of the selected unit in focus. `u`, and opening the details, read or mark every open part of
 the unit together, as the plan says. A unit read in a view stays there until you leave it,
 as a row read in the Inbox does (ADR 0009): reading it, or one of its parts, keeps its open
 parts unread to the view's filter.

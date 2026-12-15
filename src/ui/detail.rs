@@ -55,9 +55,14 @@ impl App {
         let open: PanelAction = ("o".into(), "open".into(), Action::Open);
         let copy: PanelAction = ("y".into(), "copy link".into(), Action::Copy);
         let preview: PanelAction = ("p".into(), "preview".into(), Action::Preview);
+        let mut by_hand: Vec<PanelAction> = vec![("e".into(), "edit".into(), Action::Edit)];
+        if self.item(id).is_some_and(|item| self.has_hand(item)) {
+            by_hand.push(("R".into(), "rule".into(), Action::MakeRule));
+        }
         match id.kind {
             ItemKind::Issue => {
                 let mut actions = vec![preview, note];
+                actions.extend(by_hand);
                 let fixes = self
                     .issue_row(id.number)
                     .is_some_and(|row| !row.issue.fixes.is_empty());
@@ -71,10 +76,14 @@ impl App {
             _ if self.merged.iter().any(|pr| pr.number == id.number) => vec![open, copy],
             _ => {
                 let mut actions = if in_unit {
-                    vec![preview, note, open, copy]
+                    vec![preview, note]
                 } else {
-                    vec![preview, open, copy, note]
+                    vec![preview, open.clone(), copy.clone(), note]
                 };
+                actions.extend(by_hand);
+                if in_unit {
+                    actions.extend([open, copy]);
+                }
                 for (i, (index, key)) in self.plugin_keys.iter().enumerate() {
                     let name = self.plugins[*index].plugin.name.clone();
                     actions.push((key.key.to_string(), name, Action::Plugin(i)));
@@ -215,6 +224,7 @@ impl App {
 
         lines.push(Line::default());
         lines.extend(self.status_lines(Item::Pr(row), width));
+        lines.extend(self.field_lines(Item::Pr(row), width));
         if let Some(asked) = changes_asked(row) {
             para(&mut lines, &asked, Style::new().fg(p.subtext0));
         }
@@ -304,7 +314,7 @@ impl App {
         let field = self.status_field();
         let cx = self.context(&self.records);
         let mut lines = Vec::new();
-        let mut para = |text: &str, style: Style| {
+        let para = |lines: &mut Vec<Line<'static>>, text: &str, style: Style| {
             let wrapped = wrap(text, width).into_iter();
             lines.extend(wrapped.map(|line| Line::styled(line, style)));
         };
@@ -314,32 +324,37 @@ impl App {
             (Some(id), _) => id,
             (None, Some((_, rule))) => rule.then.as_str(),
             (None, None) => {
-                para("No status: no rule matches.", Style::new().fg(p.overlay1));
+                let none = "No status: no rule matches.";
+                para(&mut lines, none, Style::new().fg(p.overlay1));
+                lines.extend(self.hand_lines(field, item, &cx, width));
                 return lines;
             }
         };
         let color = self.status_color(id);
-        para(field.name_of(id), Style::new().fg(color).bold());
+        let mut name = vec![Span::styled(
+            field.name_of(id).to_owned(),
+            Style::new().fg(color).bold(),
+        )];
+        if by_hand.is_some() {
+            name.push(Span::styled(" ✎", p.subtext0));
+        }
+        lines.push(Line::from(fit(name, width)));
         if let Some(meaning) = field
             .option(id)
             .and_then(|option| option.meaning.as_deref())
         {
-            para(meaning, Style::new().fg(p.text));
+            para(&mut lines, meaning, Style::new().fg(p.text));
         }
-        if let Some(kept) = by_hand {
-            let rules = rule.map_or("nothing", |(_, rule)| field.name_of(&rule.then));
-            let text = format!("Set by hand by {}. The rules give {rules}.", kept.by);
-            para(&text, Style::new().fg(p.subtext0));
-        }
+        lines.extend(self.hand_lines(field, item, &cx, width));
         let Some((place, rule)) = rule else {
             return lines;
         };
         let from = rule.from.as_ref().map(|from| format!(", {from}"));
         let rule_text = format!("Rule {place}{}: {}", from.unwrap_or_default(), rule.when);
-        para(&rule_text, Style::new().fg(p.overlay1));
+        para(&mut lines, &rule_text, Style::new().fg(p.overlay1));
         let values = rule.values(item, &cx);
         if !values.is_empty() {
-            para(&values.join(", "), Style::new().fg(p.subtext0));
+            para(&mut lines, &values.join(", "), Style::new().fg(p.subtext0));
         }
         lines
     }

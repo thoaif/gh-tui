@@ -1329,6 +1329,7 @@ mod tests {
                 "review_requested",
                 "changes_requested",
                 "author_responded",
+                "review_addressed",
                 "reviewed",
                 "new",
                 "assigned",

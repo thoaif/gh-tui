@@ -50,11 +50,12 @@ A plugin that cannot be loaded is left out, and why is shown in red under the ta
 
 A key that gh-tui uses in a view of pull requests, or that an earlier plugin has, is left
 out, with a message. A later gh-tui can take a key for itself, as it took `u` to mark a pull
-request read or unread, `v` and `s` for views and sorting, and `[` and `]` for the parts of a
-unit of work: a plugin that had the key loses it in the same way. Plugins act on pull
-requests, so their keys and columns are not in a view of issues only. In a view of units of
-work, their keys act on the pull request in focus, and a unit has no mark of theirs. A view
-shows the plugins' columns where its `columns` has `"plugin.*"`, as Waiting does in
+request read or unread, `v` and `s` for views and sorting, `[` and `]` for the parts of a
+unit of work, and `e` and `R` to set a value by hand and make a rule from it: a plugin that
+had the key loses it in the same way. Plugins act on pull requests, so their keys and columns
+are not in a view of issues only. In a view of units of work, their keys act on the pull
+request in focus, and a unit has no mark of theirs. A view shows the plugins' columns where
+its `columns` has `"plugin.*"`, as Waiting does in
 [`docs/examples/config.toml`](examples/config.toml). Unknown fields are an error, so that a
 misspelt one is not quietly ignored.
 

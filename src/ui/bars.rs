@@ -533,13 +533,38 @@ impl App {
             .first()
             .map(|tile| tile.field.to_lowercase())
             .unwrap_or_default();
-        let (hints, tail): (Vec<Hint>, Vec<Hint>) = if self.picker.is_some() {
+        let setting = self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| matches!(picker.purpose, super::picker::Purpose::Fields { .. }));
+        let (hints, tail): (Vec<Hint>, Vec<Hint>) = if setting {
+            (
+                vec![
+                    ("type", "to search", None),
+                    ("↑/↓", "move", None),
+                    ("tab", "until", None),
+                    ("enter", "set", None),
+                    ("esc", "cancel", None),
+                ],
+                Vec::new(),
+            )
+        } else if self.picker.is_some() {
             (
                 vec![
                     ("type", "to search", None),
                     ("↑/↓", "move", None),
                     ("enter", "pick", None),
                     ("esc", "cancel", None),
+                ],
+                Vec::new(),
+            )
+        } else if self.rule.is_some() {
+            (
+                vec![
+                    ("↑/↓", "move", None),
+                    ("space", "tick", None),
+                    ("enter", "save", None),
+                    ("esc", "drop", None),
                 ],
                 Vec::new(),
             )
@@ -568,6 +593,7 @@ impl App {
                 enter,
                 ("p", "preview", Some(Action::Preview)),
                 ("n", "note", Some(Action::Note)),
+                ("e", "edit", Some(Action::Edit)),
                 ("a", "assign", Some(Action::Assign)),
                 ("u", mark, Some(Action::ToggleRead)),
             ];
@@ -763,6 +789,8 @@ impl App {
             ("o", "Open in the browser"),
             ("y", "Copy the link"),
             ("n", "Note"),
+            ("e", "Set the status or a field by hand"),
+            ("R", "Make a rule from a value by hand"),
             ("a", "Assign yourself, after a yes"),
             ("u", "Mark read, or unread again"),
         ] {
