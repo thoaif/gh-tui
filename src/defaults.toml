@@ -106,9 +106,7 @@ rules = [
   { when = "is:issue",                                       then = "new" },
 ]
 
-# Where a unit of work is in the workflow. `pr.` reaches its open pull requests and
-# `merged.` those merged within keep_done, so the rules after the first read open ones only.
-# No rule gives `addressed` yet: it waits for a Review Addressed status.
+# Where a unit of work is in the workflow.
 [field.stage]
 on = "unit"
 options = [

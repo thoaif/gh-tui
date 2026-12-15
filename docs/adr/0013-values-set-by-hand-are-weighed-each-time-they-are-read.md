@@ -57,6 +57,12 @@ it, since whether a value set by hand is in force depends on the rules.
 `stage` reads `issue.started` and `pr.status`, which rules may read since 0012. A unit
 keeps no values of its own, so `manual` and fields you set cannot be on units.
 
+A unit takes its stage from its open pull requests when it has any. After the first rule,
+the rules of `stage` read pull requests through `pr.`, which reaches only open ones, and
+`has:merged` comes after `has:pr`. So a unit with one merged and one open pull request
+takes the stage of the open one. Merged work counts only when no pull request is open:
+with its issue still open the unit is `started`, and with nothing open it is `done`.
+
 A field worked out by rules can give people: `type = "people"`, and each rule's `then`
 names the people field it copies. With a prefix it copies from each part of that kind, each
 person once. `stage` and `next` ship that way, with `is:unit` for the last rule of `stage`,
