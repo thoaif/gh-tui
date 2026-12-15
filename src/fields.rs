@@ -126,7 +126,6 @@ impl Value {
         }
     }
 
-    /// The value as JSON, as the inbox keeps it.
     pub fn json(&self) -> serde_json::Value {
         match self {
             Self::Text(text) | Self::Select(text) => text.as_str().into(),
@@ -236,7 +235,6 @@ impl Field {
         }
     }
 
-    /// The options and rules of a field that rules work out.
     pub fn computed(&self) -> Option<&computed::Field> {
         match &self.source {
             Source::Computed(field) => Some(field),
@@ -333,7 +331,6 @@ impl Registry {
                 Some(_) => continue,
                 None => self.fields.push(new),
             }
-            // `was` holds a status from before, so it has the options of the status.
             if field.key == "status"
                 && let Some(was) = self.fields.iter_mut().find(|other| other.key == "was")
             {

@@ -50,7 +50,6 @@ pub(super) enum Temp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Paint {
-    /// The color an option names.
     Named(&'static str),
     Yellow,
     /// The place of an option of a select field of your own, for a color in turn.
@@ -209,7 +208,6 @@ pub(super) struct Keys {
 }
 
 impl Keys {
-    /// A view of pull requests with the tiles of the shipped statuses.
     pub const PULL_REQUESTS: Self = Self {
         prs: true,
         issues: false,
@@ -282,8 +280,6 @@ fn tiles(keys: &[String], registry: &Registry, prs: bool, issues: bool) -> Vec<T
     tiles
 }
 
-/// One tile of a select field: the options it counts, its name, its short name and its
-/// color, and the number key its options give it.
 struct Found<'f> {
     ids: Vec<&'f str>,
     name: String,

@@ -39,7 +39,6 @@ fn both_pages_are_read() {
     );
 }
 
-/// The status the shipped rules give `item`, with nothing in the records file.
 fn status(item: Item) -> String {
     let records = Records::default();
     let cx = Context {

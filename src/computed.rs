@@ -170,9 +170,7 @@ impl Field {
         Some(&rule.then)
     }
 
-    /// The rule that gives `item` its value, and its place, from 1. A merged pull request
-    /// has none: GitHub gives few of its fields, so a rule about open ones would give it a
-    /// value that does not hold, such as `not_reviewed`.
+    /// The rule that gives `item` its value, and its place, from 1.
     pub fn rule(&self, item: Item, cx: &Context) -> Option<(usize, &Compiled)> {
         if self.only.is_some_and(|only| only != item.kind()) || matches!(item, Item::Merged(_)) {
             return None;
@@ -194,7 +192,6 @@ impl Field {
         choice.map_or(id, |choice| choice.name.as_str())
     }
 
-    /// True when a rule can give the option `id` to an item of `kind`.
     pub fn gives(&self, id: &str, kind: Kind) -> bool {
         self.only.is_none_or(|only| only == kind)
             && self
@@ -329,7 +326,6 @@ impl Computed {
         &self.problems
     }
 
-    /// True when a rule names `@me`, so that working out the fields needs the viewer.
     pub fn names_me(&self) -> bool {
         let mut rules = self.fields.iter().flat_map(|field| &field.rules);
         rules.any(|rule| rule.query.names_me())
@@ -863,7 +859,6 @@ mod tests {
         prs.chain(issues).collect()
     }
 
-    /// Each status that `config` changes from the shipped rules', as `pr 102: from → to`.
     fn changed(config: &Config, repo: &str) -> Vec<String> {
         let before = statuses(&Config::default(), repo);
         let after = statuses(config, repo);

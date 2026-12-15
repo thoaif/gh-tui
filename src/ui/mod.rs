@@ -208,8 +208,6 @@ struct Toast {
     until: Instant,
 }
 
-/// A value that a read of GitHub changed: the item's number, the field's key, and the value
-/// before and after, as the inbox keeps them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Moved {
     number: u64,
@@ -288,7 +286,6 @@ pub struct App {
     last_tag: u64,
     help_open: bool,
     toast: Option<Toast>,
-    /// The fields whose change makes an item unread.
     unread_fields: Vec<String>,
     /// Opening the details or the preview reads the item it shows.
     read_on_open: bool,
@@ -486,8 +483,6 @@ impl App {
         changes
     }
 
-    /// The values of the fields that make an item unread, on each pull request or on each
-    /// issue.
     fn watched(&self, kind: ItemKind) -> Vec<(u64, Seen)> {
         let cx = self.context(&self.records);
         let seen = |item: Item| {
@@ -505,8 +500,6 @@ impl App {
         }
     }
 
-    /// The values of the fields that make an item unread, on the pull request or the issue
-    /// `number`, and its kind.
     fn watched_one(&self, number: u64) -> Option<(Kind, Seen)> {
         let (kind, item) = match self.row(number) {
             Some(row) => (Kind::Pr, Item::Pr(row)),

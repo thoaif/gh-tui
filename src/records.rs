@@ -18,7 +18,6 @@ use crate::model::{Issue, Pr};
 
 const ISSUE_BASIS: &str = "issue.";
 
-/// The key of the status in [`InboxItem::seen`] and [`InboxItem::was`].
 pub const STATUS: &str = "status";
 
 /// The values of the fields that make an item unread, by key, as JSON: `null` for no value.
@@ -100,11 +99,9 @@ pub struct InboxItem {
     pub was: Seen,
 }
 
-/// A value that a read of GitHub found changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub number: u64,
-    /// The key of the field.
     pub key: String,
     pub from: serde_json::Value,
     pub to: serde_json::Value,
@@ -254,8 +251,6 @@ impl Records {
                 })
                 .collect();
             if !moved.is_empty() {
-                // An item that was read keeps what you read. One that was unread already
-                // keeps what you read before that.
                 if item.read.is_some() {
                     item.was = item.seen.clone();
                 }
