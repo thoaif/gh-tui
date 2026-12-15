@@ -458,6 +458,8 @@ mod tests {
             basis: crate::records::basis(&row.pr),
             until: "change".into(),
             why: None,
+            rules_said: None,
+            seen: Default::default(),
         };
         records.set_field(1, "addressed", Some(addressed("yes")));
         assert_eq!(

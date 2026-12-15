@@ -71,13 +71,16 @@ impl Fixtures {
             false,
         );
         let stored = stored::fields(&Config::default(), "acme/rocket").unwrap();
+        let rules = Config::default().rules("acme/rocket");
         Self {
             units,
             prs: units::rows(&snapshot, &RepoRules::default()),
             issues: rules::issue_rows(&issues, now(), 30),
             merged: all_merged,
             viewer: snapshot.viewer,
-            registry: Registry::new([]).with_stored(&stored),
+            registry: Registry::new([])
+                .with_stored(&stored)
+                .with_computed(rules.computed.fields()),
         }
     }
 
@@ -366,6 +369,8 @@ fn started_is_set_on_the_issue_by_hand() {
         basis: String::new(),
         until: "never".into(),
         why: None,
+        rules_said: None,
+        seen: BTreeMap::new(),
     };
     let mut records = Records::default();
     records.set_field(81, "started", Some(kept(true)));
@@ -422,4 +427,149 @@ fn a_view_of_units_passes_the_check_of_the_config() {
     )
     .unwrap();
     views::check(&config).unwrap_or_else(|e| panic!("{e:?}"));
+}
+
+#[test]
+fn stage_and_next_follow_a_unit_through_the_workflow() {
+    // #92 merged into main and closes #63, which stays open. Work on #72 started.
+    let fixtures = Fixtures::with(&[], &[merged(92, "ann", "main", &[63])], &[]);
+    let mut records = Records::default();
+    let started = FieldValue {
+        v: true.into(),
+        by: "me".into(),
+        at: now(),
+        basis: String::new(),
+        until: "never".into(),
+        why: None,
+        rules_said: None,
+        seen: BTreeMap::new(),
+    };
+    records.set_field(72, "started", Some(started));
+    let passing = |query| fixtures.passing_with(query, &records);
+    assert_eq!(passing("stage:new"), [78, 85, 90, 99, 100, 115]);
+    assert_eq!(passing("stage:assigned"), [81, 116]);
+    assert_eq!(
+        passing("stage:started"),
+        [63, 72, 97],
+        "a merge with the issue open, started by hand, and a draft"
+    );
+    assert_eq!(passing("stage:pr_open"), [88, 95, 101, 109, 110, 111]);
+    assert_eq!(passing("stage:reviewed"), [93, 103, 104, 105, 106, 112]);
+    assert_eq!(passing("stage:addressed"), [0; 0], "no rule gives it yet");
+    assert_eq!(passing("stage:approved"), [107]);
+    assert_eq!(passing("stage:done"), [87, 89, 98]);
+    assert_eq!(passing("has:stage").len(), 27, "every unit has one");
+
+    let parts = fixtures.parts();
+    let cx = fixtures.context(&records);
+    let next = fixtures.registry.get("next").unwrap();
+    let next = |key: u64| {
+        let unit = parts.iter().find(|parts| parts.unit.key() == key).unwrap();
+        match next.value(Item::Unit(unit), &cx) {
+            Some(Value::People(logins)) => logins,
+            None => Vec::new(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let cases: [(u64, &[&str], &str); 11] = [
+        (81, &["ann"], "assigned: the issue's assignees"),
+        (72, &[], "started, and nobody is assigned"),
+        (
+            95,
+            &["ann", "flight-software"],
+            "PR open: those asked to review #102",
+        ),
+        (88, &["cy"], "PR open, nobody asked: #108's author"),
+        (
+            93,
+            &["cy"],
+            "the author of #114 responded: whoever asked for changes",
+        ),
+        (
+            104,
+            &["bob"],
+            "the author of #104 responded: whoever asked for changes",
+        ),
+        (105, &["eli"], "changes asked: #105's author"),
+        (106, &["bob"], "reviewed: #106's author"),
+        (107, &["cy"], "approved: #107's author"),
+        (87, &[], "done"),
+        (78, &[], "new"),
+    ];
+    for (key, people, why) in cases {
+        assert_eq!(next(key), people, "#{key}: {why}");
+    }
+    assert_eq!(passing("next:@me"), [81, 95, 101, 112], "ann's move");
+}
+
+#[test]
+fn stage_reads_started_from_the_records_file() {
+    let fixtures = Fixtures::new();
+    let started = |until: &str| FieldValue {
+        v: true.into(),
+        by: "me".into(),
+        at: now(),
+        basis: "issue.0".into(),
+        until: until.into(),
+        why: None,
+        rules_said: None,
+        seen: BTreeMap::new(),
+    };
+    let mut records = Records::default();
+    records.set_field(72, "started", Some(started("change")));
+    assert_eq!(
+        fixtures.passing_with("stage:new number:72", &records),
+        [72],
+        "#72 has comments since, so a value until change has ended"
+    );
+    records.set_field(72, "started", Some(started("never")));
+    let parts = fixtures.parts();
+    let unit = parts.iter().find(|parts| parts.unit.key() == 72).unwrap();
+    let rules = Config::default().rules("acme/rocket");
+    let explained = rules
+        .computed
+        .explain("stage", Item::Unit(unit), &fixtures.context(&records))
+        .unwrap();
+    assert!(
+        explained.contains("stage is Started, from rule 7.\n"),
+        "{explained}"
+    );
+    assert!(
+        explained.contains("\n7  yes  issue.started:yes → started\n"),
+        "{explained}"
+    );
+}
+
+#[test]
+fn stage_reads_a_status_set_by_hand_on_a_pull_request() {
+    let fixtures = Fixtures::new();
+    let row = fixtures
+        .prs
+        .iter()
+        .find(|row| row.pr.number == 102)
+        .unwrap();
+    let mut records = Records::default();
+    assert_eq!(
+        fixtures.passing_with("stage:pr_open number:95", &records),
+        [95]
+    );
+    let value = FieldValue {
+        v: "changes_requested".into(),
+        by: "me".into(),
+        at: now(),
+        basis: gh_tui::records::basis(&row.pr),
+        until: "change".into(),
+        why: None,
+        rules_said: Some("review_requested".into()),
+        seen: BTreeMap::new(),
+    };
+    records.set_field(102, "status", Some(value));
+    let passing = |query| fixtures.passing_with(query, &records);
+    assert_eq!(passing("pr.status:changes_requested number:95"), [95]);
+    assert_eq!(
+        passing("stage:reviewed number:95"),
+        [95],
+        "#102 is reviewed"
+    );
+    assert_eq!(passing("next:bob number:95"), [95], "the author's move");
 }

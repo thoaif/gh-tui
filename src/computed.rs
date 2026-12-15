@@ -1,11 +1,14 @@
 //! Fields worked out by rules. Such a field has options and an ordered list of rules, each a
 //! filter and the option it gives, and the first rule that matches gives the value.
-//! `defaults.toml` ships the rules of `status`. In the config, `[field.KEY]` adds rules to
-//! them with `extra`, replaces them with `rules`, or defines a field of your own, and
-//! `[repo."OWNER/NAME".field.KEY]` does the same in one repository.
+//! `defaults.toml` ships the rules of `status`, `stage` and `next`. In the config,
+//! `[field.KEY]` adds rules to them with `extra`, replaces them with `rules`, or defines a
+//! field of your own, and `[repo."OWNER/NAME".field.KEY]` does the same in one repository. A
+//! field with a `manual` setting also takes a value set by hand, which wins over the rules
+//! after its `{ manual = true }` step until its `until` passes.
 //! `docs/adr/0010-broken-rules-give-way-to-the-shipped-ones.md` says what happens when they
-//! are broken, and `docs/adr/0012-the-status-is-a-field-read-in-context.md` what rules
-//! read.
+//! are broken, `docs/adr/0012-the-status-is-a-field-read-in-context.md` what rules read,
+//! and `docs/adr/0013-values-set-by-hand-are-weighed-each-time-they-are-read.md` how a value
+//! set by hand stands.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -15,9 +18,10 @@ use std::sync::{Arc, LazyLock};
 use serde::Deserialize;
 
 use crate::config::Config;
-use crate::fields::{self, Choice, Context, Item, Kind, Registry, Value};
-use crate::filter::{self, Filter, Query, Test};
-use crate::stored::{self, FieldConfig, OptionConfig};
+use crate::fields::{self, Choice, Context, Item, Kind, Part, Registry, Type, Value};
+use crate::filter::{self, Filter, Key, Query, Test};
+use crate::records::FieldValue;
+use crate::stored::{self, FieldConfig, OptionConfig, TypeName, Until};
 
 const DEFAULTS: &str = include_str!("defaults.toml");
 
@@ -48,6 +52,51 @@ pub struct Rule {
     pub then: String,
 }
 
+/// One entry of a field's `rules`: a rule, or `{ manual = true }`, the place of a value set
+/// by hand among them.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "StepTable")]
+pub enum Step {
+    Rule(Rule),
+    Manual,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepTable {
+    when: Option<String>,
+    then: Option<String>,
+    manual: Option<bool>,
+}
+
+impl TryFrom<StepTable> for Step {
+    type Error = String;
+
+    fn try_from(table: StepTable) -> Result<Self, String> {
+        match table {
+            StepTable {
+                manual: Some(true),
+                when: None,
+                then: None,
+            } => Ok(Self::Manual),
+            StepTable {
+                manual: Some(true), ..
+            } => Err("{ manual = true } is a step of its own, with no `when` or `then`".into()),
+            StepTable {
+                manual: Some(false),
+                ..
+            } => Err("`manual = false` is no step: leave it out".into()),
+            StepTable {
+                when: Some(when),
+                then: Some(then),
+                manual: None,
+            } => Ok(Self::Rule(Rule { when, then })),
+            StepTable { when: None, .. } => Err("missing field `when`".into()),
+            StepTable { then: None, .. } => Err("missing field `then`".into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Extra {
@@ -64,6 +113,41 @@ pub struct Field {
     pub choices: Vec<Choice>,
     pub only: Option<Kind>,
     pub rules: Vec<Compiled>,
+    /// How a value set by hand joins the rules, or `None` when it cannot be set by hand.
+    pub manual: Option<Manual>,
+    /// Each rule copies people from the field its `then` names, instead of giving an option.
+    pub people: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Manual {
+    /// How many rules go before the step. They win even over a value set by hand.
+    pub after: usize,
+    /// How long a value set by hand lasts, unless `gh-tui set --until` says otherwise.
+    pub until: Until,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Hand<'a> {
+    pub kept: &'a FieldValue,
+    pub state: HandState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandState {
+    /// It wins over the rules after the `{ manual = true }` step.
+    Live,
+    /// Its `until` has passed. It stops winning and stays in the records file.
+    Ended,
+    /// The rules give it too, so it tells nothing.
+    Retired,
+}
+
+enum Winner<'f> {
+    /// The rule at this place, from 0.
+    Rule(usize),
+    /// A value set by hand, the id of one of the options.
+    Hand(&'f str),
 }
 
 #[derive(Debug)]
@@ -75,6 +159,9 @@ pub struct Compiled {
     pub from: Option<String>,
     query: Query,
     terms: Vec<Term>,
+    /// For a rule of a people field: the field it copies, and the kind of part it reads it
+    /// on, as in `pr.author`.
+    copies: Option<(Option<Part>, fields::Field)>,
 }
 
 /// One condition of a `when`, as spaces split them.
@@ -141,18 +228,53 @@ pub fn check(key: &str, table: &FieldConfig) -> Result<(), String> {
         ("min", table.min.is_some()),
         ("max", table.max.is_some()),
         ("until", table.until.is_some()),
+        ("manual", table.manual.is_some()),
     ];
-    let takes = |name: &str| matches!(name, "on" | "name" | "description" | "options");
+    let ships = ships(key);
+    let takes = |name: &str| {
+        matches!(name, "on" | "name" | "description" | "options")
+            || (!ships && matches!(name, "type" | "manual"))
+    };
     if let Some((name, _)) = set.iter().find(|&&(name, set)| set && !takes(name)) {
-        return Err(format!(
-            "`{name}` is for a field you set, and rules work out this one"
-        ));
+        return Err(if *name == "manual" {
+            format!("`manual`: {key} keeps the `manual` gh-tui ships")
+        } else {
+            format!("`{name}` is for a field you set, and rules work out this one")
+        });
     }
     if let Some(shipped) = SHIPPED_TABLES.get(key) {
         return stored::choices(&over(shipped, table).options).map(drop);
     }
     stored::check_key(key)?;
-    if table.options.is_empty() {
+    let people = match table.ty {
+        None => false,
+        Some(TypeName::People) => true,
+        Some(_) => {
+            return Err(
+                "rules give one of the field's `options`, or people with `type = \"people\"`"
+                    .into(),
+            );
+        }
+    };
+    let on = table.on.map(stored::On::kind);
+    if let Some(manual) = table.manual {
+        if people || on == Some(Kind::Unit) {
+            let why = if people {
+                "a value set by hand is one of the options, and a people field has none"
+            } else {
+                "a unit keeps no values of its own"
+            };
+            return Err(format!("`manual`: {why}"));
+        }
+        let until = manual.until.unwrap_or(Until::Change);
+        until
+            .check(on, true)
+            .map_err(|e| format!("`manual`: {e}"))?;
+    }
+    if people && !table.options.is_empty() {
+        return Err("a people field has no `options`: each rule's `then` names a field".into());
+    }
+    if !people && table.options.is_empty() {
         return Err("a field worked out by rules needs `options`, the values they give".into());
     }
     if table.rules.is_none() {
@@ -165,9 +287,90 @@ pub fn check(key: &str, table: &FieldConfig) -> Result<(), String> {
 }
 
 impl Field {
+    /// The id of the option `item` has: a value set by hand that wins, or else the `then` of
+    /// the first rule that matches, which for a people field names the field it copies.
     pub fn value(&self, item: Item, cx: &Context) -> Option<&str> {
-        let (_, rule) = self.rule(item, cx)?;
-        Some(&rule.then)
+        match self.winner(item, cx)? {
+            Winner::Rule(at) => Some(&self.rules[at].then),
+            Winner::Hand(id) => Some(id),
+        }
+    }
+
+    pub fn read(&self, item: Item, cx: &Context) -> Option<Value> {
+        match self.winner(item, cx)? {
+            Winner::Hand(id) => Some(Value::Select(id.to_owned())),
+            Winner::Rule(at) => match &self.rules[at].copies {
+                Some((part, field)) => copy(*part, field, item, cx),
+                None => Some(Value::Select(self.rules[at].then.clone())),
+            },
+        }
+    }
+
+    pub fn ty(&self) -> Type {
+        if self.people {
+            Type::People
+        } else {
+            Type::Select(self.choices.clone())
+        }
+    }
+
+    pub fn rules_say(&self, item: Item, cx: &Context) -> Option<&str> {
+        self.rule(item, cx).map(|(_, rule)| rule.then.as_str())
+    }
+
+    /// The value set by hand on `item`, and how it stands. `None` when there is none, or
+    /// when it is not an option an item of its kind can have.
+    pub fn hand<'c>(&self, item: Item, cx: &Context<'c>) -> Option<Hand<'c>> {
+        self.hand_against(item, cx, self.first(item, cx))
+    }
+
+    /// The value set by hand that gives `item` its value now, when one does.
+    pub fn by_hand<'c>(&self, item: Item, cx: &Context<'c>) -> Option<&'c FieldValue> {
+        self.winning(item, cx, self.first(item, cx))
+    }
+
+    /// The values the rules that can match `item` read on it, by field, as `gh-tui set` keeps
+    /// them with a value set by hand: `null` for no value. Fields of the other kind of item
+    /// are left out.
+    pub fn seen(&self, item: Item, cx: &Context) -> BTreeMap<String, serde_json::Value> {
+        let rules = self.rules.iter();
+        let rules = rules.filter(|rule| rule.query.can_match(item.kind()));
+        let reads = rules.flat_map(|rule| &rule.terms);
+        let reads = reads.flat_map(|term| &term.reads);
+        let on = reads.filter(|read| read.only.is_none_or(|only| only == item.kind()));
+        let values = on.map(|read| {
+            let value = read.value(item, cx);
+            (
+                read.key.clone(),
+                value.as_ref().map_or(serde_json::Value::Null, json),
+            )
+        });
+        values.collect()
+    }
+
+    /// `value`, set by hand on `item`, with what the rules give the item now and the values
+    /// they read. An error when its option is not one an item of that kind can have: one
+    /// that a rule able to match such an item gives, or that no rule gives.
+    pub fn set_by_hand(
+        &self,
+        item: Item,
+        cx: &Context,
+        mut value: FieldValue,
+    ) -> Result<FieldValue, String> {
+        let id = value.v.as_str().unwrap_or_default();
+        if !self.fits(id, item.kind()) {
+            let ids = self.choices.iter().map(|choice| choice.id.as_str());
+            let fit: Vec<&str> = ids.filter(|id| self.fits(id, item.kind())).collect();
+            return Err(format!(
+                "`{id}` is not an option of `{}` on {}: {}",
+                self.key,
+                article(noun(item.kind())),
+                fit.join(", ")
+            ));
+        }
+        value.rules_said = self.rules_say(item, cx).map(str::to_owned);
+        value.seen = self.seen(item, cx);
+        Ok(value)
     }
 
     /// The rule that gives `item` its value, and its place, from 1.
@@ -198,6 +401,70 @@ impl Field {
                 .rules
                 .iter()
                 .any(|rule| rule.then == id && rule.query.can_match(kind))
+    }
+
+    /// The place, from 0, of the rule that gives `item` its value.
+    fn first(&self, item: Item, cx: &Context) -> Option<usize> {
+        self.rule(item, cx).map(|(at, _)| at - 1)
+    }
+
+    fn winner(&self, item: Item, cx: &Context) -> Option<Winner<'_>> {
+        let first = self.first(item, cx);
+        if let Some(kept) = self.winning(item, cx, first) {
+            let id = kept.v.as_str()?;
+            let choice = self.choices.iter().find(|choice| choice.id == id)?;
+            return Some(Winner::Hand(&choice.id));
+        }
+        first.map(Winner::Rule)
+    }
+
+    fn winning<'c>(
+        &self,
+        item: Item,
+        cx: &Context<'c>,
+        first: Option<usize>,
+    ) -> Option<&'c FieldValue> {
+        let manual = self.manual.as_ref()?;
+        if first.is_some_and(|at| at < manual.after) {
+            return None;
+        }
+        let hand = self.hand_against(item, cx, first)?;
+        (hand.state == HandState::Live).then_some(hand.kept)
+    }
+
+    fn hand_against<'c>(
+        &self,
+        item: Item,
+        cx: &Context<'c>,
+        first: Option<usize>,
+    ) -> Option<Hand<'c>> {
+        self.manual.as_ref()?;
+        if self.only.is_some_and(|only| only != item.kind()) {
+            return None;
+        }
+        let number = match item {
+            Item::Pr(row) => row.pr.number,
+            Item::Issue(row) => row.issue.number,
+            Item::Unit(_) | Item::Merged(_) => return None,
+        };
+        let kept = cx.records.field(number, &self.key)?;
+        let id = kept.v.as_str().filter(|id| self.fits(id, item.kind()))?;
+        let rules = first.map(|at| self.rules[at].then.as_str());
+        let state = if rules == Some(id) {
+            HandState::Retired
+        } else if stored::ended(kept, item, cx.now, rules) {
+            HandState::Ended
+        } else {
+            HandState::Live
+        };
+        Some(Hand { kept, state })
+    }
+
+    /// Whether a value set by hand can be the option `id` on an item of `kind`: a rule able
+    /// to match such an item gives it, or no rule gives it.
+    fn fits(&self, id: &str, kind: Kind) -> bool {
+        self.choices.iter().any(|choice| choice.id == id)
+            && (self.gives(id, kind) || !self.rules.iter().any(|rule| rule.then == id))
     }
 }
 
@@ -350,16 +617,67 @@ impl Computed {
             lines.push(format!("{} is on {}s only.", field.key, noun(only)));
             return Some(lines.join("\n") + "\n");
         }
-        lines.push(match field.rule(item, cx) {
-            Some((at, rule)) => format!(
-                "{} is {}, from rule {at}.\n",
-                field.key,
-                field.name_of(&rule.then),
-            ),
-            None => format!("{} has no value: no rule matches.\n", field.key),
-        });
+        let first = field.first(item, cx);
+        let key = &field.key;
+        lines.push(
+            match (field.winner(item, cx), field.read(item, cx), first) {
+                (Some(Winner::Hand(id)), _, Some(at)) => format!(
+                    "{key} is {}, set by hand. The rules give {}, from rule {}.\n",
+                    field.name_of(id),
+                    field.name_of(&field.rules[at].then),
+                    at + 1
+                ),
+                (Some(Winner::Hand(id)), _, None) => format!(
+                    "{key} is {}, set by hand. No rule matches.\n",
+                    field.name_of(id)
+                ),
+                (_, Some(value), Some(at)) => {
+                    let value = match &value {
+                        Value::Select(id) => field.name_of(id).to_owned(),
+                        value => shown(value),
+                    };
+                    format!("{key} is {value}, from rule {}.\n", at + 1)
+                }
+                (_, None, Some(at)) => format!(
+                    "{key} has no value: rule {} matches, and {} has none.\n",
+                    at + 1,
+                    field.rules[at].then
+                ),
+                (_, _, None) => format!("{key} has no value: no rule matches.\n"),
+            },
+        );
         let width = field.rules.len().to_string().len();
+        let hand = |lines: &mut Vec<String>| {
+            let Some(hand) = field.hand_against(item, cx, first) else {
+                lines.push(format!("{:width$}  no   {{ manual = true }}", ""));
+                lines.push(format!("{:width$}       nothing is set by hand", ""));
+                return;
+            };
+            let kept = hand.kept;
+            let live = hand.state == HandState::Live;
+            lines.push(format!(
+                "{:width$}  {:<3}  {{ manual = true }} → {}",
+                "",
+                if live { "yes" } else { "no" },
+                kept.v.as_str().unwrap_or_default()
+            ));
+            let state = match hand.state {
+                HandState::Live => "",
+                HandState::Ended => ", which has passed",
+                HandState::Retired => ". The rules give it too, so it is retired",
+            };
+            lines.push(format!(
+                "{:width$}       set by {} at {}, until {}{state}",
+                "", kept.by, kept.at, kept.until
+            ));
+            if let Some(why) = &kept.why {
+                lines.push(format!("{:width$}       why: {why}", ""));
+            }
+        };
         for (at, rule) in field.rules.iter().enumerate() {
+            if field.manual.is_some_and(|manual| manual.after == at) {
+                hand(&mut lines);
+            }
             let failed = rule.terms.iter().find(|term| !term.query.matches(item, cx));
             let matched = if failed.is_some() { "no" } else { "yes" };
             let from = rule.from.as_ref().map(|from| format!("   ({from})"));
@@ -374,6 +692,12 @@ impl Computed {
                 let why = term.why(item, cx);
                 lines.push(format!("{:width$}       {} fails: {why}", "", term.text));
             }
+        }
+        if field
+            .manual
+            .is_some_and(|manual| manual.after == field.rules.len())
+        {
+            hand(&mut lines);
         }
         Some(lines.join("\n") + "\n")
     }
@@ -430,10 +754,12 @@ struct Plan {
     /// From the config, rather than the shipped rules alone.
     written: bool,
     reads: BTreeSet<String>,
+    manual: Option<Until>,
+    people: bool,
 }
 
 struct Planned {
-    rule: Rule,
+    step: Step,
     from: Option<String>,
     place: String,
 }
@@ -472,6 +798,10 @@ fn shell(key: &str, table: &FieldConfig) -> Plan {
         rules: Vec::new(),
         written: false,
         reads: BTreeSet::new(),
+        manual: table
+            .manual
+            .map(|manual| manual.until.unwrap_or(Until::Change)),
+        people: table.ty == Some(TypeName::People),
     }
 }
 
@@ -484,8 +814,8 @@ fn shipped_plan(key: &str, table: &FieldConfig) -> Plan {
 fn shipped_rules(table: &FieldConfig) -> Vec<Planned> {
     let rules = table.rules.iter().flatten().enumerate();
     rules
-        .map(|(at, rule)| Planned {
-            rule: rule.clone(),
+        .map(|(at, step)| Planned {
+            step: step.clone(),
             from: None,
             place: format!("rule {} of the shipped rules", at + 1),
         })
@@ -542,10 +872,10 @@ fn written(
         (Some(rules), _) => rules
             .iter()
             .enumerate()
-            .map(|(n, rule)| {
+            .map(|(n, step)| {
                 let from = format!("rule {} of {at}", n + 1);
                 Planned {
-                    rule: rule.clone(),
+                    step: step.clone(),
                     from: Some(from.clone()),
                     place: from,
                 }
@@ -555,22 +885,23 @@ fn written(
         (None, None) => Vec::new(),
     };
     let mut placed = vec![false; table.extra.len()];
-    for rule in base {
+    for planned in base {
         for (n, extra) in table.extra.iter().enumerate() {
-            if !placed[n] && extra.before == rule.rule.then {
+            let gives = matches!(&planned.step, Step::Rule(rule) if rule.then == extra.before);
+            if !placed[n] && gives {
                 placed[n] = true;
                 let from = format!("extra rule {} of {at}", n + 1);
                 plan.rules.push(Planned {
-                    rule: Rule {
+                    step: Step::Rule(Rule {
                         when: extra.when.clone(),
                         then: extra.then.clone(),
-                    },
+                    }),
                     from: Some(from.clone()),
                     place: from,
                 });
             }
         }
-        plan.rules.push(rule);
+        plan.rules.push(planned);
     }
     if let Some(n) = placed.iter().position(|&placed| !placed) {
         return Err(format!(
@@ -584,9 +915,32 @@ fn written(
 }
 
 fn checked(key: &str, mut plan: Plan, keys: &BTreeSet<&str>) -> Result<Plan, Why> {
+    let mut steps = 0;
     for planned in &plan.rules {
-        let Rule { when, then } = &planned.rule;
-        if !plan.choices.iter().any(|choice| choice.id == *then) {
+        let place = sentence(&planned.place);
+        let Step::Rule(Rule { when, then }) = &planned.step else {
+            steps += 1;
+            if plan.manual.is_none() {
+                return Err(format!(
+                    "{place}: {{ manual = true }} is where a value set by hand goes, and {key} \
+                     has no `manual` setting to take one."
+                )
+                .into());
+            }
+            if steps > 1 {
+                return Err(format!(
+                    "{place}: a second {{ manual = true }}. A value set by hand has one place."
+                )
+                .into());
+            }
+            continue;
+        };
+        if plan.people {
+            let copied = key_of(then).field().to_ascii_lowercase();
+            if keys.contains(copied.as_str()) {
+                plan.reads.insert(copied);
+            }
+        } else if !plan.choices.iter().any(|choice| choice.id == *then) {
             let ids: Vec<&str> = plan.choices.iter().map(|c| c.id.as_str()).collect();
             return Err(format!(
                 "{}: then = \"{then}\" is not an option of {key}. Its options are {}.",
@@ -597,7 +951,14 @@ fn checked(key: &str, mut plan: Plan, keys: &BTreeSet<&str>) -> Result<Plan, Why
         }
         let filter = filter::parse(when).map_err(|e| Why::at(&planned.place, when, e))?;
         for read in filter.keys() {
-            let name = read.name.to_ascii_lowercase();
+            let name = read.field().to_ascii_lowercase();
+            if name == "manual" {
+                return Err(format!(
+                    "{place}: rules cannot read manual, which says whether a value set by hand \
+                     goes over them."
+                )
+                .into());
+            }
             if keys.contains(name.as_str()) {
                 plan.reads.insert(name);
             }
@@ -608,7 +969,12 @@ fn checked(key: &str, mut plan: Plan, keys: &BTreeSet<&str>) -> Result<Plan, Why
 
 fn compile(key: &str, plan: Plan, registry: &Registry) -> Result<Field, Why> {
     let mut rules = Vec::new();
-    for Planned { rule, from, place } in plan.rules {
+    let mut after = 0;
+    for Planned { step, from, place } in plan.rules {
+        let Step::Rule(rule) = step else {
+            after = rules.len();
+            continue;
+        };
         let when = rule.when.as_str();
         let fail = |e: filter::Error| Why::at(&place, when, e);
         let terms = match filter::parse(when).map_err(fail)? {
@@ -624,12 +990,18 @@ fn compile(key: &str, plan: Plan, registry: &Registry) -> Result<Field, Why> {
             .map(|term| Term::new(term, when, registry))
             .collect::<Result<_, _>>()
             .map_err(fail)?;
+        let copies = if plan.people {
+            Some(people(&rule.then, &place, registry)?)
+        } else {
+            None
+        };
         rules.push(Compiled {
             when: rule.when.clone(),
             then: rule.then,
             from,
             query,
             terms,
+            copies,
         });
     }
     Ok(Field {
@@ -639,7 +1011,72 @@ fn compile(key: &str, plan: Plan, registry: &Registry) -> Result<Field, Why> {
         choices: plan.choices,
         only: plan.only,
         rules,
+        manual: plan.manual.map(|until| Manual { after, until }),
+        people: plan.people,
     })
+}
+
+/// The people field `then` names, as in `pr.author`, and the kind of part it is on.
+fn people(
+    then: &str,
+    place: &str,
+    registry: &Registry,
+) -> Result<(Option<Part>, fields::Field), Why> {
+    let (part, name) = match key_of(then).part() {
+        Some((part, Some(field))) => (Some(part), field.name),
+        _ => (None, then.to_owned()),
+    };
+    match registry.get(&name) {
+        Some(field) if field.ty == Type::People => Ok((part, field.clone())),
+        _ => {
+            let people = registry.fields().iter().filter(|f| f.ty == Type::People);
+            let keys: Vec<&str> = people.map(|field| field.key.as_str()).collect();
+            Err(format!(
+                "{}: then = \"{then}\" is not a people field, which it would copy. The people \
+                 fields are {}.",
+                sentence(place),
+                keys.join(", ")
+            )
+            .into())
+        }
+    }
+}
+
+/// The people the parts of kind `part` of `item` have in `field`, once each, or those
+/// `item` has when `part` is `None`.
+fn copy(part: Option<Part>, field: &fields::Field, item: Item, cx: &Context) -> Option<Value> {
+    let Some(part) = part else {
+        return field.value(item, cx);
+    };
+    let mut people: Vec<String> = Vec::new();
+    for part in item.parts(part) {
+        if let Some(Value::People(logins)) = field.value(part, cx) {
+            for login in logins {
+                if !people.contains(&login) {
+                    people.push(login);
+                }
+            }
+        }
+    }
+    (!people.is_empty()).then_some(Value::People(people))
+}
+
+fn key_of(name: &str) -> Key {
+    Key {
+        name: name.to_owned(),
+        span: 0..name.len(),
+    }
+}
+
+fn json(value: &Value) -> serde_json::Value {
+    match value {
+        Value::Text(text) | Value::Select(text) => text.as_str().into(),
+        Value::People(list) | Value::Tags(list) => list.clone().into(),
+        Value::Number(number) => (*number).into(),
+        Value::Time(at) => at.to_string().into(),
+        Value::YesNo(yes) => (*yes).into(),
+        Value::Refs(numbers) => numbers.clone().into(),
+    }
 }
 
 fn unreadable(filter: &Filter, registry: &Registry) -> Option<(Range<usize>, String)> {
@@ -656,14 +1093,15 @@ fn unreadable(filter: &Filter, registry: &Registry) -> Option<(Range<usize>, Str
                 Test::Field(key, _) | Test::Has(key) | Test::Yes(key) => key,
                 _ => return None,
             };
-            if key.name.to_ascii_lowercase().starts_with("plugin.") {
+            let name = key.field();
+            if name.to_ascii_lowercase().starts_with("plugin.") {
                 let message = format!(
                     "Rules cannot read {}, because gh-tui list runs no plugins.",
                     key.name
                 );
                 return Some((key.span.clone(), message));
             }
-            let field = registry.get(&key.name)?;
+            let field = registry.get(&name)?;
             let read = field.key.as_str();
             FROM_INBOX
                 .contains(&read)
@@ -1186,7 +1624,7 @@ mod tests {
             .iter()
             .map(|field| field.key.as_str())
             .collect();
-        assert_eq!(keys, ["held", "status", "move", "alert"]);
+        assert_eq!(keys, ["held", "status", "move", "alert", "stage", "next"]);
 
         let (prs, issues) = rows(&rules);
         let registry = Registry::new([]).with_computed(rules.computed.fields());
@@ -1297,6 +1735,22 @@ mod tests {
                 ),
             ),
             (
+                extra("is:pr manual:yes", "changes_requested"),
+                format!(
+                    "{shipped_rules}rules cannot read manual, which says whether a value set by \
+                     hand goes over them."
+                ),
+            ),
+            (
+                "[field.status]\nrules = [{ manual = true }, { manual = true }, \
+                 { when = \"is:pr\", then = \"not_reviewed\" }, \
+                 { when = \"is:issue\", then = \"new\" }]"
+                    .to_owned(),
+                "status uses the shipped rules. Rule 2 of [field.status]: a second \
+                 { manual = true }. A value set by hand has one place."
+                    .to_owned(),
+            ),
+            (
                 "[[field.status.extra]]\nbefore = \"need_reply\"\nwhen = \"is:issue\"\n\
                  then = \"answered\""
                     .to_owned(),
@@ -1384,11 +1838,46 @@ mod tests {
                 "[repo.\"a/b\".field.status]\nuntil = \"never\"",
                 "field `status`: `until` is for a field you set",
             ),
+            (
+                "[field.status]\nmanual = { until = \"never\" }",
+                "field `status`: `manual`: status keeps the `manual` gh-tui ships",
+            ),
+            (
+                "[field.x]\noptions = [\"a\"]\nrules = [{ manual = true, when = \"is:pr\" }]",
+                "{ manual = true } is a step of its own, with no `when` or `then`",
+            ),
+            (
+                "[field.x]\noptions = [\"a\"]\nrules = [{ manual = false }]",
+                "`manual = false` is no step: leave it out",
+            ),
+            (
+                "[field.x]\noptions = [\"a\"]\nmanual = { until = \"push\" }\nrules = []",
+                "field `x`: `manual`: an issue has no commits",
+            ),
+            (
+                "[field.x]\non = \"unit\"\noptions = [\"a\"]\nmanual = {}\nrules = []",
+                "field `x`: `manual`: a unit keeps no values of its own",
+            ),
+            (
+                "[field.x]\ntype = \"people\"\nmanual = {}\nrules = []",
+                "field `x`: `manual`: a value set by hand is one of the options",
+            ),
+            (
+                "[field.x]\ntype = \"people\"\noptions = [\"a\"]\nrules = []",
+                "field `x`: a people field has no `options`",
+            ),
+            (
+                "[field.x]\ntype = \"number\"\nrules = []",
+                "field `x`: rules give one of the field's `options`, or people",
+            ),
         ];
         for (text, wanted) in cases {
             let error = error(text);
             assert!(error.contains(wanted), "{text}: {error}");
         }
+        let fine = "[field.x]\non = \"pr\"\noptions = [\"a\"]\nmanual = { until = \"rules\" }\n\
+                    rules = [{ when = \"is:pr\", then = \"a\" }, { manual = true }]";
+        assert!(toml::from_str::<Config>(fine).is_ok());
     }
 
     #[test]
@@ -1413,6 +1902,8 @@ mod tests {
                 "Pull request #102: {}
 status is Changes Requested, from rule 3.
 
+    no   {{ manual = true }}
+         nothing is set by hand
  1  no   is:pr decision:changes_requested responded:yes → author_responded
          decision:changes_requested fails: decision has no value
  2  no   is:pr decision:changes_requested → changes_requested
@@ -1444,10 +1935,10 @@ status is Changes Requested, from rule 3.
         let lines: Vec<&str> = explained.lines().collect();
         assert_eq!(lines[1], "status is Assigned, from rule 9.");
         assert_eq!(
-            lines[3],
+            lines[5],
             " 1  no   is:pr decision:changes_requested responded:yes → author_responded"
         );
-        assert_eq!(lines[4], "         is:pr fails: it is an issue");
+        assert_eq!(lines[6], "         is:pr fails: it is an issue");
         assert!(explained.contains(" 8  no   is:issue last_word:outside team_commented:yes → needs_reply\n         last_word:outside fails: last_word is team\n"), "{explained}");
         assert_eq!(
             rules.computed.explain("effort", Item::Issue(issue), &cx),
@@ -1484,6 +1975,420 @@ status is Changes Requested, from rule 3.
         assert!(
             status.rules.iter().any(|rule| rule.from.is_some()),
             "it has an extra rule"
+        );
+    }
+
+    fn by_hand(v: &str, basis: String, until: &str) -> FieldValue {
+        FieldValue {
+            v: v.into(),
+            by: "me".into(),
+            at: "2026-12-07T10:00:00Z".parse().unwrap(),
+            basis,
+            until: until.into(),
+            why: None,
+            rules_said: None,
+            seen: BTreeMap::new(),
+        }
+    }
+
+    fn with(records: &Records, now: Timestamp) -> Context<'_> {
+        Context {
+            viewer: "ann",
+            now,
+            records,
+            marks: Vec::new(),
+        }
+    }
+
+    fn pr(prs: &[rules::Row], number: u64) -> rules::Row {
+        prs.iter()
+            .find(|row| row.pr.number == number)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn a_value_set_by_hand_wins_over_the_rules_after_its_step() {
+        let rules = Config::default().rules("acme/rocket");
+        let status = rules.computed.get("status").unwrap();
+        assert_eq!(
+            status.manual,
+            Some(Manual {
+                after: 0,
+                until: Until::Change
+            }),
+            "the shipped status takes one, over every rule"
+        );
+        let (prs, _) = rows(&rules);
+        let row = pr(&prs, 105);
+        let mut records = Records::default();
+        let mut kept = by_hand("reviewed", crate::records::basis(&row.pr), "change");
+        kept.why = Some("dee's point was answered in the thread".into());
+        records.set_field(105, "status", Some(kept));
+        let cx = with(&records, now());
+        let item = Item::Pr(&row);
+        assert_eq!(rules.computed.value("status", item, &cx), Some("reviewed"));
+        assert_eq!(status.rules_say(item, &cx), Some("changes_requested"));
+        assert_eq!(status.hand(item, &cx).unwrap().state, HandState::Live);
+        assert_eq!(status.by_hand(item, &cx).unwrap().by, "me");
+
+        let explained = rules.computed.explain("status", item, &cx).unwrap();
+        let lines: Vec<&str> = explained.lines().collect();
+        assert_eq!(
+            lines[1..7],
+            [
+                "status is Reviewed, set by hand. The rules give Changes Requested, from rule 2.",
+                "",
+                "    yes  { manual = true } → reviewed",
+                "         set by me at 2026-12-07T10:00:00Z, until change",
+                "         why: dee's point was answered in the thread",
+                " 1  no   is:pr decision:changes_requested responded:yes → author_responded",
+            ]
+        );
+
+        let registry = Registry::new([]).with_computed(rules.computed.fields());
+        let read = |key: &str| registry.get(key).unwrap().value(item, &cx);
+        assert_eq!(read("status"), Some(Value::Select("reviewed".into())));
+        assert_eq!(read("manual"), Some(Value::Select("yes".into())));
+        let passes = |query: &str| Query::new(query, &registry).unwrap().matches(item, &cx);
+        assert!(passes("status:reviewed") && !passes("status:changes_requested"));
+        assert!(passes("manual:yes") && !passes("manual:stale"));
+        let other = pr(&prs, 102);
+        let manual = registry.get("manual").unwrap();
+        assert_eq!(manual.value(Item::Pr(&other), &cx), None, "nothing set");
+    }
+
+    #[test]
+    fn each_until_ends_a_value_set_by_hand_in_its_own_way() {
+        let rules = Config::default().rules("acme/rocket");
+        let status = rules.computed.get("status").unwrap();
+        let (prs, _) = rows(&rules);
+        let row = pr(&prs, 105);
+        let mut commented = row.clone();
+        commented.pr.comments.push(crate::model::Comment {
+            author: "eli".into(),
+            is_bot: false,
+            at: "2026-12-07T12:00:00Z".parse().unwrap(),
+        });
+        let mut pushed = row.clone();
+        pushed.pr.head_oid = "bbbbbbbbbbbbbbbb".into();
+        let mut decided = row.clone();
+        decided.pr.decision = None;
+        let later: Timestamp = "2026-12-12T09:00:00Z".parse().unwrap();
+        let cases = [
+            ("change", "author_responded", &row, now(), HandState::Live),
+            (
+                "change",
+                "author_responded",
+                &commented,
+                now(),
+                HandState::Ended,
+            ),
+            (
+                "push",
+                "author_responded",
+                &commented,
+                now(),
+                HandState::Live,
+            ),
+            ("push", "author_responded", &pushed, now(), HandState::Ended),
+            (
+                "rules",
+                "author_responded",
+                &commented,
+                now(),
+                HandState::Live,
+            ),
+            (
+                "rules",
+                "author_responded",
+                &decided,
+                now(),
+                HandState::Ended,
+            ),
+            (
+                "2026-12-10",
+                "author_responded",
+                &pushed,
+                now(),
+                HandState::Live,
+            ),
+            (
+                "2026-12-10",
+                "author_responded",
+                &row,
+                later,
+                HandState::Ended,
+            ),
+            ("never", "author_responded", &pushed, later, HandState::Live),
+            (
+                "never",
+                "changes_requested",
+                &pushed,
+                later,
+                HandState::Retired,
+            ),
+        ];
+        let registry = Registry::new([]).with_computed(rules.computed.fields());
+        let manual = registry.get("manual").unwrap();
+        for (until, v, now_row, at, state) in cases {
+            let mut kept = by_hand(v, crate::records::basis(&row.pr), until);
+            kept.rules_said = Some("changes_requested".into());
+            let mut records = Records::default();
+            records.set_field(105, "status", Some(kept));
+            let cx = with(&records, at);
+            let item = Item::Pr(now_row);
+            let basis = crate::records::basis(&now_row.pr);
+            let case = format!("until {until}, {v}, {basis} at {at}");
+            assert_eq!(status.hand(item, &cx).unwrap().state, state, "{case}");
+            let value = rules.computed.value("status", item, &cx).unwrap();
+            let mark = manual.value(item, &cx);
+            match state {
+                HandState::Live => {
+                    assert_eq!(value, v, "{case}");
+                    assert_eq!(mark, Some(Value::Select("yes".into())), "{case}");
+                }
+                HandState::Ended => {
+                    assert_eq!(Some(value), status.rules_say(item, &cx), "{case}");
+                    assert_eq!(mark, Some(Value::Select("stale".into())), "{case}");
+                    assert!(records.field(105, "status").is_some(), "kept: {case}");
+                }
+                HandState::Retired => assert_eq!(mark, None, "{case}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_the_rules_agree_with_is_retired() {
+        let rules = Config::default().rules("acme/rocket");
+        let (prs, _) = rows(&rules);
+        let row = pr(&prs, 105);
+        let mut records = Records::default();
+        let basis = crate::records::basis(&row.pr);
+        let kept = by_hand("changes_requested", basis, "change");
+        records.set_field(105, "status", Some(kept));
+        let cx = with(&records, now());
+        let explained = rules
+            .computed
+            .explain("status", Item::Pr(&row), &cx)
+            .unwrap();
+        let lines: Vec<&str> = explained.lines().collect();
+        assert_eq!(
+            lines[1..5],
+            [
+                "status is Changes Requested, from rule 2.",
+                "",
+                "    no   { manual = true } → changes_requested",
+                "         set by me at 2026-12-07T10:00:00Z, until change. The rules give it \
+                 too, so it is retired",
+            ]
+        );
+        let registry = Registry::new([]).with_computed(rules.computed.fields());
+        let query = Query::new("has:manual", &registry).unwrap();
+        assert!(!query.matches(Item::Pr(&row), &cx));
+    }
+
+    #[test]
+    fn rules_before_the_step_win_even_over_a_value_set_by_hand() {
+        let config = config(
+            r#"
+            [field.move]
+            on = "pr"
+            options = ["author", "reviewers", "nobody", "on_hold"]
+            manual = { until = "never" }
+            rules = [
+              { when = "is:pr is:draft", then = "nobody" },
+              { manual = true },
+              { when = "is:pr decision:changes_requested", then = "author" },
+              { when = "is:pr", then = "reviewers" },
+            ]
+
+            [field.held]
+            on = "pr"
+            options = ["yes", "no"]
+            manual = {}
+            rules = [{ when = "is:pr is:draft", then = "no" }]
+            "#,
+        );
+        let rules = config.rules("acme/rocket");
+        assert_eq!(rules.computed.problems(), []);
+        let field = rules.computed.get("move").unwrap();
+        assert_eq!(field.manual.unwrap().after, 1);
+        let held = rules.computed.get("held").unwrap();
+        assert_eq!(held.manual.unwrap().after, 0, "no step: over every rule");
+        let (prs, _) = rows(&rules);
+        let (open, draft) = (pr(&prs, 102), pr(&prs, 111));
+        let mut records = Records::default();
+        for (number, row) in [(102, &open), (111, &draft)] {
+            let basis = crate::records::basis(&row.pr);
+            let on_hold = by_hand("on_hold", basis.clone(), "never");
+            records.set_field(number, "move", Some(on_hold));
+            records.set_field(number, "held", Some(by_hand("yes", basis, "never")));
+        }
+        let cx = with(&records, now());
+        let value = |key, row| rules.computed.value(key, Item::Pr(row), &cx);
+        assert_eq!(
+            value("move", &open),
+            Some("on_hold"),
+            "over the rules after it"
+        );
+        assert_eq!(
+            value("move", &draft),
+            Some("nobody"),
+            "the rule before it wins"
+        );
+        assert_eq!(
+            field.hand(Item::Pr(&draft), &cx).unwrap().state,
+            HandState::Live,
+            "still in force, and waits"
+        );
+        assert_eq!(value("held", &draft), Some("yes"));
+        assert_eq!(value("held", &open), Some("yes"), "no rule matches");
+    }
+
+    #[test]
+    fn a_value_set_by_hand_is_an_option_its_kind_of_item_can_have() {
+        let rules = Config::default().rules("acme/rocket");
+        let status = rules.computed.get("status").unwrap();
+        let (prs, issues) = rows(&rules);
+        let row = pr(&prs, 105);
+        let issue = issues.iter().find(|row| row.issue.number == 81).unwrap();
+        let mut records = Records::default();
+        let basis = crate::records::basis(&row.pr);
+        let new = by_hand("new", basis.clone(), "change");
+        records.set_field(105, "status", Some(new.clone()));
+        let cx = with(&records, now());
+        assert!(
+            status.hand(Item::Pr(&row), &cx).is_none(),
+            "new is an issue's"
+        );
+        assert_eq!(status.value(Item::Pr(&row), &cx), Some("changes_requested"));
+
+        let error = status.set_by_hand(Item::Pr(&row), &cx, new).unwrap_err();
+        assert_eq!(
+            error,
+            "`new` is not an option of `status` on a pull request: not_reviewed, \
+             review_requested, changes_requested, author_responded, reviewed"
+        );
+        let reviewed = by_hand("reviewed", basis, "change");
+        let error = status
+            .set_by_hand(Item::Issue(issue), &cx, reviewed)
+            .unwrap_err();
+        assert!(
+            error.ends_with("on an issue: new, assigned, answered, needs_reply, fix_open"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_value_set_by_hand_keeps_what_the_rules_gave_and_read() {
+        let rules = Config::default().rules("acme/rocket");
+        let status = rules.computed.get("status").unwrap();
+        let (prs, issues) = rows(&rules);
+        let row = pr(&prs, 105);
+        let records = Records::default();
+        let cx = with(&records, now());
+        let basis = crate::records::basis(&row.pr);
+        let kept = status
+            .set_by_hand(Item::Pr(&row), &cx, by_hand("reviewed", basis, "rules"))
+            .unwrap();
+        assert_eq!(kept.rules_said.as_deref(), Some("changes_requested"));
+        assert_eq!(
+            kept.seen,
+            BTreeMap::from([
+                ("decision".to_owned(), "changes_requested".into()),
+                ("requested".to_owned(), serde_json::Value::Null),
+                ("responded".to_owned(), false.into()),
+                ("reviewed_by".to_owned(), serde_json::json!(["dee"])),
+            ]),
+            "the fields the rules read on a pull request"
+        );
+        let issue = issues.iter().find(|row| row.issue.number == 72).unwrap();
+        let answered = by_hand("answered", String::new(), "change");
+        let kept = status
+            .set_by_hand(Item::Issue(issue), &cx, answered)
+            .unwrap();
+        assert_eq!(kept.rules_said.as_deref(), Some("needs_reply"));
+        assert_eq!(kept.seen["last_word"], "outside");
+    }
+
+    #[test]
+    fn a_rule_on_units_reaches_neither_the_inbox_nor_a_plugin_through_a_part() {
+        for (when, wanted) in [
+            ("pr.was:reviewed", "was comes from the inbox"),
+            ("has:issue.changed", "changed comes from the inbox"),
+            ("pr.plugin.ci:x", "Rules cannot read pr.plugin.ci"),
+        ] {
+            let text = format!(
+                "[field.u]\non = \"unit\"\noptions = [\"a\"]\n\
+                 rules = [{{ when = \"{when}\", then = \"a\" }}]"
+            );
+            let computed = config(&text).rules("acme/rocket").computed;
+            let problems = texts(&computed);
+            let wanted = format!("u has no value. Rule 1 of [field.u]: {wanted}");
+            assert!(problems[0].starts_with(&wanted), "{problems:?}");
+        }
+    }
+
+    #[test]
+    fn a_people_field_copies_the_people_its_rule_names() {
+        let config = config(
+            r#"
+            [field.owner]
+            type = "people"
+            rules = [
+              { when = "is:pr has:requested", then = "requested" },
+              { when = "is:pr", then = "author" },
+              { when = "is:issue", then = "assignees" },
+            ]
+
+            [field.broken]
+            type = "people"
+            rules = [{ when = "is:pr", then = "title" }]
+            "#,
+        );
+        let rules = config.rules("acme/rocket");
+        let problems = texts(&rules.computed);
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0].starts_with(
+                "broken has no value. Rule 1 of [field.broken]: then = \"title\" is not a \
+                 people field, which it would copy. The people fields are author,"
+            ),
+            "{problems:?}"
+        );
+        let (prs, issues) = rows(&rules);
+        let registry = Registry::new([]).with_computed(rules.computed.fields());
+        let owner = registry.get("owner").unwrap();
+        assert_eq!(owner.ty, Type::People);
+        let records = Records::default();
+        let cx = with(&records, now());
+        let people = |logins: &[&str]| {
+            Some(Value::People(
+                logins.iter().map(|&s| s.to_owned()).collect(),
+            ))
+        };
+        let (asked, plain) = (pr(&prs, 102), pr(&prs, 103));
+        let value = |item| owner.value(item, &cx);
+        assert_eq!(value(Item::Pr(&asked)), people(&["ann", "flight-software"]));
+        assert_eq!(value(Item::Pr(&plain)), people(&["cy"]));
+        let issue = |number| {
+            issues
+                .iter()
+                .find(|row| row.issue.number == number)
+                .unwrap()
+        };
+        assert_eq!(value(Item::Issue(issue(81))), people(&["ann"]));
+        assert_eq!(value(Item::Issue(issue(63))), None, "no one is assigned");
+        let query = Query::new("owner:@me", &registry).unwrap();
+        assert!(query.matches(Item::Issue(issue(81)), &cx));
+        let explained = rules
+            .computed
+            .explain("owner", Item::Issue(issue(63)), &cx)
+            .unwrap();
+        assert!(
+            explained.contains("\nowner has no value: rule 3 matches, and assignees has none.\n"),
+            "{explained}"
         );
     }
 }

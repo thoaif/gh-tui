@@ -65,6 +65,12 @@ pub struct FieldValue {
     pub until: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// For a value set by hand on a field worked out by rules: what the rules gave then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_said: Option<String>,
+    /// For a value set by hand: the values the rules read then, by field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seen: BTreeMap<String, serde_json::Value>,
 }
 
 fn until_change() -> String {
@@ -761,6 +767,8 @@ mod tests {
             basis: "a1b2c3d.1765706400".into(),
             until: "change".into(),
             why: Some("The deadline point has no reply".into()),
+            rules_said: None,
+            seen: BTreeMap::new(),
         }
     }
 
@@ -810,7 +818,7 @@ mod tests {
         let later = r#"{"fields": {"104": {"status": {
             "v": "changes_requested", "by": "me", "at": "2026-12-14T10:00:00Z",
             "basis": "a1b2c3d.1765706400", "rules_said": "review_addressed",
-            "seen": {"last_word": "outside", "latest_words": 1}
+            "seen": {"last_word": "outside", "latest_words": 1}, "pinned": true
         }}}}"#;
         let later: Records = serde_json::from_str(later).unwrap();
         let value = later.field(104, "status").unwrap();
@@ -818,9 +826,11 @@ mod tests {
             (&value.v, value.until.as_str()),
             (&"changes_requested".into(), "change")
         );
+        assert_eq!(value.rules_said.as_deref(), Some("review_addressed"));
+        assert_eq!(value.seen["latest_words"], 1);
         let text = serde_json::to_string(&later).unwrap();
         assert!(
-            !text.contains("rules_said") && !text.contains("seen"),
+            text.contains(r#""rules_said":"review_addressed""#) && !text.contains("pinned"),
             "{text}"
         );
         assert!(is_issue_basis("issue.1765706400") && !is_issue_basis("a1b2c3d.0"));

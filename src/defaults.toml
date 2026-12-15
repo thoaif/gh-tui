@@ -91,7 +91,9 @@ options = [
     color = "green", key = 5, same_as = "reviewed",
     meaning = "An open pull request will close it when it merges." },
 ]
+manual = { until = "change" }  # gh-tui set can set it by hand, over every rule below the step
 rules = [
+  { manual = true },
   { when = "is:pr decision:changes_requested responded:yes", then = "author_responded" },
   { when = "is:pr decision:changes_requested",               then = "changes_requested" },
   { when = "is:pr has:requested",                            then = "review_requested" },
@@ -102,6 +104,45 @@ rules = [
   { when = "is:issue has:assignees",                         then = "assigned" },
   { when = "is:issue team_commented:yes",                    then = "answered" },
   { when = "is:issue",                                       then = "new" },
+]
+
+# Where a unit of work is in the workflow.
+[field.stage]
+on = "unit"
+options = [
+  { id = "new",       name = "New" },
+  { id = "assigned",  name = "Assigned" },
+  { id = "started",   name = "Started" },
+  { id = "pr_open",   name = "PR open" },
+  { id = "reviewed",  name = "Reviewed" },
+  { id = "addressed", name = "Addressed" },
+  { id = "approved",  name = "Approved" },
+  { id = "done",      name = "Done" },
+]
+rules = [
+  { when = "has:merged no:pr no:issue",                             then = "done" },
+  { when = "pr.decision:approved",                                  then = "approved" },
+  { when = "pr.status:changes_requested,author_responded,reviewed", then = "reviewed" },
+  { when = "has:pr pr.draft:no",                                    then = "pr_open" },
+  { when = "has:pr",                                                then = "started" },
+  { when = "has:merged",                                            then = "started" },
+  { when = "issue.started:yes",                                     then = "started" },
+  { when = "has:issue.assignees",                                   then = "assigned" },
+  { when = "is:unit",                                               then = "new" },
+]
+
+# Whose move it is in a unit of work. Each rule's `then` names the people field it copies.
+[field.next]
+on = "unit"
+type = "people"
+rules = [
+  { when = "stage:assigned,started",                    then = "issue.assignees" },
+  { when = "stage:pr_open has:pr.requested",            then = "pr.requested" },
+  { when = "stage:pr_open",                             then = "pr.author" },
+  { when = "stage:reviewed pr.status:author_responded", then = "pr.changes_by" },
+  { when = "stage:reviewed",                            then = "pr.author" },
+  { when = "stage:addressed",                           then = "pr.changes_by" },
+  { when = "stage:approved",                            then = "pr.author" },
 ]
 
 # Fields you set with `gh-tui set`. A [field.KEY] of your own with the same key replaces one.

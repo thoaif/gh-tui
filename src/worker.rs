@@ -192,7 +192,7 @@ mod tests {
             why: None,
             at: "2026-12-14T10:00:00Z".parse().unwrap(),
         };
-        let (key, value) = stored::assign(&fields, 114, setting).unwrap();
+        let (key, value) = stored::assign(&fields, &Default::default(), 114, setting).unwrap();
         Records::update(&path, |records| records.set_field(114, &key, value)).unwrap();
 
         let records = watch.changed().expect("the file was written").unwrap();
