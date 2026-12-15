@@ -1,4 +1,4 @@
-//! Catppuccin colors, and the color of each status.
+//! Catppuccin colors, which an option of a field names, such as the color of a status.
 //!
 //! Each status has its own color, and its name is always printed in it: the name, not the
 //! color, carries the status. docs/adr/0002-statuses-have-no-glyphs.md says why.
@@ -7,23 +7,9 @@ use ratatui::style::Color;
 
 use crate::config::Theme;
 use crate::plugins::Hue;
-use crate::rules::{IssueStatus, Status};
 
 /// The glyph of a quiet issue: a clock. Not `◌`, which means checks are running.
 pub const QUIET_GLYPH: &str = "◷";
-
-/// The pull request status whose color and key an issue status borrows: the color of Not
-/// Reviewed still means nobody has acted, and that of Changes Requested that the other side
-/// has the next move.
-pub(super) fn same_move(status: IssueStatus) -> Status {
-    match status {
-        IssueStatus::New => Status::NotReviewed,
-        IssueStatus::Assigned => Status::ReviewRequested,
-        IssueStatus::Answered => Status::ChangesRequested,
-        IssueStatus::NeedsReply => Status::AuthorResponded,
-        IssueStatus::FixOpen => Status::Reviewed,
-    }
-}
 
 /// The colors one Catppuccin flavour gives each role: Mocha for the dark theme, Latte for
 /// the light one.
@@ -107,18 +93,35 @@ impl Palette {
         }
     }
 
-    pub fn status(&self, status: Status) -> Color {
-        match status {
-            Status::NotReviewed => self.overlay2,
-            Status::ReviewRequested => self.blue,
-            Status::ChangesRequested => self.peach,
-            Status::AuthorResponded => self.mauve,
-            Status::Reviewed => self.green,
-        }
-    }
-
-    pub fn issue_status(&self, status: IssueStatus) -> Color {
-        self.status(same_move(status))
+    /// The color an option names, one of [`crate::stored::COLORS`].
+    pub fn named(&self, name: &str) -> Option<Color> {
+        Some(match name {
+            "base" => self.base,
+            "mantle" => self.mantle,
+            "crust" => self.crust,
+            "surface0" => self.surface0,
+            "surface1" => self.surface1,
+            "surface2" => self.surface2,
+            "overlay0" => self.overlay0,
+            "overlay1" => self.overlay1,
+            "overlay2" => self.overlay2,
+            "subtext0" => self.subtext0,
+            "subtext1" => self.subtext1,
+            "text" => self.text,
+            "lavender" => self.lavender,
+            "blue" => self.blue,
+            "sky" => self.sky,
+            "teal" => self.teal,
+            "green" => self.green,
+            "yellow" => self.yellow,
+            "peach" => self.peach,
+            "red" => self.red,
+            "mauve" => self.mauve,
+            "pink" => self.pink,
+            "rosewater" => self.rosewater,
+            "sapphire" => self.sapphire,
+            _ => return None,
+        })
     }
 
     /// The color a plugin's mark asks for by name.
@@ -211,30 +214,34 @@ mod tests {
     }
 
     #[test]
-    fn every_status_has_its_own_color() {
+    fn every_color_an_option_can_name_is_in_the_palette() {
         let palette = Palette::new(Theme::Dark, true);
-        for (i, a) in Status::ALL.into_iter().enumerate() {
-            for b in Status::ALL.into_iter().skip(i + 1) {
-                assert_ne!(palette.status(a), palette.status(b));
-            }
+        for name in crate::stored::COLORS {
+            assert!(palette.named(name).is_some(), "{name}");
         }
+        assert_eq!(palette.named("grene"), None);
     }
 
     #[test]
-    fn each_issue_status_borrows_a_different_pull_request_status() {
+    fn each_status_has_its_own_color_and_an_issue_status_that_of_its_move() {
         let palette = Palette::new(Theme::Dark, true);
-        for (i, a) in IssueStatus::ALL.into_iter().enumerate() {
-            for b in IssueStatus::ALL.into_iter().skip(i + 1) {
-                assert_ne!(palette.issue_status(a), palette.issue_status(b));
+        let status = crate::computed::Computed::default();
+        let status = status.get("status").unwrap();
+        let color = |id: &str| -> Color {
+            let option = status.option(id).unwrap();
+            palette.named(option.color.as_deref().unwrap()).unwrap()
+        };
+        let prs = ["not_reviewed", "review_requested", "changes_requested"];
+        let prs = [&prs[..], &["author_responded", "reviewed"]].concat();
+        for (i, a) in prs.iter().enumerate() {
+            for b in &prs[i + 1..] {
+                assert_ne!(color(a), color(b), "{a} and {b}");
             }
         }
-        assert_eq!(
-            palette.issue_status(IssueStatus::New),
-            palette.status(Status::NotReviewed)
-        );
-        assert_eq!(
-            palette.issue_status(IssueStatus::FixOpen),
-            palette.status(Status::Reviewed)
-        );
+        for option in status.options.iter() {
+            if let Some(same) = &option.same_as {
+                assert_eq!(color(&option.id), color(same), "{}", option.id);
+            }
+        }
     }
 }

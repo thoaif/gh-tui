@@ -1,7 +1,7 @@
 //! Notes on pull requests and issues, each with the basis it was written on; the values of
-//! fields of your own, kept the same way; and the inbox: the status gh-tui last saw of each
-//! open one, and whether you have read it since. Records are kept in one JSON file per
-//! repository, which the TUI and the commands all write.
+//! fields of your own, kept the same way; and the inbox: the values gh-tui last saw on each
+//! open one of the fields that make it unread, and whether you have read it since. Records
+//! are kept in one JSON file per repository, which the TUI and the commands all write.
 //! GitHub numbers issues and pull requests from one sequence, so a number never names both.
 //! docs/adr/0003-unread-is-a-status-change.md says how the inbox decides what is unread.
 
@@ -18,8 +18,11 @@ use crate::model::{Issue, Pr};
 
 const ISSUE_BASIS: &str = "issue.";
 
-/// The field whose change makes an item unread, and its key in [`InboxItem::seen`].
+/// The key of the status in [`InboxItem::seen`] and [`InboxItem::was`].
 pub const STATUS: &str = "status";
+
+/// The values of the fields that make an item unread, by key, as JSON: `null` for no value.
+pub type Seen = BTreeMap<String, serde_json::Value>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
@@ -81,10 +84,10 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxItem {
     pub kind: Kind,
-    /// The values gh-tui last saw, by field: only [`STATUS`] so far. See
+    /// The values gh-tui last saw of the fields `[unread] fields` names. See
     /// docs/adr/0001-records-file-skips-unknown-keys.md for why they are JSON values.
     #[serde(default)]
-    pub seen: BTreeMap<String, serde_json::Value>,
+    pub seen: Seen,
     /// When gh-tui last saw a value change, or `None` if it never has.
     #[serde(default)]
     pub changed: Option<Timestamp>,
@@ -94,16 +97,17 @@ pub struct InboxItem {
     /// The values as you last read them, kept from before the change that made it unread.
     /// Empty for an item that came new.
     #[serde(default)]
-    pub was: BTreeMap<String, serde_json::Value>,
+    pub was: Seen,
 }
 
-/// A status that a read of GitHub found changed, or an item it found new.
+/// A value that a read of GitHub found changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub number: u64,
-    /// The status gh-tui saw before, or `None` for a new item.
-    pub from: Option<String>,
-    pub to: String,
+    /// The key of the field.
+    pub key: String,
+    pub from: serde_json::Value,
+    pub to: serde_json::Value,
 }
 
 /// How a record relates to the pull request as it is now.
@@ -196,92 +200,86 @@ impl Records {
         }
     }
 
-    /// Compares the statuses that a read of GitHub found for the items of `kind` with the
-    /// ones gh-tui saw before, and gives what changed. A status that differs makes its item
+    /// Compares the values that a read of GitHub found for the items of `kind` with the
+    /// ones gh-tui saw before, and gives what changed. A value that differs makes its item
     /// unread, and so does an item not seen before. When the inbox has no item of `kind`,
-    /// as on the first read, every item starts as read. `open` holds every open item of the
-    /// kind, and `statuses` those that have a status; the other items of `kind` leave the
-    /// inbox.
+    /// as on the first read, every item starts as read. A field the inbox did not watch
+    /// before starts as read too, and one it no longer watches leaves. `open` holds every
+    /// open item of the kind, and `seen` those that have values; the other items of `kind`
+    /// leave the inbox.
     pub fn observe(
         &mut self,
         kind: Kind,
         open: &[u64],
-        statuses: &[(u64, &str)],
+        seen: &[(u64, Seen)],
         now: Timestamp,
     ) -> Vec<Change> {
         self.inbox
             .retain(|number, item| item.kind != kind || open.contains(number));
         let first = !self.inbox.values().any(|item| item.kind == kind);
         let mut changes = Vec::new();
-        for &(number, status) in statuses {
-            let value = serde_json::Value::from(status);
+        for (number, values) in seen {
+            let number = *number;
             let Some(item) = self.inbox.get_mut(&number).filter(|item| item.kind == kind) else {
-                let seen = BTreeMap::from([(STATUS.to_owned(), value)]);
                 let item = if first {
                     InboxItem {
                         kind,
-                        was: seen.clone(),
-                        seen,
+                        seen: values.clone(),
                         changed: None,
                         read: Some(now),
+                        was: values.clone(),
                     }
                 } else {
-                    changes.push(Change {
-                        number,
-                        from: None,
-                        to: status.to_owned(),
-                    });
                     InboxItem {
                         kind,
-                        seen,
+                        seen: values.clone(),
                         changed: Some(now),
                         read: None,
-                        was: BTreeMap::new(),
+                        was: Seen::new(),
                     }
                 };
                 self.inbox.insert(number, item);
                 continue;
             };
-            match item.seen.get(STATUS) {
-                Some(seen) if *seen == value => {}
-                Some(seen) => {
-                    changes.push(Change {
+            let moved: Vec<Change> = values
+                .iter()
+                .filter_map(|(key, to)| {
+                    let from = item.seen.get(key).filter(|from| *from != to)?;
+                    Some(Change {
                         number,
-                        from: seen.as_str().map(str::to_owned),
-                        to: status.to_owned(),
-                    });
-                    // An item that was read keeps what you read. One that was unread
-                    // already keeps what you read before that.
-                    if item.read.is_some() {
-                        item.was = item.seen.clone();
-                    }
-                    item.seen.insert(STATUS.to_owned(), value);
-                    item.changed = Some(now);
-                    item.read = None;
+                        key: key.clone(),
+                        from: from.clone(),
+                        to: to.clone(),
+                    })
+                })
+                .collect();
+            if !moved.is_empty() {
+                // An item that was read keeps what you read. One that was unread already
+                // keeps what you read before that.
+                if item.read.is_some() {
+                    item.was = item.seen.clone();
                 }
-                // A field the inbox did not watch before starts as read.
-                None => {
-                    item.seen.insert(STATUS.to_owned(), value);
-                }
+                item.changed = Some(now);
+                item.read = None;
             }
+            item.seen = values.clone();
+            changes.extend(moved);
         }
         changes
     }
 
-    /// Keeps `status` as item `number`'s, set in gh-tui: you made the change, so it is
+    /// Keeps `seen` as item `number`'s values after a change you made in gh-tui, so it is
     /// read at once.
-    pub fn set_here(&mut self, number: u64, kind: Kind, status: &str, now: Timestamp) {
-        let value = serde_json::Value::from(status);
+    pub fn set_here(&mut self, number: u64, kind: Kind, seen: Seen, now: Timestamp) {
         let item = self.inbox.entry(number).or_insert_with(|| InboxItem {
             kind,
-            seen: BTreeMap::new(),
+            seen: Seen::new(),
             changed: None,
             read: None,
-            was: BTreeMap::new(),
+            was: Seen::new(),
         });
-        if item.seen.get(STATUS) != Some(&value) {
-            item.was = std::mem::take(&mut item.seen);
-            item.seen.insert(STATUS.to_owned(), value);
+        if item.seen != seen {
+            item.was = std::mem::replace(&mut item.seen, seen);
             item.changed = Some(now);
         }
         item.read = Some(now);
@@ -307,8 +305,8 @@ impl Records {
             .is_some_and(|item| item.read.is_none())
     }
 
-    /// The status an unread item had when you last read it, as [`Change::to`] names it.
-    /// `None` for an item that is read, or that came new.
+    /// The status an unread item had when you last read it, by its id. `None` for an item
+    /// that is read, or that came new.
     pub fn was(&self, number: u64) -> Option<&str> {
         let item = self.inbox.get(&number).filter(|item| item.read.is_none())?;
         item.was.get(STATUS)?.as_str()
@@ -560,8 +558,13 @@ mod tests {
         assert!(!text.contains("outstanding"), "{text}");
     }
 
+    fn status(id: &str) -> Seen {
+        Seen::from([(STATUS.to_owned(), id.into())])
+    }
+
     fn read(records: &mut Records, seven: &str, eight: &str, day: i8) -> Vec<Change> {
-        records.observe(Kind::Pr, &[7, 8], &[(7, seven), (8, eight)], at(day))
+        let seen = [(7, status(seven)), (8, status(eight))];
+        records.observe(Kind::Pr, &[7, 8], &seen, at(day))
     }
 
     #[test]
@@ -583,7 +586,8 @@ mod tests {
             changes,
             [Change {
                 number: 7,
-                from: Some("reviewed".into()),
+                key: STATUS.into(),
+                from: "reviewed".into(),
                 to: "changes_requested".into()
             }]
         );
@@ -620,12 +624,12 @@ mod tests {
     #[test]
     fn a_new_item_is_unread_and_one_no_longer_open_leaves() {
         let mut records = Records::default();
-        records.observe(Kind::Pr, &[7], &[(7, "reviewed")], at(1));
+        records.observe(Kind::Pr, &[7], &[(7, status("reviewed"))], at(1));
         let changes = read(&mut records, "reviewed", "not_reviewed", 2);
-        assert_eq!(changes[0].from, None);
+        assert!(changes.is_empty(), "a new item changed nothing");
         assert!(records.is_unread(8));
         assert_eq!(records.was(8), None, "nothing before it");
-        records.observe(Kind::Pr, &[8], &[(8, "not_reviewed")], at(3));
+        records.observe(Kind::Pr, &[8], &[(8, status("not_reviewed"))], at(3));
         assert!(!records.inbox.contains_key(&7), "closed");
         // A draft is open but has no status: it stays as it was.
         records.observe(Kind::Pr, &[8], &[], at(4));
@@ -637,13 +641,13 @@ mod tests {
         let mut records = Records::default();
         read(&mut records, "reviewed", "not_reviewed", 1);
         // The first read of issues, long after that of pull requests.
-        let issues = records.observe(Kind::Issue, &[88], &[(88, "new")], at(2));
+        let issues = records.observe(Kind::Issue, &[88], &[(88, status("new"))], at(2));
         assert!(issues.is_empty());
         assert!(
             !records.is_unread(88),
             "the first read of issues reads them all"
         );
-        records.observe(Kind::Pr, &[7], &[(7, "reviewed")], at(3));
+        records.observe(Kind::Pr, &[7], &[(7, status("reviewed"))], at(3));
         assert!(
             records.inbox.contains_key(&88),
             "a read of pull requests keeps issues"
@@ -657,12 +661,62 @@ mod tests {
     #[test]
     fn a_status_set_here_is_read_at_once() {
         let mut records = Records::default();
-        records.observe(Kind::Issue, &[88], &[(88, "new")], at(1));
-        records.set_here(88, Kind::Issue, "assigned", at(2));
+        records.observe(Kind::Issue, &[88], &[(88, status("new"))], at(1));
+        records.set_here(88, Kind::Issue, status("assigned"), at(2));
         assert!(!records.is_unread(88));
-        let next = records.observe(Kind::Issue, &[88], &[(88, "assigned")], at(3));
+        let next = records.observe(Kind::Issue, &[88], &[(88, status("assigned"))], at(3));
         assert!(next.is_empty(), "the next read finds nothing new");
         assert!(!records.is_unread(88));
+    }
+
+    #[test]
+    fn any_field_the_inbox_watches_makes_an_item_unread() {
+        let mut records = Records::default();
+        let seen = |status: &str, addressed: serde_json::Value| {
+            let mut seen = self::status(status);
+            seen.insert("addressed".to_owned(), addressed);
+            vec![(7, seen)]
+        };
+        records.observe(Kind::Pr, &[7], &[(7, status("author_responded"))], at(1));
+        let added = records.observe(
+            Kind::Pr,
+            &[7],
+            &seen("author_responded", json_null()),
+            at(2),
+        );
+        assert!(
+            added.is_empty(),
+            "a field watched from now on starts as read"
+        );
+        assert!(!records.is_unread(7));
+        let set = records.observe(
+            Kind::Pr,
+            &[7],
+            &seen("author_responded", "yes".into()),
+            at(3),
+        );
+        assert_eq!(
+            set,
+            [Change {
+                number: 7,
+                key: "addressed".into(),
+                from: json_null(),
+                to: "yes".into()
+            }]
+        );
+        assert!(records.is_unread(7));
+        assert_eq!(records.was(7), Some("author_responded"));
+        records.mark(7, true, at(4));
+        records.observe(Kind::Pr, &[7], &[(7, status("author_responded"))], at(5));
+        assert!(!records.is_unread(7));
+        assert!(
+            !records.inbox[&7].seen.contains_key("addressed"),
+            "a field no longer watched leaves"
+        );
+    }
+
+    fn json_null() -> serde_json::Value {
+        serde_json::Value::Null
     }
 
     #[test]

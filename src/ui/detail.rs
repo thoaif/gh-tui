@@ -8,8 +8,9 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use super::text::{fit, truncate, wrap};
 use super::{Action, App, Hit, day, put_line};
-use crate::model::Checks;
-use crate::rules::{Row, Status};
+use crate::fields::Item;
+use crate::model::{Checks, Decision};
+use crate::rules::Row;
 
 /// The width of the names in front of the facts.
 const LABEL: usize = 12;
@@ -167,14 +168,9 @@ impl App {
         lines.push(Line::from(super::text::fit(branches, width)));
 
         lines.push(Line::default());
-        let color = p.status(row.status);
-        lines.push(Line::styled(
-            row.status.name(),
-            Style::new().fg(color).bold(),
-        ));
-        para(&mut lines, row.status.meaning(), Style::new().fg(p.text));
-        for line in evidence(row) {
-            para(&mut lines, &line, Style::new().fg(p.subtext0));
+        lines.extend(self.status_lines(Item::Pr(row), width));
+        if let Some(asked) = changes_asked(row) {
+            para(&mut lines, &asked, Style::new().fg(p.subtext0));
         }
 
         lines.push(Line::default());
@@ -255,6 +251,40 @@ impl App {
         lines
     }
 
+    /// The status of `item`: its name in its color, what it means, the rule that gave it,
+    /// and what the fields that rule reads hold.
+    pub(super) fn status_lines(&self, item: Item, width: usize) -> Vec<Line<'static>> {
+        let p = self.palette;
+        let field = self.status_field();
+        let cx = self.context(&self.records);
+        let mut lines = Vec::new();
+        let mut para = |text: &str, style: Style| {
+            let wrapped = wrap(text, width).into_iter();
+            lines.extend(wrapped.map(|line| Line::styled(line, style)));
+        };
+        let Some((place, rule)) = field.rule(item, &cx) else {
+            para("No status: no rule matches.", Style::new().fg(p.overlay1));
+            return lines;
+        };
+        let id = rule.then.as_str();
+        let color = self.status_color(id);
+        para(field.name_of(id), Style::new().fg(color).bold());
+        if let Some(meaning) = field
+            .option(id)
+            .and_then(|option| option.meaning.as_deref())
+        {
+            para(meaning, Style::new().fg(p.text));
+        }
+        let from = rule.from.as_ref().map(|from| format!(", {from}"));
+        let rule_text = format!("Rule {place}{}: {}", from.unwrap_or_default(), rule.when);
+        para(&rule_text, Style::new().fg(p.overlay1));
+        let values = rule.values(item, &cx);
+        if !values.is_empty() {
+            para(&values.join(", "), Style::new().fg(p.subtext0));
+        }
+        lines
+    }
+
     /// Where `row` sits in its stack, in words.
     fn stack_position(&self, row: &Row) -> String {
         let mut parts = Vec::new();
@@ -291,31 +321,25 @@ fn threads(row: &Row) -> String {
     )
 }
 
-/// The facts the status rests on.
-fn evidence(row: &Row) -> Vec<String> {
-    let mut lines = Vec::new();
-    let asked_matters = matches!(
-        row.status,
-        Status::ChangesRequested | Status::AuthorResponded
-    );
-    if let Some(asked) = row.changes_asked.as_ref().filter(|_| asked_matters) {
-        let did = |done: bool, verb: &str| {
-            if done {
-                verb.to_owned()
-            } else {
-                format!("not {verb}")
-            }
-        };
-        lines.push(format!(
-            "{} asked for changes on {}. Since then the author has {} and {}.",
-            asked.by,
-            day(asked.at),
-            did(asked.pushed, "pushed"),
-            did(asked.replied, "replied"),
-        ));
+/// The last request for changes, and what the author has done since, while GitHub's review
+/// decision still asks for changes.
+fn changes_asked(row: &Row) -> Option<String> {
+    let asked = row.changes_asked.as_ref()?;
+    if row.pr.decision != Some(Decision::ChangesRequested) {
+        return None;
     }
-    if row.status == Status::ReviewRequested {
-        lines.push(format!("Waiting on {}.", row.pr.requested.join(" and ")));
-    }
-    lines
+    let did = |done: bool, verb: &str| {
+        if done {
+            verb.to_owned()
+        } else {
+            format!("not {verb}")
+        }
+    };
+    Some(format!(
+        "{} asked for changes on {}. Since then the author has {} and {}.",
+        asked.by,
+        day(asked.at),
+        did(asked.pushed, "pushed"),
+        did(asked.replied, "replied"),
+    ))
 }

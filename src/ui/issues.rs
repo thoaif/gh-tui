@@ -8,7 +8,8 @@ use ratatui::text::{Line, Span};
 use super::detail::PanelAction;
 use super::text::{fit, wrap};
 use super::{Action, App, ago, theme};
-use crate::rules::{IssueRow, IssueStatus};
+use crate::fields::Item;
+use crate::rules::IssueRow;
 
 /// The width of the names in front of the facts in the details.
 const LABEL: usize = 12;
@@ -77,14 +78,7 @@ impl App {
         )));
 
         lines.push(Line::default());
-        lines.push(Line::styled(
-            row.status.name(),
-            Style::new().fg(p.issue_status(row.status)).bold(),
-        ));
-        para(&mut lines, row.status.meaning(), Style::new().fg(p.text));
-        for line in issue_evidence(row, now) {
-            para(&mut lines, &line, Style::new().fg(p.subtext0));
-        }
+        lines.extend(self.status_lines(Item::Issue(row), width));
         if row.quiet {
             let days = now.duration_since(issue.updated_at).as_secs() / 86_400;
             let quiet = format!(
@@ -104,7 +98,9 @@ impl App {
             ];
             match self.row(number) {
                 Some(pr) => {
-                    spans.push(Span::styled(pr.status.name(), p.status(pr.status)));
+                    let id = self.status_id(Item::Pr(pr)).unwrap_or_default();
+                    let name = self.status_field().name_of(id).to_owned();
+                    spans.push(Span::styled(name, self.status_color(id)));
                     lines.push(Line::from(fit(spans, width)));
                     for text in wrap(&pr.pr.title, width.saturating_sub(LABEL).max(8)) {
                         lines.push(Line::from(vec![label(""), Span::styled(text, p.subtext0)]));
@@ -233,75 +229,4 @@ fn comment_counts(row: &IssueRow) -> String {
         text.push_str(&format!(", among the latest {seen}"));
     }
     text
-}
-
-/// The facts the status rests on: who spoke last, and when.
-fn issue_evidence(row: &IssueRow, now: jiff::Timestamp) -> Vec<String> {
-    let issue = &row.issue;
-    let last = row.people().next_back();
-    let last_team = row.last_from_team();
-    let when = |at| ago(at, now);
-    let line = match row.status {
-        IssueStatus::FixOpen => match issue.fixes.as_slice() {
-            [one] => format!("#{one} says it closes this issue, so its review is the next step."),
-            many => format!(
-                "{} say they close this issue, so their review is the next step.",
-                many.iter()
-                    .map(|n| format!("#{n}"))
-                    .collect::<Vec<_>>()
-                    .join(" and ")
-            ),
-        },
-        IssueStatus::NeedsReply => match (last, last_team) {
-            (Some(last), Some(team)) => format!(
-                "{}, outside the team, commented {} ago, after {} commented {} ago.",
-                last.author,
-                when(last.at),
-                team.author,
-                when(team.at)
-            ),
-            _ => return Vec::new(),
-        },
-        IssueStatus::Assigned => {
-            let are = if issue.assignees.len() > 1 {
-                "are"
-            } else {
-                "is"
-            };
-            let since = match (last_team, last) {
-                (Some(team), _) => format!("The team last commented {} ago.", when(team.at)),
-                (None, Some(_)) => "Nobody on the team has commented.".to_owned(),
-                (None, None) => "Nobody has commented.".to_owned(),
-            };
-            format!("{} {are} assigned. {since}", issue.assignees.join(" and "))
-        }
-        IssueStatus::Answered => match last {
-            Some(last) => format!(
-                "{} commented {} ago. Nobody has commented since.",
-                last.author,
-                when(last.at)
-            ),
-            None => return Vec::new(),
-        },
-        IssueStatus::New => {
-            let people = row.people().count();
-            if people > 0 {
-                let comments = if people == 1 { "comment" } else { "comments" };
-                format!(
-                    "{people} {comments}, none from the team. Opened {} ago.",
-                    when(issue.created_at)
-                )
-            } else if issue.author_on_team {
-                format!(
-                    "{}, on the team, opened it {} ago. Nobody has commented or been assigned \
-                     since.",
-                    issue.author,
-                    when(issue.created_at)
-                )
-            } else {
-                format!("Opened {} ago. No comments yet.", when(issue.created_at))
-            }
-        }
-    };
-    vec![line]
 }

@@ -38,6 +38,20 @@ filter = "is:pr effort:>=4"
 columns = ["number", "title", "effort", "status", "updated"]
 sort = "-effort"
 
+# A status of your own, which the rule below gives, and Reviewed in another color. Your
+# options add to the shipped ones, and one with the id of a shipped one changes only what
+# it gives.
+[field.status]
+options = [
+  { id = "blocked", name = "Blocked", color = "red", key = 6, meaning = "A label says it waits." },
+  { id = "reviewed", color = "teal" },
+]
+
+[[field.status.extra]]
+before = "review_requested"
+when = "is:pr label:blocked"
+then = "blocked"
+
 # A status rule of your own, among the shipped ones: failing checks keep a pull request in
 # Changes Requested after the author responds. It goes just before the first shipped rule
 # that gives author_responded. `gh-tui explain NUMBER` shows where it sits.
@@ -45,6 +59,10 @@ sort = "-effort"
 before = "author_responded"
 when = "is:pr decision:changes_requested responded:yes checks:failing"
 then = "changes_requested"
+
+# Hear about more than status changes: a new label makes an item unread too.
+[unread]
+fields = ["status", "labels"]
 
 # A select field of your own, and tiles that count its options.
 [field.area]

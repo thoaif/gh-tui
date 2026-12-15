@@ -270,7 +270,8 @@ struct PrInfo<'a> {
     base: &'a str,
     head: &'a str,
     draft: bool,
-    status: &'static str,
+    /// The name of its status, or `None` when no rule gives it one.
+    status: Option<&'a str>,
     updated_at: Timestamp,
 }
 
@@ -288,18 +289,19 @@ struct Request<'a> {
     load: Option<&'a Value>,
 }
 
-/// What a plugin reads on stdin: the action, the pull requests it is about and, after a
-/// pick, the value of the item picked, or for a load, the value of the source to load.
+/// What a plugin reads on stdin: the action, the pull requests it is about with the name of
+/// each one's status and what the plugin keeps about it, and, after a pick, the value of the
+/// item picked, or for a load, the value of the source to load.
 pub fn request(
     repo: &str,
     action: &str,
-    prs: &[(&Row, Option<&Value>)],
+    prs: &[(&Row, Option<&str>, Option<&Value>)],
     picked: Option<&Value>,
     load: Option<&Value>,
 ) -> Vec<u8> {
     let prs = prs
         .iter()
-        .map(|&(row, data)| Entry {
+        .map(|&(row, status, data)| Entry {
             pr: PrInfo {
                 number: row.pr.number,
                 title: &row.pr.title,
@@ -308,7 +310,7 @@ pub fn request(
                 base: &row.pr.base,
                 head: &row.pr.head,
                 draft: row.pr.is_draft,
-                status: row.status.name(),
+                status,
                 updated_at: row.pr.updated_at,
             },
             data,

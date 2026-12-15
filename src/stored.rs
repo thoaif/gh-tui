@@ -25,6 +25,34 @@ const COMPUTED: [&str; 1] = ["status"];
 
 const RESERVED: [&str; 4] = ["pr", "issue", "merged", "all"];
 
+/// The colors of the theme's palette that an option can name, as Catppuccin names them.
+pub const COLORS: [&str; 24] = [
+    "rosewater",
+    "pink",
+    "mauve",
+    "red",
+    "peach",
+    "yellow",
+    "green",
+    "teal",
+    "sky",
+    "sapphire",
+    "blue",
+    "lavender",
+    "text",
+    "subtext1",
+    "subtext0",
+    "overlay2",
+    "overlay1",
+    "overlay0",
+    "surface2",
+    "surface1",
+    "surface0",
+    "base",
+    "mantle",
+    "crust",
+];
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FieldConfig {
@@ -83,6 +111,10 @@ pub struct OptionConfig {
     pub key: Option<u8>,
     /// The option whose tile it shares in a view of pull requests and issues.
     pub same_as: Option<String>,
+    /// A shorter name, for where the name does not fit.
+    pub short: Option<String>,
+    /// What the option means, which the details print under its name.
+    pub meaning: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -129,6 +161,10 @@ impl<'de> Deserialize<'de> for OptionConfig {
             key: Option<u8>,
             #[serde(default)]
             same_as: Option<String>,
+            #[serde(default)]
+            short: Option<String>,
+            #[serde(default)]
+            meaning: Option<String>,
         }
 
         struct Either;
@@ -154,6 +190,8 @@ impl<'de> Deserialize<'de> for OptionConfig {
                     color,
                     key,
                     same_as,
+                    short,
+                    meaning,
                 } = Table::deserialize(MapAccessDeserializer::new(map))?;
                 Ok(OptionConfig {
                     id,
@@ -161,6 +199,8 @@ impl<'de> Deserialize<'de> for OptionConfig {
                     color,
                     key,
                     same_as,
+                    short,
+                    meaning,
                 })
             }
         }
@@ -299,6 +339,12 @@ pub(crate) fn choices(options: &[OptionConfig]) -> Result<Vec<Choice>, String> {
                 "the option `{id}` needs a `key` from 1 to 9, a number key"
             ));
         }
+        if let Some(color) = option.color.as_deref().filter(|c| !COLORS.contains(c)) {
+            return Err(format!(
+                "the option `{id}` has the color `{color}`, which is not one of the theme's: {}",
+                COLORS.join(", ")
+            ));
+        }
     }
     Ok(choices)
 }
@@ -341,7 +387,7 @@ pub(crate) fn check_key(key: &str) -> Result<(), String> {
             "a filter reads `{key}` as a part of a unit or as all:, so yours needs another key"
         ));
     }
-    if Registry::new([]).get(key).is_some() {
+    if Registry::builtin([]).get(key).is_some() {
         return Err(format!(
             "gh-tui has a field `{key}` already, so yours needs another key"
         ));
@@ -762,9 +808,12 @@ mod tests {
                 "is not a field key",
             ),
             (
-                "[field.status]\noptions = [\"a\"]",
-                "`options`: gh-tui knows only the status options it ships for now, so \
-                 [field.status] takes only `rules` and `extra`",
+                "[field.status]\ntype = \"select\"",
+                "`type` is for a field you set, and rules work out this one",
+            ),
+            (
+                "[field.x]\noptions = [{ id = \"a\", color = \"grene\" }]",
+                "the option `a` has the color `grene`, which is not one of the theme's",
             ),
             ("[field.label]\ntype = \"tags\"", "a field `label` already"),
             (

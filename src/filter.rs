@@ -1497,9 +1497,9 @@ mod tests {
 
         use super::super::*;
         use crate::fields::{Context, Item, Registry};
-        use crate::model::{Issue, IssueComment, Pr, ReviewState, Threads};
-        use crate::records::{self, Records};
-        use crate::rules::{IssueRow, IssueStatus, Row, Status};
+        use crate::model::{Decision, Issue, IssueComment, Pr, ReviewState, Threads};
+        use crate::records::{self, Records, STATUS, Seen};
+        use crate::rules::{IssueRow, Row};
 
         fn at(day: i8) -> Timestamp {
             format!("2026-12-{day:02}T12:00:00Z").parse().unwrap()
@@ -1518,7 +1518,7 @@ mod tests {
                     is_draft: false,
                     is_fork: false,
                     updated_at: at(3),
-                    decision: None,
+                    decision: Some(Decision::ChangesRequested),
                     labels: vec!["ui".into()],
                     assignees: vec!["cat".into()],
                     requested: vec!["bob".into()],
@@ -1529,7 +1529,6 @@ mod tests {
                     threads: Threads::default(),
                     closes: Vec::new(),
                 },
-                status: Status::ChangesRequested,
                 standing: vec![("dan".into(), ReviewState::ChangesRequested)],
                 changes_asked: None,
                 depends_on: Some(5),
@@ -1560,7 +1559,6 @@ mod tests {
                     latest: None,
                     fixes: vec![7, 8],
                 },
-                status: IssueStatus::FixOpen,
                 quiet: true,
             }
         }
@@ -1750,12 +1748,18 @@ mod tests {
             let rows = [Item::Pr(&pr), Item::Issue(&issue)];
             let mut records = Records::default();
             let pull = records::Kind::Pr;
-            records.observe(pull, &[7], &[(7, "author_responded")], at(1));
-            records.observe(records::Kind::Issue, &[9], &[(9, "fix_open")], at(1));
+            let status = |id: &str| Seen::from([(STATUS.to_owned(), id.into())]);
+            records.observe(pull, &[7], &[(7, status("author_responded"))], at(1));
+            records.observe(
+                records::Kind::Issue,
+                &[9],
+                &[(9, status("fix_open"))],
+                at(1),
+            );
             let passing = |query, records: &Records| passing_with(query, &rows, records);
             assert_eq!(passing("is:unread", &records), [0; 0], "the first read");
             assert_eq!(passing("is:read", &records), [7, 9]);
-            records.observe(pull, &[7], &[(7, "changes_requested")], at(9));
+            records.observe(pull, &[7], &[(7, status("changes_requested"))], at(9));
             assert_eq!(passing("is:unread", &records), [7]);
             assert_eq!(passing("is:read", &records), [9]);
             assert_eq!(passing("was:author_responded", &records), [7]);

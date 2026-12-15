@@ -1,16 +1,15 @@
 //! What this program works out from what GitHub says: which pull requests are listed, the
-//! review status of each, and which one each is stacked on; and whose move each open issue
-//! waits for. The statuses come from the rules of `status` in `defaults.toml`, or the
-//! config's, through [`crate::computed`]; this module works out what those rules read.
-//! Every function here is pure.
+//! reviews that stand on each, and which one each is stacked on; and who spoke last on each
+//! open issue. The statuses are a field that the rules of `status` in `defaults.toml`, or
+//! the config's, work out through [`crate::computed`]; this module works out what those
+//! rules read. Every function here is pure.
 
 use std::collections::{BTreeMap, HashMap};
 
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 
-use crate::computed::{self, Computed};
-use crate::fields::Item;
+use crate::computed::Computed;
 use crate::model::{Issue, IssueComment, Issues, Pr, ReviewState, Snapshot};
 use crate::stored::FieldConfig;
 
@@ -29,76 +28,6 @@ pub struct RepoRules {
     pub field: BTreeMap<String, FieldConfig>,
     #[serde(skip)]
     pub computed: Computed,
-}
-
-/// In the order the tiles and the number keys use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Status {
-    NotReviewed,
-    ReviewRequested,
-    ChangesRequested,
-    AuthorResponded,
-    Reviewed,
-}
-
-impl Status {
-    pub const ALL: [Self; 5] = [
-        Self::NotReviewed,
-        Self::ReviewRequested,
-        Self::ChangesRequested,
-        Self::AuthorResponded,
-        Self::Reviewed,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::NotReviewed => "Not Reviewed",
-            Self::ReviewRequested => "Review Requested",
-            Self::ChangesRequested => "Changes Requested",
-            Self::AuthorResponded => "Author Responded",
-            Self::Reviewed => "Reviewed",
-        }
-    }
-
-    /// The name the records file keeps it by: `changes_requested`.
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::NotReviewed => "not_reviewed",
-            Self::ReviewRequested => "review_requested",
-            Self::ChangesRequested => "changes_requested",
-            Self::AuthorResponded => "author_responded",
-            Self::Reviewed => "reviewed",
-        }
-    }
-
-    pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|status| status.id() == id)
-    }
-
-    pub fn short_name(self) -> &'static str {
-        match self {
-            Self::NotReviewed => "Not reviewed",
-            Self::ReviewRequested => "Requested",
-            Self::ChangesRequested => "Changes",
-            Self::AuthorResponded => "Responded",
-            Self::Reviewed => "Reviewed",
-        }
-    }
-
-    pub fn meaning(self) -> &'static str {
-        match self {
-            Self::NotReviewed => "Nobody has reviewed it and no review is requested.",
-            Self::ReviewRequested => "A review is requested and still open.",
-            Self::ChangesRequested => {
-                "A reviewer asked for changes. No answer from the author yet."
-            }
-            Self::AuthorResponded => {
-                "The author pushed and replied since the last request for changes. Nothing has \
-                 said yet whether that deals with it."
-            }
-            Self::Reviewed => "Reviewed, with no changes requested and no review open.",
-        }
-    }
 }
 
 /// The last request for changes and what the author has done since.
@@ -122,7 +51,6 @@ impl ChangesAsked {
 #[derive(Clone, Debug)]
 pub struct Row {
     pub pr: Pr,
-    pub status: Status,
     /// Each reviewer's latest review that still stands, leaving out the author's own.
     pub standing: Vec<(String, ReviewState)>,
     pub changes_asked: Option<ChangesAsked>,
@@ -147,12 +75,12 @@ pub fn rows(snapshot: &Snapshot, rules: &RepoRules) -> Vec<Row> {
         .filter(|pr| !rules.skip_bases.contains(&pr.base))
         .map(|pr| {
             let depends_on = owner.get(pr.base.as_str()).copied();
-            row(pr, rules, depends_on, snapshot.fetched_at)
+            row(pr, rules, depends_on)
         })
         .collect()
 }
 
-fn row(pr: &Pr, rules: &RepoRules, depends_on: Option<u64>, now: Timestamp) -> Row {
+fn row(pr: &Pr, rules: &RepoRules, depends_on: Option<u64>) -> Row {
     let mut standing: Vec<(&str, ReviewState)> = Vec::new();
     let mut reviews: Vec<_> = pr.reviews.iter().collect();
     reviews.sort_by_key(|review| review.at);
@@ -167,23 +95,15 @@ fn row(pr: &Pr, rules: &RepoRules, depends_on: Option<u64>, now: Timestamp) -> R
             None => standing.push(latest),
         }
     }
-    let mut row = Row {
+    Row {
         pr: pr.clone(),
-        status: Status::NotReviewed,
         standing: standing
             .into_iter()
             .map(|(who, state)| (who.to_owned(), state))
             .collect(),
         changes_asked: changes_asked(pr),
         depends_on,
-    };
-    let status = rules
-        .computed
-        .value("status", Item::Pr(&row), &computed::context(now));
-    row.status = status
-        .and_then(Status::from_id)
-        .expect("the status rules give every pull request a status");
-    row
+    }
 }
 
 fn ignored(rules: &RepoRules, login: &str) -> bool {
@@ -293,79 +213,10 @@ fn node(number: u64, children: &HashMap<u64, Vec<u64>>) -> Node {
     }
 }
 
-/// Whose move an open issue waits for. Each borrows the color and number key of the pull
-/// request status that means the same move. In the order the tiles and the number keys use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum IssueStatus {
-    New,
-    Assigned,
-    Answered,
-    NeedsReply,
-    FixOpen,
-}
-
-impl IssueStatus {
-    pub const ALL: [Self; 5] = [
-        Self::New,
-        Self::Assigned,
-        Self::Answered,
-        Self::NeedsReply,
-        Self::FixOpen,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::New => "New",
-            Self::Assigned => "Assigned",
-            Self::Answered => "Answered",
-            Self::NeedsReply => "Needs Reply",
-            Self::FixOpen => "Fix Open",
-        }
-    }
-
-    /// The name the records file keeps it by: `needs_reply`.
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::New => "new",
-            Self::Assigned => "assigned",
-            Self::Answered => "answered",
-            Self::NeedsReply => "needs_reply",
-            Self::FixOpen => "fix_open",
-        }
-    }
-
-    pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|status| status.id() == id)
-    }
-
-    pub fn short_name(self) -> &'static str {
-        match self {
-            Self::New => "New",
-            Self::Assigned => "Assigned",
-            Self::Answered => "Answered",
-            Self::NeedsReply => "Reply",
-            Self::FixOpen => "Fix open",
-        }
-    }
-
-    pub fn meaning(self) -> &'static str {
-        match self {
-            Self::New => "Nobody on the team has commented, and nobody is assigned.",
-            Self::Assigned => "Someone is assigned, and no pull request will close it yet.",
-            Self::Answered => {
-                "Someone on the team commented last, so the next move is the other side's."
-            }
-            Self::NeedsReply => "Someone outside the team commented after the team did.",
-            Self::FixOpen => "An open pull request will close it when it merges.",
-        }
-    }
-}
-
-/// One open issue with its status worked out.
+/// One open issue with what is worked out from it.
 #[derive(Clone, Debug)]
 pub struct IssueRow {
     pub issue: Issue,
-    pub status: IssueStatus,
     /// No comment or change for the number of days the config calls quiet.
     pub quiet: bool,
 }
@@ -396,96 +247,104 @@ impl IssueRow {
 
 /// The open issues, ordered by number. An issue with no change for `quiet_days` days at
 /// `now` is quiet.
-pub fn issue_rows(
-    issues: &Issues,
-    rules: &RepoRules,
-    now: Timestamp,
-    quiet_days: u32,
-) -> Vec<IssueRow> {
+pub fn issue_rows(issues: &Issues, now: Timestamp, quiet_days: u32) -> Vec<IssueRow> {
     issues
         .issues
         .iter()
-        .map(|issue| issue_row(issue, rules, now, quiet_days))
+        .map(|issue| issue_row(issue, now, quiet_days))
         .collect()
 }
 
-/// One issue with its status worked out, as [`issue_rows`] gives it.
-pub fn issue_row(issue: &Issue, rules: &RepoRules, now: Timestamp, quiet_days: u32) -> IssueRow {
+/// One issue, as [`issue_rows`] gives it.
+pub fn issue_row(issue: &Issue, now: Timestamp, quiet_days: u32) -> IssueRow {
     let quiet_for = SignedDuration::from_hours(24 * i64::from(quiet_days));
-    let mut row = IssueRow {
+    IssueRow {
         issue: issue.clone(),
-        status: IssueStatus::New,
         quiet: quiet_days > 0 && now.duration_since(issue.updated_at) >= quiet_for,
-    };
-    let status = rules
-        .computed
-        .value("status", Item::Issue(&row), &computed::context(now));
-    row.status = status
-        .and_then(IssueStatus::from_id)
-        .expect("the status rules give every issue a status");
-    row
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fields::{Context, Item, Kind};
     use crate::model::{Comment, Decision, Review, Threads};
+    use crate::records::Records;
 
     /// The status `row` gave in Rust, before its rules moved to `defaults.toml`.
-    fn rust_status(row: &Row) -> Status {
+    fn rust_status(row: &Row) -> &'static str {
         if row.pr.decision == Some(Decision::ChangesRequested) {
             match &row.changes_asked {
-                Some(asked) if asked.responded() => Status::AuthorResponded,
-                _ => Status::ChangesRequested,
+                Some(asked) if asked.responded() => "author_responded",
+                _ => "changes_requested",
             }
         } else if !row.pr.requested.is_empty() {
-            Status::ReviewRequested
+            "review_requested"
         } else if !row.standing.is_empty() {
-            Status::Reviewed
+            "reviewed"
         } else {
-            Status::NotReviewed
+            "not_reviewed"
         }
     }
 
     /// The status `issue_row` gave in Rust, before its rules moved to `defaults.toml`.
-    fn rust_issue_status(issue: &Issue) -> IssueStatus {
+    fn rust_issue_status(issue: &Issue) -> &'static str {
         if !issue.fixes.is_empty() {
-            return IssueStatus::FixOpen;
+            return "fix_open";
         }
         let people: Vec<&IssueComment> = issue.comments.iter().filter(|c| !c.is_bot).collect();
         let last_team = people.iter().rposition(|c| c.on_team);
         if let Some(at) = last_team
             && people[at + 1..].iter().any(|c| !c.on_team)
         {
-            return IssueStatus::NeedsReply;
+            return "needs_reply";
         }
         if !issue.assignees.is_empty() {
-            IssueStatus::Assigned
+            "assigned"
         } else if last_team.is_some() {
-            IssueStatus::Answered
+            "answered"
         } else {
-            IssueStatus::New
+            "new"
         }
     }
 
+    /// The status that the rules of `rules` give `item`, as the TUI and `list` read it: a
+    /// field, here with nothing in the records file.
+    fn given<'r>(rules: &'r RepoRules, item: Item) -> &'r str {
+        let records = Records::default();
+        let cx = Context {
+            viewer: "me",
+            now: at(8),
+            records: &records,
+            marks: Vec::new(),
+        };
+        let status = rules.computed.value("status", item, &cx);
+        status.expect("the shipped rules give every pull request and issue a status")
+    }
+
     fn row(pr: &Pr, rules: &RepoRules, depends_on: Option<u64>) -> Row {
-        let row = super::row(pr, rules, depends_on, at(8));
-        assert_eq!(row.status, rust_status(&row), "{pr:?}");
+        let row = super::row(pr, rules, depends_on);
+        assert_eq!(given(rules, Item::Pr(&row)), rust_status(&row), "{pr:?}");
         row
     }
 
     fn rows(snapshot: &Snapshot, rules: &RepoRules) -> Vec<Row> {
         let rows = super::rows(snapshot, rules);
         for row in &rows {
-            assert_eq!(row.status, rust_status(row), "{row:?}");
+            assert_eq!(given(rules, Item::Pr(row)), rust_status(row), "{row:?}");
         }
         rows
     }
 
-    fn issue_status(issue: &Issue) -> IssueStatus {
-        let row = issue_row(issue, &RepoRules::default(), at(31), 0);
-        assert_eq!(row.status, rust_issue_status(issue), "{issue:?}");
-        row.status
+    fn issue_status(issue: &Issue) -> &'static str {
+        let row = issue_row(issue, at(31), 0);
+        let rules = RepoRules::default();
+        assert_eq!(
+            given(&rules, Item::Issue(&row)),
+            rust_issue_status(issue),
+            "{issue:?}"
+        );
+        rust_issue_status(issue)
     }
 
     #[test]
@@ -497,21 +356,34 @@ mod tests {
             include_drafts: true,
             ..RepoRules::default()
         };
-        let mut statuses: Vec<Status> = rows(&snapshot, &every).iter().map(|r| r.status).collect();
+        let shipped = RepoRules::default();
+        let status = shipped.computed.get("status").unwrap();
+        let options = |kind: Kind| -> Vec<&str> {
+            let ids = status.options.iter().map(|option| option.id.as_str());
+            let mut ids: Vec<&str> = ids.filter(|id| status.gives(id, kind)).collect();
+            ids.sort();
+            ids
+        };
+        let mut statuses: Vec<&str> = rows(&snapshot, &every).iter().map(rust_status).collect();
         statuses.sort();
         statuses.dedup();
-        assert_eq!(statuses, Status::ALL, "a pull request for every status");
+        assert_eq!(
+            statuses,
+            options(Kind::Pr),
+            "a pull request for every status"
+        );
 
         let issues = include_str!("../tests/fixtures/issues.json");
         let issues = crate::github::parse_issues("acme/rocket", issues, now).unwrap();
         let mut statuses = Vec::new();
-        for row in issue_rows(&issues, &RepoRules::default(), now, 30) {
-            assert_eq!(row.status, rust_issue_status(&row.issue), "{row:?}");
-            statuses.push(row.status);
+        for row in issue_rows(&issues, now, 30) {
+            let given = given(&shipped, Item::Issue(&row));
+            assert_eq!(given, rust_issue_status(&row.issue), "{row:?}");
+            statuses.push(given);
         }
         statuses.sort();
         statuses.dedup();
-        assert_eq!(statuses, IssueStatus::ALL, "an issue for every status");
+        assert_eq!(statuses, options(Kind::Issue), "an issue for every status");
     }
 
     #[test]
@@ -533,18 +405,75 @@ mod tests {
         let rules = config.rules("acme/rocket");
         let mut pr = pr(1);
         pr.requested = vec!["bob".into()];
-        assert_eq!(status(&pr), Status::ReviewRequested);
+        assert_eq!(status(&pr), "review_requested");
         pr.labels = vec!["blocked".into()];
-        assert_eq!(
-            super::row(&pr, &rules, None, at(8)).status,
-            Status::ChangesRequested
-        );
+        let row = super::row(&pr, &rules, None);
+        assert_eq!(given(&rules, Item::Pr(&row)), "changes_requested");
         let mut issue = issue(1);
         issue.assignees = vec!["ann".into()];
         issue.labels = vec!["question".into()];
-        assert_eq!(issue_status(&issue), IssueStatus::Assigned);
-        let row = issue_row(&issue, &rules, at(31), 0);
-        assert_eq!(row.status, IssueStatus::Answered);
+        assert_eq!(issue_status(&issue), "assigned");
+        let row = issue_row(&issue, at(31), 0);
+        assert_eq!(given(&rules, Item::Issue(&row)), "answered");
+    }
+
+    #[test]
+    fn a_row_holds_no_status_and_the_rules_read_the_records_file() {
+        let config: crate::config::Config = toml::from_str(
+            r#"
+            [field.addressed]
+            on = "pr"
+            options = ["yes", "partly", "no"]
+
+            [[field.status.extra]]
+            before = "changes_requested"
+            when = "is:pr decision:changes_requested addressed:partly,no"
+            then = "changes_requested"
+
+            [[field.status.extra]]
+            before = "author_responded"
+            when = "is:pr decision:changes_requested addressed:yes assignees:@me"
+            then = "reviewed"
+            "#,
+        )
+        .unwrap();
+        let rules = config.rules("acme/rocket");
+        assert_eq!(rules.computed.problems(), []);
+        let mut pr = pr(1);
+        pr.decision = Some(Decision::ChangesRequested);
+        pr.assignees = vec!["me".into()];
+        let row = super::row(&pr, &rules, None);
+        let mut records = Records::default();
+        let status = |records: &Records, viewer: &str| -> String {
+            let cx = Context {
+                viewer,
+                now: at(8),
+                records,
+                marks: Vec::new(),
+            };
+            let status = rules.computed.value("status", Item::Pr(&row), &cx);
+            status.unwrap().to_owned()
+        };
+        assert_eq!(status(&records, "me"), "changes_requested");
+        let addressed = |v: &str| crate::records::FieldValue {
+            v: v.into(),
+            by: "me".into(),
+            at: at(8),
+            basis: crate::records::basis(&row.pr),
+            until: "change".into(),
+            why: None,
+        };
+        records.set_field(1, "addressed", Some(addressed("yes")));
+        assert_eq!(
+            status(&records, "me"),
+            "reviewed",
+            "the same row, and a value set by hand"
+        );
+        assert_eq!(
+            status(&records, "ann"),
+            "changes_requested",
+            "@me is the viewer"
+        );
     }
 
     fn at(day: i8) -> Timestamp {
@@ -584,29 +513,29 @@ mod tests {
         }
     }
 
-    fn status(pr: &Pr) -> Status {
-        row(pr, &RepoRules::default(), None).status
+    fn status(pr: &Pr) -> &'static str {
+        rust_status(&row(pr, &RepoRules::default(), None))
     }
 
     #[test]
     fn a_pull_request_nobody_touched_is_not_reviewed() {
-        assert_eq!(status(&pr(1)), Status::NotReviewed);
+        assert_eq!(status(&pr(1)), "not_reviewed");
     }
 
     #[test]
     fn the_authors_own_review_does_not_count() {
         let mut pr = pr(1);
         pr.reviews = vec![review("author", ReviewState::Commented, 2)];
-        assert_eq!(status(&pr), Status::NotReviewed);
+        assert_eq!(status(&pr), "not_reviewed");
     }
 
     #[test]
     fn an_open_request_outranks_a_comment_review() {
         let mut pr = pr(1);
         pr.reviews = vec![review("ann", ReviewState::Commented, 2)];
-        assert_eq!(status(&pr), Status::Reviewed);
+        assert_eq!(status(&pr), "reviewed");
         pr.requested = vec!["bob".into()];
-        assert_eq!(status(&pr), Status::ReviewRequested);
+        assert_eq!(status(&pr), "review_requested");
     }
 
     #[test]
@@ -614,36 +543,28 @@ mod tests {
         let mut pr = pr(1);
         pr.decision = Some(Decision::ChangesRequested);
         pr.reviews = vec![review("ann", ReviewState::ChangesRequested, 3)];
-        assert_eq!(status(&pr), Status::ChangesRequested);
+        assert_eq!(status(&pr), "changes_requested");
 
         pr.pushed_at = Some(at(4));
-        assert_eq!(
-            status(&pr),
-            Status::ChangesRequested,
-            "a push with no reply"
-        );
+        assert_eq!(status(&pr), "changes_requested", "a push with no reply");
 
         pr.comments = vec![Comment {
             author: "author".into(),
             is_bot: false,
             at: at(2),
         }];
-        assert_eq!(
-            status(&pr),
-            Status::ChangesRequested,
-            "the comment is older"
-        );
+        assert_eq!(status(&pr), "changes_requested", "the comment is older");
 
         pr.reviews.push(review("author", ReviewState::Commented, 4));
         assert_eq!(
             status(&pr),
-            Status::AuthorResponded,
+            "author_responded",
             "a thread answer is a reply"
         );
 
         pr.reviews
             .push(review("ann", ReviewState::ChangesRequested, 5));
-        assert_eq!(status(&pr), Status::ChangesRequested, "asked again since");
+        assert_eq!(status(&pr), "changes_requested", "asked again since");
     }
 
     #[test]
@@ -665,7 +586,7 @@ mod tests {
             ignore_reviewers: vec!["review-bot".into()],
             ..RepoRules::default()
         };
-        assert_eq!(row(&pr, &rules, None).status, Status::NotReviewed);
+        assert_eq!(rust_status(&row(&pr, &rules, None)), "not_reviewed");
     }
 
     fn snapshot(prs: Vec<Pr>) -> Snapshot {
@@ -773,27 +694,23 @@ mod tests {
     #[test]
     fn an_issue_waits_on_whoever_did_not_speak_last() {
         let mut issue = issue(1);
-        assert_eq!(issue_status(&issue), IssueStatus::New);
+        assert_eq!(issue_status(&issue), "new");
         issue.comments = vec![said("visitor", false, 2)];
-        assert_eq!(
-            issue_status(&issue),
-            IssueStatus::New,
-            "nobody on the team yet"
-        );
+        assert_eq!(issue_status(&issue), "new", "nobody on the team yet");
         issue.comments.push(said("ann", true, 3));
-        assert_eq!(issue_status(&issue), IssueStatus::Answered);
+        assert_eq!(issue_status(&issue), "answered");
         issue.comments.push(said("reporter", false, 4));
-        assert_eq!(issue_status(&issue), IssueStatus::NeedsReply);
+        assert_eq!(issue_status(&issue), "needs_reply");
         issue.assignees = vec!["ann".into()];
         assert_eq!(
             issue_status(&issue),
-            IssueStatus::NeedsReply,
+            "needs_reply",
             "a reply shows on an assigned issue"
         );
         issue.comments.push(said("ann", true, 5));
-        assert_eq!(issue_status(&issue), IssueStatus::Assigned);
+        assert_eq!(issue_status(&issue), "assigned");
         issue.fixes = vec![108];
-        assert_eq!(issue_status(&issue), IssueStatus::FixOpen);
+        assert_eq!(issue_status(&issue), "fix_open");
     }
 
     #[test]
@@ -801,11 +718,11 @@ mod tests {
         let mut issue = issue(1);
         issue.comments = vec![said("ann", true, 2), said("ci", false, 3)];
         issue.comments[1].is_bot = true;
-        assert_eq!(issue_status(&issue), IssueStatus::Answered);
+        assert_eq!(issue_status(&issue), "answered");
         issue.comments[1].on_team = true;
         issue.comments.push(said("dependabot", false, 4));
         issue.comments[2].is_bot = true;
-        assert_eq!(issue_status(&issue), IssueStatus::Answered);
+        assert_eq!(issue_status(&issue), "answered");
     }
 
     #[test]
@@ -821,7 +738,7 @@ mod tests {
             issues: vec![quiet, busy],
         };
         let flags = |days| -> Vec<bool> {
-            issue_rows(&issues, &RepoRules::default(), at(31), days)
+            issue_rows(&issues, at(31), days)
                 .iter()
                 .map(|row| row.quiet)
                 .collect()
@@ -843,21 +760,6 @@ mod tests {
         assert_eq!(
             (stacks[0].base.as_str(), &stacks[0].singles[..]),
             ("branch-1", &[2][..])
-        );
-    }
-
-    #[test]
-    fn every_status_comes_back_from_its_id() {
-        for status in Status::ALL {
-            assert_eq!(Status::from_id(status.id()), Some(status));
-        }
-        for status in IssueStatus::ALL {
-            assert_eq!(IssueStatus::from_id(status.id()), Some(status));
-        }
-        assert_eq!(
-            Status::from_id("Changes Requested"),
-            None,
-            "a name is not an id"
         );
     }
 }
