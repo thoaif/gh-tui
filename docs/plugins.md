@@ -116,8 +116,8 @@ writes a request as JSON to stdin, closes it, and reads a reply as JSON from std
 }
 ```
 
-`data` is what the plugin keeps about that pull request, or `null`. `status` is one of the
-five status names. After a pick, the request also has `picked`: the `value` of the item
+`data` is what the plugin keeps about that pull request, or `null`. `status` is the name of
+its status, such as `Not Reviewed`, or `null` when no rule gives it one. After a pick, the request also has `picked`: the `value` of the item
 picked. For a load, it has `load`: the `value` of the source.
 
 ### The reply

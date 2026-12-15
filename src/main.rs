@@ -6,12 +6,15 @@ use clap::{Parser, Subcommand};
 use jiff::Timestamp;
 use serde::Serialize;
 
+use gh_tui::computed;
 use gh_tui::config::{self, Config};
 use gh_tui::fields::{self, Context, Item, Registry, Value};
 use gh_tui::filter::{self, Query};
 use gh_tui::github;
-use gh_tui::records::{self, FieldValue, Kind, Record, Records, Standing, basis, issue_basis};
-use gh_tui::rules::{self, IssueRow, IssueStatus, RepoRules, Row, Status};
+use gh_tui::records::{
+    self, FieldValue, Kind, Record, Records, Seen, Standing, basis, issue_basis,
+};
+use gh_tui::rules::{self, IssueRow, RepoRules, Row};
 use gh_tui::stored::{self, Setting};
 use gh_tui::units::{self, Parts};
 use gh_tui::views;
@@ -388,25 +391,25 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
         issues: show_issues,
         viewer: needs_viewer,
     } = reads(listed.issues, query.as_ref());
-    let read_prs = show_prs || needs_viewer;
+    // The viewer comes with the pull requests.
+    let read_prs = show_prs || needs_viewer || rules.computed.names_me();
 
     let path = records::path(repo)?;
-    let mut records = None;
+    let mut records = Records::load(&path)?;
     let mut viewer = String::new();
     let mut fetched_at = None;
     let mut prs = None;
+    let watching = &config.unread.fields;
     if read_prs {
         let snapshot = github::fetch(repo)?;
         let rows = rules::rows(&snapshot, &rules);
         let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
-        let statuses: Vec<(u64, &str)> = rows
-            .iter()
-            .map(|row| (row.pr.number, row.status.id()))
-            .collect();
-        records = Some(Records::update(&path, |records| {
-            records.observe(Kind::Pr, &open, &statuses, snapshot.fetched_at);
-        })?);
         viewer = snapshot.viewer;
+        records = Records::update(&path, |records| {
+            let items = rows.iter().map(Item::Pr);
+            let seen = watched(&registry, watching, items, &viewer, records);
+            records.observe(Kind::Pr, &open, &seen, snapshot.fetched_at);
+        })?;
         fetched_at = Some(snapshot.fetched_at);
         prs = show_prs.then_some(rows);
     }
@@ -417,20 +420,17 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
             bail!("{repo} has issues turned off on GitHub");
         }
         if read.enabled {
-            let rows = rules::issue_rows(&read, &rules, Timestamp::now(), config.quiet_days);
+            let rows = rules::issue_rows(&read, Timestamp::now(), config.quiet_days);
             let open: Vec<u64> = rows.iter().map(|row| row.issue.number).collect();
-            let statuses: Vec<(u64, &str)> = rows
-                .iter()
-                .map(|row| (row.issue.number, row.status.id()))
-                .collect();
-            records = Some(Records::update(&path, |records| {
-                records.observe(Kind::Issue, &open, &statuses, read.fetched_at);
-            })?);
+            records = Records::update(&path, |records| {
+                let items = rows.iter().map(Item::Issue);
+                let seen = watched(&registry, watching, items, &viewer, records);
+                records.observe(Kind::Issue, &open, &seen, read.fetched_at);
+            })?;
             fetched_at.get_or_insert(read.fetched_at);
             issues = Some(rows);
         }
     }
-    let records = records.unwrap_or_default();
     let cx = Context {
         viewer: &viewer,
         now: Timestamp::now(),
@@ -457,27 +457,30 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
         }
     }
 
+    let status = status_field(&rules);
     if listed.json {
         let listing = Listing {
             repo,
             fetched_at: fetched_at.unwrap_or_else(Timestamp::now),
             prs: prs
                 .as_ref()
-                .map(|rows| rows.iter().map(|row| entry(row, &records)).collect()),
-            issues: issues
-                .as_ref()
-                .map(|rows| rows.iter().map(|row| issue_entry(row, &records)).collect()),
+                .map(|rows| rows.iter().map(|row| entry(row, status, &cx)).collect()),
+            issues: issues.as_ref().map(|rows| {
+                let entries = rows.iter().map(|row| issue_entry(row, status, &cx));
+                entries.collect()
+            }),
         };
         println!("{}", serde_json::to_string_pretty(&listing)?);
         return Ok(());
     }
+    let name = |item: Item| status.value(item, &cx).map_or("", |id| status.name_of(id));
     if let Some(rows) = &prs {
         for row in rows {
             println!(
                 "{} #{:<5} {:<18} {:<6} {:<24} {}",
                 dot(&records, row.pr.number),
                 row.pr.number,
-                row.status.name(),
+                name(Item::Pr(row)),
                 notes(records.standing(&row.pr)),
                 printable(&row.pr.base),
                 printable(&row.pr.title)
@@ -491,7 +494,7 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
                 "{} #{:<5} {:<12} {:<6} {:<6} {}",
                 dot(&records, row.issue.number),
                 row.issue.number,
-                row.status.name(),
+                name(Item::Issue(row)),
                 if row.quiet { "quiet" } else { "" },
                 notes(records.issue_standing(&row.issue)),
                 printable(&row.issue.title)
@@ -517,31 +520,31 @@ fn explain(repo: &str, config: &Config, number: u64, key: &str) -> Result<()> {
         );
     }
     let snapshot = github::fetch(repo)?;
+    let records = Records::load(&records::path(repo)?)?;
     let every = RepoRules {
         include_drafts: true,
         skip_bases: Vec::new(),
         ..rules.clone()
     };
     let rows = rules::rows(&snapshot, &every);
-    let records = Records::load(&records::path(repo)?)?;
-    let cx = |now| Context {
+    let cx = Context {
         viewer: &snapshot.viewer,
-        now,
+        now: snapshot.fetched_at,
         records: &records,
         marks: Vec::new(),
     };
     let explained = match rows.iter().find(|row| row.pr.number == number) {
-        Some(row) => rules
-            .computed
-            .explain(key, Item::Pr(row), &cx(snapshot.fetched_at)),
+        Some(row) => rules.computed.explain(key, Item::Pr(row), &cx),
         None => {
             let issues = github::fetch_issues(repo)?;
             let now = Timestamp::now();
-            let rows = rules::issue_rows(&issues, &rules, now, config.quiet_days);
+            let rows = rules::issue_rows(&issues, now, config.quiet_days);
             let Some(row) = rows.iter().find(|row| row.issue.number == number) else {
                 bail!("#{number} is not an open pull request or issue in {repo}");
             };
-            rules.computed.explain(key, Item::Issue(row), &cx(now))
+            rules
+                .computed
+                .explain(key, Item::Issue(row), &Context { now, ..cx })
         }
     };
     print!("{}", explained.unwrap_or_default());
@@ -575,7 +578,7 @@ fn set(repo: &str, config: &Config, number: u64, setting: Setting) -> Result<()>
         Some(row) => Item::Pr(row),
         None => {
             let read = github::fetch_issues(repo)?;
-            issues = rules::issue_rows(&read, &rules, Timestamp::now(), config.quiet_days);
+            issues = rules::issue_rows(&read, Timestamp::now(), config.quiet_days);
             match issues.iter().find(|row| row.issue.number == number) {
                 Some(row) => Item::Issue(row),
                 None => bail!("#{number} is not an open pull request or issue in {repo}"),
@@ -625,7 +628,7 @@ fn set_all(repo: &str, config: &Config, filter: &str, setting: Setting) -> Resul
     let mut issues = Vec::new();
     if on_issues {
         let read = github::fetch_issues(repo)?;
-        issues = rules::issue_rows(&read, &rules, Timestamp::now(), config.quiet_days);
+        issues = rules::issue_rows(&read, Timestamp::now(), config.quiet_days);
     }
     let path = records::path(repo)?;
     let records = Records::load(&path)?;
@@ -723,7 +726,7 @@ fn list_units(repo: &str, config: &Config, query: Option<&Query>) -> Result<()> 
     );
     let rules = config.rules(repo);
     let prs = units::rows(&snapshot, &rules);
-    let issue_rows = rules::issue_rows(&issues, &rules, Timestamp::now(), config.quiet_days);
+    let issue_rows = rules::issue_rows(&issues, Timestamp::now(), config.quiet_days);
     let cx = Context {
         viewer: &snapshot.viewer,
         now: Timestamp::now(),
@@ -781,6 +784,29 @@ fn parts(unit: &Parts) -> String {
     all.join(", ")
 }
 
+fn status_field(rules: &RepoRules) -> &computed::Field {
+    let status = rules.computed.get("status");
+    status.expect("gh-tui ships the rules of status")
+}
+
+/// The values of the fields `keys` on each of `items`, as the inbox keeps them.
+fn watched<'a>(
+    registry: &Registry,
+    keys: &[String],
+    items: impl Iterator<Item = Item<'a>>,
+    viewer: &str,
+    records: &Records,
+) -> Vec<(u64, Seen)> {
+    let cx = Context {
+        viewer,
+        now: Timestamp::now(),
+        records,
+        marks: Vec::new(),
+    };
+    let seen = items.map(|item| (item.number(), registry.seen(keys, item, &cx)));
+    seen.collect()
+}
+
 fn who(by: Option<String>) -> String {
     by.or_else(|| std::env::var("USER").ok())
         .unwrap_or_else(|| "unknown".to_owned())
@@ -830,10 +856,10 @@ struct Entry<'a> {
     head: &'a str,
     depends_on: Option<u64>,
     updated_at: Timestamp,
-    status: &'static str,
+    status: Option<&'a str>,
     unread: bool,
     /// For an unread one, the status it had when you last read it.
-    was: Option<&'static str>,
+    was: Option<&'a str>,
     reviewed_by: Vec<ReviewedBy<'a>>,
     review_requested: &'a [String],
     assignees: &'a [String],
@@ -884,10 +910,10 @@ struct IssueEntry<'a> {
     author_on_team: bool,
     created_at: Timestamp,
     updated_at: Timestamp,
-    status: &'static str,
+    status: Option<&'a str>,
     unread: bool,
     /// For an unread one, the status it had when you last read it.
-    was: Option<&'static str>,
+    was: Option<&'a str>,
     quiet: bool,
     labels: &'a [String],
     assignees: &'a [String],
@@ -902,8 +928,12 @@ struct IssueEntry<'a> {
     fields: &'a BTreeMap<String, FieldValue>,
 }
 
-fn issue_entry<'a>(row: &'a IssueRow, records: &'a Records) -> IssueEntry<'a> {
-    let issue = &row.issue;
+fn issue_entry<'a>(
+    row: &'a IssueRow,
+    status: &'a computed::Field,
+    cx: &Context<'a>,
+) -> IssueEntry<'a> {
+    let (issue, records) = (&row.issue, cx.records);
     IssueEntry {
         number: issue.number,
         title: &issue.title,
@@ -912,12 +942,11 @@ fn issue_entry<'a>(row: &'a IssueRow, records: &'a Records) -> IssueEntry<'a> {
         author_on_team: issue.author_on_team,
         created_at: issue.created_at,
         updated_at: issue.updated_at,
-        status: row.status.name(),
+        status: status
+            .value(Item::Issue(row), cx)
+            .map(|id| status.name_of(id)),
         unread: records.is_unread(issue.number),
-        was: records
-            .was(issue.number)
-            .and_then(IssueStatus::from_id)
-            .map(IssueStatus::name),
+        was: records.was(issue.number).map(|id| status.name_of(id)),
         quiet: row.quiet,
         labels: &issue.labels,
         assignees: &issue.assignees,
@@ -934,8 +963,8 @@ fn issue_entry<'a>(row: &'a IssueRow, records: &'a Records) -> IssueEntry<'a> {
     }
 }
 
-fn entry<'a>(row: &'a Row, records: &'a Records) -> Entry<'a> {
-    let pr = &row.pr;
+fn entry<'a>(row: &'a Row, status: &'a computed::Field, cx: &Context<'a>) -> Entry<'a> {
+    let (pr, records) = (&row.pr, cx.records);
     Entry {
         number: pr.number,
         title: &pr.title,
@@ -945,12 +974,9 @@ fn entry<'a>(row: &'a Row, records: &'a Records) -> Entry<'a> {
         head: &pr.head,
         depends_on: row.depends_on,
         updated_at: pr.updated_at,
-        status: row.status.name(),
+        status: status.value(Item::Pr(row), cx).map(|id| status.name_of(id)),
         unread: records.is_unread(pr.number),
-        was: records
-            .was(pr.number)
-            .and_then(Status::from_id)
-            .map(Status::name),
+        was: records.was(pr.number).map(|id| status.name_of(id)),
         reviewed_by: row
             .standing
             .iter()
@@ -1098,24 +1124,36 @@ mod tests {
         assert!(error.message.starts_with("area is not a field."), "{error}");
     }
 
+    fn context(records: &Records) -> Context<'_> {
+        Context {
+            viewer: "me",
+            now: "2026-12-08T09:00:00Z".parse().unwrap(),
+            records,
+            marks: Vec::new(),
+        }
+    }
+
     #[test]
     fn the_json_says_what_is_unread_and_what_it_was() {
         let now = "2026-12-08T09:00:00Z".parse().unwrap();
         let pages = include_str!("../tests/fixtures/rocket.json");
         let snapshot = github::parse("acme/rocket", pages, now).unwrap();
-        let rows = rules::rows(&snapshot, &Default::default());
+        let rules = RepoRules::default();
+        let rows = rules::rows(&snapshot, &rules);
         let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
-        let statuses: Vec<(u64, &str)> = rows
-            .iter()
-            .map(|row| (row.pr.number, row.status.id()))
-            .collect();
         let mut records = Records::default();
-        let earlier = [(105, "author_responded"), (106, "reviewed")];
+        let status = |id: &str| Seen::from([(records::STATUS.to_owned(), id.into())]);
+        let earlier = [(105, status("author_responded")), (106, status("reviewed"))];
         records.observe(Kind::Pr, &open, &earlier, now);
-        records.observe(Kind::Pr, &open, &statuses, now);
+        let registry = Registry::new([]);
+        let watching = Config::default().unread.fields;
+        let items = rows.iter().map(Item::Pr);
+        let seen = watched(&registry, &watching, items, "me", &records);
+        records.observe(Kind::Pr, &open, &seen, now);
+        let cx = context(&records);
         let json = |number: u64| {
             let row = rows.iter().find(|row| row.pr.number == number).unwrap();
-            serde_json::to_value(entry(row, &records)).unwrap()
+            serde_json::to_value(entry(row, status_field(&rules), &cx)).unwrap()
         };
         assert_eq!(json(105)["status"], "Changes Requested");
         assert_eq!(json(105)["unread"], true);
@@ -1131,10 +1169,11 @@ mod tests {
         let now = "2026-12-08T09:00:00Z".parse().unwrap();
         let pages = include_str!("../tests/fixtures/rocket.json");
         let snapshot = github::parse("acme/rocket", pages, now).unwrap();
-        let rows = rules::rows(&snapshot, &Default::default());
+        let rules = RepoRules::default();
+        let rows = rules::rows(&snapshot, &rules);
         let pages = include_str!("../tests/fixtures/issues.json");
         let issues = github::parse_issues("acme/rocket", pages, now).unwrap();
-        let issue_rows = rules::issue_rows(&issues, &RepoRules::default(), now, 30);
+        let issue_rows = rules::issue_rows(&issues, now, 30);
         let mut records = Records::default();
         let value = |v: &str, basis: String| FieldValue {
             v: v.into(),
@@ -1155,15 +1194,17 @@ mod tests {
         let effort = value("3", issue_basis(&issue.issue));
         records.set_field(issue.issue.number, "effort", Some(effort));
 
-        let json = serde_json::to_value(entry(pr, &records)).unwrap();
+        let (status, cx) = (status_field(&rules), context(&records));
+        let json = serde_json::to_value(entry(pr, status, &cx)).unwrap();
         assert_eq!(json["fields"]["addressed"]["v"], "partly");
         assert_eq!(
             json["fields"]["addressed"]["why"],
             "Two points have no reply"
         );
-        let json = serde_json::to_value(issue_entry(issue, &records)).unwrap();
+        let json = serde_json::to_value(issue_entry(issue, status, &cx)).unwrap();
         assert_eq!(json["fields"]["effort"]["basis"], issue_basis(&issue.issue));
-        let json = serde_json::to_value(entry(&rows[1], &records)).unwrap();
+        assert_eq!(json["status"], "Answered", "by its name");
+        let json = serde_json::to_value(entry(&rows[1], status, &cx)).unwrap();
         assert_eq!(json["fields"], serde_json::json!({}), "none set");
     }
 

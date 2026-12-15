@@ -65,8 +65,9 @@ the tiles fold into one line, and the table drops the columns about people first
 tree, then the ones with nothing stacked on them. A pull request the filters leave out is
 drawn faint there, so a chain stays whole.
 
-Selecting a pull request opens a panel with the facts its status rests on, its reviews,
-review threads, checks and place in its stack, and your note on it. From 110 columns the
+Selecting a pull request opens a panel with its status, the rule that gave it and what the
+fields that rule reads hold, its reviews, review threads, checks and place in its stack, and
+your note on it. From 110 columns the
 panel sits beside the list; on a narrower terminal it covers the list.
 
 ![Stacks: a chain of three pull requests on main drawn as a tree, then the ones with nothing stacked on them](docs/screenshots/stacks.png)
@@ -75,22 +76,28 @@ panel sits beside the list; on a narrower terminal it covers the list.
 for, the pull request that will close it (its number in the color of that pull request's
 status), its labels and your note. The issues are read the first time a view that can show
 them opens, then with every read. The Inbox can, so gh-tui reads them at start. The details
-give the evidence for the status: who spoke last, and when, and how many comments came from
-the team and how many from others.
+give the rule that gave the status, the latest comment and who wrote it, and how many
+comments came from the team and how many from others.
 
 ![The Issues tab: status tiles, the table of open issues with the pull request that will fix each, and the details of #81](docs/screenshots/issues.png)
 
 ### Statuses
 
-The first rule that matches gives the status:
+The first rule that matches gives the status. These are the rules of
+[`src/defaults.toml`](src/defaults.toml), in their order, over the
+[fields](docs/fields.md#built-in-fields) they read:
 
-| Status | Rule |
-|---|---|
-| Author Responded | GitHub's review decision is "changes requested", and since the last request for changes the author has both pushed a commit and replied. Nothing has said yet whether that deals with the request. |
-| Changes Requested | GitHub's review decision is "changes requested", and the author has not done both. |
-| Review Requested | A review is requested and still open. |
-| Reviewed | Someone other than the author has a standing review. |
-| Not Reviewed | None of the above. |
+| Status | Rule | What it means |
+|---|---|---|
+| Author Responded | `is:pr decision:changes_requested responded:yes` | The author pushed and replied since the last request for changes. Nothing has said yet whether that deals with it. |
+| Changes Requested | `is:pr decision:changes_requested` | A reviewer asked for changes. No answer from the author yet. |
+| Review Requested | `is:pr has:requested` | A review is requested and still open. |
+| Reviewed | `is:pr has:reviewed_by` | Reviewed, with no changes requested and no review open. |
+| Not Reviewed | `is:pr` | Nobody has reviewed it and no review is requested. |
+
+`decision` is GitHub's review decision, and `responded` says that since the last request for
+changes the author has both pushed a commit and replied. `reviewed_by` is everyone but the
+author with a standing review.
 
 Each status has its own color, and its name is always printed in it. The colors alone do
 not hold up for color-blind readers, so the name carries the status. Where a name does not
@@ -101,28 +108,32 @@ same move, so gray still means nobody has acted and peach that the other side ha
 move. The team is anyone GitHub calls an owner, member or collaborator of the repository.
 Bots count for neither side, and labels do not count as acting.
 
-| Issue status | Rule |
-|---|---|
-| Fix Open | An open pull request here will close it when it merges: `Closes #95`, or the link in GitHub's sidebar. |
-| Needs Reply | Someone outside the team commented after the team's last comment. |
-| Assigned | Someone is assigned. |
-| Answered | Someone on the team commented last. |
-| New | None of the above. An issue the team filed itself is New until someone comments or is assigned. |
+| Issue status | Rule | What it means |
+|---|---|---|
+| Fix Open | `is:issue has:fixes` | An open pull request will close it when it merges. |
+| Needs Reply | `is:issue last_word:outside team_commented:yes` | Someone outside the team commented after the team did. |
+| Assigned | `is:issue has:assignees` | Someone is assigned, and no pull request will close it yet. |
+| Answered | `is:issue team_commented:yes` | Someone on the team commented last, so the next move is the other side's. |
+| New | `is:issue` | Nobody on the team has commented, and nobody is assigned. |
+
+`fixes` holds the open pull requests here that will close it: `Closes #95`, or the link in
+GitHub's sidebar. An issue the team filed itself is New until someone comments or is
+assigned.
 
 **Quiet** (`◷`) is a flag on top of the status: no comment or change in 30 days
 (`quiet_days`). Answered cannot tell a question to the reporter from "thanks, we will look
 at it", and Needs Reply cannot tell new information from a "+1".
 
-These rules are written over [fields](docs/fields.md) in
-[`src/defaults.toml`](src/defaults.toml), and your config can add rules of its own among
-them or replace them: see
-[Fields worked out by rules](docs/fields.md#fields-worked-out-by-rules).
+Your config can add rules of its own among these, replace them, add statuses of its own or
+change how these look: see
+[Fields worked out by rules](docs/fields.md#fields-worked-out-by-rules). The details of an
+item show the rule that gave its status and what the fields it reads hold.
 `gh-tui explain NUMBER` prints each rule in order, whether it matches, and the condition
 that fails.
 
 When the rules get a status wrong, set it by hand: `gh-tui set 105 status=reviewed`. It
-wins over the rules until the item changes, or as `--until` says, and `gh-tui explain`
-shows it. The table and the details do not show it yet. See
+wins over the rules until the item changes, or as `--until` says. It shows wherever the
+status does, and `gh-tui explain` says what the rules give. See
 [Values set by hand](docs/fields.md#values-set-by-hand).
 
 ## Preview
@@ -259,6 +270,11 @@ last read it, the latest change first, and its tab says how many there are.
 - After a read of GitHub that changed a status, the bottom row says so for 10 seconds or
   until you press a key: `● #105 Changes Requested → Author Responded`, or
   `● 3 status changes` followed by each one. gh-tui stays on the view you are in.
+- `[unread] fields` names the fields whose change makes an item unread: any field, such as
+  `labels`, or a field of your own. The default is `["status"]`. The bottom row gives the
+  name of another field before its values: `● #106 Labels none → urgent`. A field added to
+  the list starts as read. Fields that come from the inbox itself, `was` and `changed`, and
+  a plugin's marks cannot be in it.
 
 `gh-tui list` reads GitHub too, and marks what changed in the same way, so a script sees
 what the TUI sees. A TUI that is open still tells of a change that `list` saw first.
@@ -270,8 +286,8 @@ gh-tui mark 105 --read
 gh-tui mark 105 --unread
 ```
 
-In the JSON, `unread` says whether the status changed, or the item is new, since you last
-read it. `was` is the status an unread one had when you last read it, and `null` for a new
+In the JSON, `unread` says whether the status, or another field `[unread] fields` names,
+changed, or the item is new, since you last read it. `was` is the status an unread one had when you last read it, and `null` for a new
 one or one that is read. `mark` does not use the network.
 
 The records file keeps what gh-tui saw in an `inbox` map, beside the notes:
@@ -286,8 +302,9 @@ The records file keeps what gh-tui saw in an `inbox` map, beside the notes:
 } }
 ```
 
-`seen` is the status gh-tui last saw, `changed` when it last saw it change, `read` when you
-read it (`null` while it is unread), and `was` the status as you last read it. `kind` says
+`seen` holds the values gh-tui last saw of the fields that make an item unread, `null` for
+none, `changed` when it last saw one change, `read` when you read it (`null` while it is
+unread), and `was` the values as you last read them. `kind` says
 whether the number is a pull request or an issue, since each read of GitHub reads one kind.
 A pull request or an issue that closes leaves the map.
 
@@ -396,7 +413,7 @@ gh-tui list --json --filter "is:unread was:author_responded"
   [Fields of your own](#fields-of-your-own) compare in the way of their type too:
   `effort:>=3`.
 - `is:pr`, `is:issue` and `is:unit` ask for a kind of item, and `is:unread` and `is:read`
-  whether you read it since its status changed. `is:draft` and `is:quiet` ask whether a yes/no field
+  whether you read it since it last changed. `is:draft` and `is:quiet` ask whether a yes/no field
   says yes.
 - `has:FIELD` and `no:FIELD` ask whether a field has a value: `no:assignees`.
 - On a [unit of work](#units-of-work), `issue.`, `pr.` and `merged.` reach its parts:
@@ -405,7 +422,7 @@ gh-tui list --json --filter "is:unread was:author_responded"
   those with a standing review and its assignees, and on an issue its author, its
   assignees and those who wrote one of its latest comments.
 - `was` is the status an unread item had when you last read it, and `changed` when gh-tui
-  last saw its status change.
+  last saw a field change that makes it unread.
 - Any other word searches the title, the author, the number (`#12`) and the labels,
   ignoring case. Each word has to match. Quotes make a phrase: `"login fails"`.
 - A value with spaces goes in quotes: `label:"good first issue"`. In quotes, `@me` and `7d`
@@ -586,10 +603,12 @@ enabled = false
 keys = { go = "H" }
 
 [unread]
+# The fields whose change makes an item unread. The default is ["status"].
+fields = ["status", "labels"]
 # What reads an item: "details" (the default), opening its details or its preview, or
 # "key", only u.
 read_when = "details"
-# Say in the bottom row which statuses a read of GitHub changed. true is the default.
+# Say in the bottom row what a read of GitHub changed. true is the default.
 notify = true
 
 # A view of your own, or one that replaces the default view of its name. See Views.

@@ -208,9 +208,15 @@ pub fn check(config: &Config) -> Result<()> {
         );
     }
     let repos = std::iter::once(None).chain(config.repo.keys().map(|repo| Some(repo.as_str())));
+    let mut unknown: Vec<&String> = config.unread.fields.iter().collect();
+    let mut registry = Registry::new([]);
     for repo in repos {
         let stored = stored_fields(config, repo)?;
         let computed = Computed::new(config, repo);
+        registry = Registry::new([])
+            .with_stored(&stored)
+            .with_computed(computed.fields());
+        unknown.retain(|key| registry.get(key).is_none());
         let entries = merged(config, repo);
         if entries.iter().all(|entry| entry.def.hidden) {
             let place = repo.map_or_else(String::new, |repo| format!(" in {repo}"));
@@ -220,6 +226,22 @@ pub fn check(config: &Config) -> Result<()> {
             check_def(&entry.def, &stored, &computed)
                 .with_context(|| format!("in {}", entry.from))?;
         }
+    }
+    if let Some(key) = unknown.first() {
+        let why = match key.strip_prefix("plugin.") {
+            Some(_) => format!("{key} is a plugin's, and gh-tui list runs no plugins."),
+            None => filter::not_a_field(key, &registry),
+        };
+        bail!("[unread] fields: {why}");
+    }
+    let inbox = ["was", "changed"];
+    if let Some(key) = config
+        .unread
+        .fields
+        .iter()
+        .find(|key| inbox.contains(&key.as_str()))
+    {
+        bail!("[unread] fields: {key} comes from the inbox, which follows these fields.");
     }
     Ok(())
 }
@@ -514,7 +536,7 @@ mod tests {
         let prs = rules::rows(&snapshot, &everything);
         let pages = include_str!("../tests/fixtures/issues.json");
         let issues = github::parse_issues("acme/rocket", pages, now).unwrap();
-        let issues = rules::issue_rows(&issues, &everything, now, 30);
+        let issues = rules::issue_rows(&issues, now, 30);
         let views = views(config, "acme/rocket");
         let query = Query::new(&view(&views, name).filter, &Registry::new([])).unwrap();
         let records = Records::default();
@@ -844,6 +866,30 @@ mod tests {
     }
 
     #[test]
+    fn unread_fields_name_fields_that_do_not_come_from_the_inbox() {
+        let own = "[unread]\nfields = [\"status\", \"effort\"]\n\
+                   [repo.\"acme/rocket\".field.effort]\ntype = \"number\"";
+        check(&config(own)).unwrap_or_else(|e| panic!("{e:?}"));
+        for (text, wanted) in [
+            (
+                "[unread]\nfields = [\"efort\"]",
+                "[unread] fields: efort is not a field. The fields are number,",
+            ),
+            (
+                "[unread]\nfields = [\"plugin.ci\"]",
+                "[unread] fields: plugin.ci is a plugin's, and gh-tui list runs no plugins.",
+            ),
+            (
+                "[unread]\nfields = [\"status\", \"was\"]",
+                "[unread] fields: was comes from the inbox",
+            ),
+        ] {
+            let error = error(&config(text));
+            assert!(error.starts_with(wanted), "{text}: {error}");
+        }
+    }
+
+    #[test]
     fn a_tab_is_named_after_its_view() {
         let config = config("[view.my_move]\nfilter = \"is:pr\"");
         let views = views(&config, "acme/rocket");
@@ -859,7 +905,7 @@ mod tests {
         let rows = rules::rows(&snapshot, &RepoRules::default());
         let pages = include_str!("../tests/fixtures/issues.json");
         let issues = github::parse_issues("acme/rocket", pages, now).unwrap();
-        let issues = rules::issue_rows(&issues, &RepoRules::default(), now, 30);
+        let issues = rules::issue_rows(&issues, now, 30);
         let records = Records::default();
         let cx = Context {
             viewer: &snapshot.viewer,
@@ -891,8 +937,8 @@ mod tests {
         let status = sorted("status");
         let first = rows.iter().find(|row| row.pr.number == status[0]).unwrap();
         assert_eq!(
-            first.status,
-            rules::Status::NotReviewed,
+            registry.get("status").unwrap().value(Item::Pr(first), &cx),
+            Some(Value::Select("not_reviewed".to_owned())),
             "the options' order"
         );
         assert_eq!(Sort::new("-updated").text(), "-updated");

@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use gh_tui::config::{Config, ReadWhen, Unread};
+use gh_tui::fields::{Context, Item, Registry};
 use gh_tui::github;
 use gh_tui::model::{Issues, Snapshot};
 use gh_tui::plugins;
-use gh_tui::records::{Kind, Records};
+use gh_tui::records::{Kind, Records, Seen};
 use gh_tui::ui::App;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -40,6 +41,24 @@ fn fixture_pulls() -> Snapshot {
 fn fixture_issues() -> Issues {
     let now = "2026-12-08T09:00:00Z".parse().unwrap();
     github::parse_issues("acme/rocket", include_str!("fixtures/issues.json"), now).unwrap()
+}
+
+/// The status of each of `items` as the inbox keeps it, from the shipped rules.
+fn statuses<'a>(
+    items: impl Iterator<Item = Item<'a>>,
+    records: &Records,
+    now: jiff::Timestamp,
+) -> Vec<(u64, Seen)> {
+    let registry = Registry::new([]);
+    let cx = Context {
+        viewer: "ann",
+        now,
+        records,
+        marks: Vec::new(),
+    };
+    let keys = ["status".to_owned()];
+    let seen = items.map(|item| (item.number(), registry.seen(&keys, item, &cx)));
+    seen.collect()
 }
 
 impl Screen {
@@ -758,22 +777,25 @@ fn issue_filters_have_their_own_status_and_labels_and_search_labels_too() {
 }
 
 #[test]
-fn issue_details_give_the_evidence_and_the_latest_comment() {
+fn issue_details_give_the_rule_and_the_latest_comment() {
     let mut screen = Screen::new("issue-details", 132, 36);
     issues(&mut screen);
     screen.keys("jjj");
     screen.press(KeyCode::Enter);
     assert!(screen.has("│ Assigned "), "{}", screen.text());
-    assert!(screen.has("ann is assigned. The team last commented"));
+    assert!(screen.has("│ Someone is assigned, and no pull request"));
+    assert!(screen.has("│ Rule 8: is:issue has:assignees "));
+    assert!(screen.has("│ assignees is ann "));
     assert!(screen.has("2: 1 from the team, 1 from"));
     assert!(screen.has("ann, on the team, 4 d ago"));
     assert!(screen.has("I can reproduce it with the lunar flyby"));
     screen.keys("jj");
     assert!(
-        screen.has("#108 says it closes this issue"),
+        screen.has("Rule 6: is:issue has:fixes"),
         "{}",
         screen.text()
     );
+    assert!(screen.has("│ fixes is #108 "));
     assert!(screen.has("Fixed by    #108 Not Reviewed"));
 }
 
@@ -1117,6 +1139,37 @@ fn a_change_of_status_makes_a_row_unread_and_the_bottom_row_says_so() {
 }
 
 #[test]
+fn any_field_that_unread_fields_names_makes_a_row_unread() {
+    let config: Config = toml::from_str("[unread]\nfields = [\"status\", \"labels\"]").unwrap();
+    let mut screen = Screen::with_config("unread-fields", 132, 36, &config);
+    assert_eq!(
+        screen.unread(),
+        Vec::<u64>::new(),
+        "the first read reads all"
+    );
+    let mut labelled = requested_on_101_and(&[]);
+    for pr in &mut labelled.prs {
+        if pr.number == 106 {
+            pr.labels = vec!["urgent".to_owned()];
+        }
+    }
+    screen.read(labelled);
+    assert_eq!(screen.unread(), [101, 106], "{}", screen.text());
+    assert!(
+        screen
+            .has("● 2 changes   #101 Not Reviewed → Review Requested   #106 Labels none → urgent"),
+        "{}",
+        screen.text()
+    );
+    let records = Records::load(&screen.records).unwrap();
+    assert_eq!(
+        records.inbox[&106].seen["labels"],
+        serde_json::json!(["urgent"])
+    );
+    assert_eq!(records.inbox[&106].was["status"], "reviewed");
+}
+
+#[test]
 fn several_changes_are_counted_then_listed() {
     let mut screen = Screen::new("unread-several", 132, 36);
     screen.read(requested_on_101_and(&[113]));
@@ -1215,6 +1268,7 @@ fn with_read_when_key_only_u_reads() {
         unread: Unread {
             read_when: ReadWhen::Key,
             notify: false,
+            ..Unread::default()
         },
         ..Config::default()
     };
@@ -1234,17 +1288,10 @@ fn a_change_gh_tui_list_saw_first_is_still_told() {
     // `gh-tui list`, in another terminal, reads GitHub first.
     let open: Vec<u64> = changed.prs.iter().map(|pr| pr.number).collect();
     let rows = gh_tui::rules::rows(&changed, &Default::default());
-    let statuses: Vec<(u64, &str)> = rows
-        .iter()
-        .map(|row| (row.pr.number, row.status.id()))
-        .collect();
+    let at = "2026-12-08T09:01:00Z".parse().unwrap();
     Records::update(&screen.records, |records| {
-        records.observe(
-            Kind::Pr,
-            &open,
-            &statuses,
-            "2026-12-08T09:01:00Z".parse().unwrap(),
-        );
+        let seen = statuses(rows.iter().map(Item::Pr), records, at);
+        records.observe(Kind::Pr, &open, &seen, at);
     })
     .unwrap();
     screen.read(changed);

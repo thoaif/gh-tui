@@ -24,7 +24,7 @@ issue, and the other way round.
 |---|---|---|---|
 | `number` | number | both | The number. GitHub numbers pull requests and issues from one sequence. |
 | `title` | text | both | |
-| `status` | select | both | The status, by id: `changes_requested`, `needs_reply` and so on. |
+| `status` | select | both | The status, by id: `changes_requested`, `needs_reply` and so on. [Rules](#fields-worked-out-by-rules) work it out. |
 | `notes` | select | both | `noted`, or `stale` once the item has moved on since the note. |
 | `note` | text | both | The note's text. |
 | `author` | people | both | |
@@ -203,10 +203,13 @@ gives the value. gh-tui ships the rules of `status` in
 ```toml
 [field.status]
 options = [
-  { id = "not_reviewed",      name = "Not Reviewed",      color = "overlay2", key = 1 },
-  { id = "review_requested",  name = "Review Requested",  color = "blue",     key = 2 },
+  { id = "not_reviewed", name = "Not Reviewed", short = "Not reviewed",
+    color = "overlay2", key = 1,
+    meaning = "Nobody has reviewed it and no review is requested." },
   # …
-  { id = "new",         name = "New",         color = "overlay2", key = 1, same_as = "not_reviewed" },
+  { id = "new", name = "New",
+    color = "overlay2", key = 1, same_as = "not_reviewed",
+    meaning = "Nobody on the team has commented, and nobody is assigned." },
   # …
 ]
 rules = [
@@ -220,9 +223,29 @@ rules = [
 ]
 ```
 
-An option has an `id`, and may have a `name`, a `color` of the theme's palette, a number
-`key` for its tile, and `same_as`, the option whose tile it shares in a view of pull
-requests and issues. The TUI does not draw from them yet.
+An option has an `id`, and may have:
+
+| Key | What it does |
+|---|---|
+| `name` | What the table, the tiles and the details print. The default is the id, with spaces for `_`. |
+| `short` | A shorter name, for a tile or a column where the name does not fit. |
+| `color` | A color of the theme's palette, which its name is printed in: `rosewater`, `pink`, `mauve`, `red`, `peach`, `yellow`, `green`, `teal`, `sky`, `sapphire`, `blue`, `lavender`, `text`, `subtext1`, `subtext0`, `overlay2`, `overlay1`, `overlay0`, `surface2`, `surface1`, `surface0`, `base`, `mantle` or `crust`. |
+| `key` | The number key of its tile, from 1 to 9. The tiles go in the order of their keys. |
+| `same_as` | The option whose tile it shares in a view of pull requests and issues, as an issue status shares the tile of the pull request status for the same move. |
+| `meaning` | What it means, which the details print under its name. |
+
+A view's tiles count the options that its rules can give the kinds of item it shows: a
+view of pull requests has no tile for an option that only `is:issue` rules give.
+
+The details of an item show its status, what it means, the rule that gave it, and what the
+fields that rule reads hold:
+
+```
+Changes Requested
+A reviewer asked for changes. No answer from the author yet.
+Rule 2: is:pr decision:changes_requested
+decision is changes_requested
+```
 
 ### Adding rules to the shipped ones
 
@@ -246,6 +269,29 @@ Extra rules with the same `before` keep the order you write them in.
 among yours. `[repo."OWNER/NAME".field.status]` does the same in one repository. There it
 takes the place of `[field.status]` whole, the `extra` rules of `[field.status]` included,
 as a field of your own for one repository does.
+
+When no rule matches an item, it has no status: its cell stays empty, and `list --json`
+gives `null`.
+
+### Statuses of your own
+
+`options` in `[field.status]` adds to the shipped options. An option with the id of a
+shipped one changes only the keys it gives, so you keep the rest:
+
+```toml
+[field.status]
+options = [
+  { id = "blocked", name = "Blocked", color = "red", key = 6, meaning = "A label says it waits." },
+  { id = "reviewed", color = "teal" },
+]
+
+[[field.status.extra]]
+before = "review_requested"
+when   = "is:pr label:blocked"
+then   = "blocked"
+```
+
+`[field.status]` also takes `on`, `name` and `description`, as a field of your own does.
 
 ### Fields of your own
 
@@ -284,11 +330,16 @@ Rules can read any field, `status` and other fields worked out by rules included
 works out each field after the fields its rules read. Rules that read each other, as when
 an extra rule of `status` reads `move`, which reads `status`, are a loop, and an error.
 
-For now rules read only what GitHub says about the item. They cannot read what comes from
-the records file (`notes`, `note`, `was`, `changed`, `is:unread` and fields you set), `@me`,
-or a plugin's marks, which `gh-tui list` does not have. The rules of a field on units can:
-gh-tui works them out where it reads them, so `stage` reads `issue.started`. No rule can
-read `manual`.
+Rules read the records file too: `notes`, `note` and the fields you set, so a value set
+with `gh-tui set` can change a status, and `@me` is the login gh-tui is signed in as. Three
+things they cannot read:
+
+- The inbox: `was`, `changed` and `is:unread`. Whether an item is unread follows the values
+  the rules give, so a rule that read it could change its own answer each time you read the
+  item.
+- A plugin's marks, which `gh-tui list` does not have. The TUI and `list` would give
+  different statuses, and each would mark the other's unread.
+- `manual`, which says whether a value set by hand goes over the rules.
 
 ### When rules are broken
 
@@ -297,15 +348,9 @@ as any other mistake in the config does. What the rules say is checked when gh-t
 them out: a `when` that does not parse or reads what rules cannot, a `then` that is not one
 of the options (or for a people field, not a people field), a `before` that no rule gives,
 a `{ manual = true }` in a field with no `manual` setting or a second one, or a loop. Then
-that field uses the shipped rules, or has no value if gh-tui ships none, and the error row
-of the TUI says why, as do `gh-tui list` and `gh-tui explain`. This way an extra rule that a
-new version's rules leave nothing to go before does not stop gh-tui.
-
-Until you can have statuses of your own, `[field.status]` takes only `rules` and `extra`, as
-do `[field.stage]` and `[field.next]`. Every pull request and every issue needs a status: a
-rule that gives a pull request status needs `is:pr`, one that gives an issue status
-`is:issue`, and the rules end with a rule for each that matches every one, as
-`when = "is:pr"` does.
+that field uses the shipped rules and options, or has no value if gh-tui ships none, and
+the error row of the TUI says why, as do `gh-tui list` and `gh-tui explain`. This way an
+extra rule that a new version's rules leave nothing to go before does not stop gh-tui.
 
 ### Why an item has its status
 
@@ -371,9 +416,8 @@ status is Reviewed, set by hand. The rules give Changes Requested, from rule 2.
  …
 ```
 
-The table, the details and the Inbox do not show a status set by hand yet, nor do
-`status:` in a filter, the rules of other fields that read `status`, and `gh-tui list`.
-`gh-tui explain` and `manual:` do.
+A status set by hand shows in the table and the tiles, in `gh-tui list`, in `status:` in a
+filter, and in the rules of other fields that read `status`, such as `stage`.
 
 ## Setting a value
 

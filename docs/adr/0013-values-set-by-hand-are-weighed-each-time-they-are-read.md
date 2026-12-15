@@ -17,9 +17,9 @@ is then. `Field::hand` gives one of three:
   lists the items with one.
 - Retired: the rules give it too. It tells nothing, so it is neither in force nor ended.
 
-A read never writes the records file, so `list` and the TUI read it as they always have,
-and only `gh-tui set` changes a value. An ended value stays until you clear it, and so does
-a retired one. The cost: a retired value that has not ended wins again if the rules move
+Reading a value never writes it back, so only `gh-tui set` changes one, and `list` and the
+TUI cannot undo what it writes. An ended value stays until you clear it, and so does a
+retired one. The cost: a retired value that has not ended wins again if the rules move
 away from it. For `change` and `push` that takes a change GitHub makes without touching the
 basis, such as a label or a review request.
 
@@ -45,20 +45,15 @@ basis, and sets nothing when one of them cannot take the value. A value set by h
 takes one look like a select field of your own. `Field::set_by_hand` then adds `rules_said`
 and `seen`, for the TUI to use too.
 
-The rows are still built with no records file (0010), and the `status` field reads the
-row. So the table, the details, the Inbox, `list`, `status:` in a filter and the rules of
-other fields do not see a value set by hand until 7c reads the status as a field. `set`
-leaves the Inbox alone for the same reason: marking the new status read would make the next
-read of GitHub find it changed back. `explain` and `manual:` see it, because they work it
-out with the records file.
+The status is a field read in context (0012), so a value set by hand shows wherever the
+status does: the table, the tiles, the details, `list`, `status:` in a filter and the rules
+of other fields, such as `stage` through `pr.status`.
 
 `manual` is a select field, `yes` or `stale`, on pull requests and issues. No rule can read
 it, since whether a value set by hand is in force depends on the rules.
 
-A field on units is worked out where it is read, with the records file and the viewer, and
-never as rows are built. So its rules may read what 0010 keeps from the status rules:
-`stage` reads `issue.started`. A unit keeps no values of its own, so `manual` and fields you
-set cannot be on units.
+`stage` reads `issue.started` and `pr.status`, which rules may read since 0012. A unit
+keeps no values of its own, so `manual` and fields you set cannot be on units.
 
 A field worked out by rules can give people: `type = "people"`, and each rule's `then`
 names the people field it copies. With a prefix it copies from each part of that kind, each

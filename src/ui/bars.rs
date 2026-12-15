@@ -11,7 +11,8 @@ use super::tab::Paint;
 use super::text::{self, fit, spans_width, truncate};
 use super::theme::Palette;
 use super::{Action, App, Hit, Moved, Notice, Tone, UNREAD, ago};
-use crate::fields::Kind;
+use crate::fields::{Kind, Type};
+use crate::records::STATUS;
 
 /// A key, what it does in words, and the action a click on it takes.
 pub(super) type Hint<'a> = (&'a str, &'a str, Option<Action>);
@@ -57,7 +58,7 @@ impl App {
     fn paint(&self, paint: Paint) -> Color {
         let p = self.palette;
         match paint {
-            Paint::Status(status) => p.status(status),
+            Paint::Named(name) => p.named(name).unwrap_or(p.text),
             Paint::Yellow => p.yellow,
             Paint::Other(place) => {
                 let colors = [p.blue, p.peach, p.mauve, p.green, p.teal, p.pink, p.sky];
@@ -463,7 +464,7 @@ impl App {
             return;
         }
         if let Some(notice) = self.notice.as_ref().filter(|_| !self.searching) {
-            let line = notice_spans(notice, &p);
+            let line = self.notice_spans(notice);
             frame.render_widget(Line::from(fit(line, inner.width as usize)), inner);
             return;
         }
@@ -789,41 +790,79 @@ pub(super) fn put_line(frame: &mut Frame, area: Rect, x: u16, line: Line<'static
     at
 }
 
-/// The bottom row's notice: `● #105 Changes Requested → Author Responded`, or
-/// `● 3 status changes` followed by each one.
-fn notice_spans(notice: &Notice, p: &Palette) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled(format!("{UNREAD} "), p.blue)];
-    let several = notice.moves.len() > 1;
-    if several {
-        spans.push(Span::styled(
-            format!("{} status changes", notice.moves.len()),
-            Style::new().fg(p.text).bold(),
-        ));
-    }
-    for moved in &notice.moves {
-        let (number, (from, from_color), (to, to_color)) = match *moved {
-            Moved::Pr(number, from, to) => (
-                number,
-                (from.name(), p.status(from)),
-                (to.name(), p.status(to)),
-            ),
-            Moved::Issue(number, from, to) => (
-                number,
-                (from.name(), p.issue_status(from)),
-                (to.name(), p.issue_status(to)),
-            ),
-        };
+impl App {
+    /// The bottom row's notice: `● #105 Changes Requested → Author Responded`, or
+    /// `● 3 status changes` followed by each one. A field other than the status says its
+    /// name first: `● #114 Addressed none → yes`.
+    fn notice_spans(&self, notice: &Notice) -> Vec<Span<'static>> {
+        let p = &self.palette;
+        let mut spans = vec![Span::styled(format!("{UNREAD} "), p.blue)];
+        let several = notice.moves.len() > 1;
         if several {
-            spans.push(Span::raw("   "));
+            let statuses = notice.moves.iter().all(|moved| moved.key == STATUS);
+            let what = if statuses {
+                "status changes"
+            } else {
+                "changes"
+            };
+            spans.push(Span::styled(
+                format!("{} {what}", notice.moves.len()),
+                Style::new().fg(p.text).bold(),
+            ));
         }
-        spans.extend([
-            Span::styled(format!("#{number} "), Style::new().fg(p.text).bold()),
-            Span::styled(from, from_color),
-            Span::styled(" → ", p.overlay1),
-            Span::styled(to, to_color),
-        ]);
+        for moved in &notice.moves {
+            if several {
+                spans.push(Span::raw("   "));
+            }
+            let Moved {
+                number,
+                key,
+                from,
+                to,
+            } = moved;
+            spans.push(Span::styled(
+                format!("#{number} "),
+                Style::new().fg(p.text).bold(),
+            ));
+            if key != STATUS {
+                let field = self.fields.get(key);
+                let name = field.map_or(key.as_str(), |field| field.name.as_str());
+                spans.push(Span::styled(format!("{name} "), p.subtext0));
+            }
+            spans.extend([
+                self.seen_span(key, from),
+                Span::styled(" → ", p.overlay1),
+                self.seen_span(key, to),
+            ]);
+        }
+        spans
     }
-    spans
+
+    /// A value the inbox keeps, as the notice says it: an option by its name, in its color.
+    fn seen_span(&self, key: &str, value: &serde_json::Value) -> Span<'static> {
+        let p = &self.palette;
+        let word = |value: &serde_json::Value| match value {
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        let text = match value {
+            serde_json::Value::Null => "none".to_owned(),
+            serde_json::Value::Bool(yes) => if *yes { "yes" } else { "no" }.to_owned(),
+            serde_json::Value::Array(values) => {
+                values.iter().map(word).collect::<Vec<_>>().join(", ")
+            }
+            other => word(other),
+        };
+        let Some(id) = value.as_str() else {
+            return Span::styled(text, p.text);
+        };
+        let name = match self.fields.get(key).map(|field| &field.ty) {
+            Some(Type::Select(options)) => options.iter().find(|option| option.id == id),
+            _ => None,
+        };
+        let name = name.map_or(text, |option| option.name.clone());
+        Span::styled(name, self.option_color(key, id).unwrap_or(p.text))
+    }
 }
 
 fn hint_spans(p: &Palette, hints: &[(&str, &str)]) -> Vec<Span<'static>> {

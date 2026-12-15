@@ -133,6 +133,7 @@ struct Built {
     light: bool,
     unfolded: bool,
     note: Option<Record>,
+    status: Option<String>,
     page: Page,
     keys: Vec<String>,
 }
@@ -526,11 +527,18 @@ impl App {
             Subject::Pull { row, .. } => self.records.records.get(&row.pr.number).cloned(),
             Subject::Issue { .. } => None,
         };
+        // So can its status, when the rules read the records file.
+        let item = match &preview.subject {
+            Subject::Pull { row, .. } => crate::fields::Item::Pr(row),
+            Subject::Issue { row, .. } => crate::fields::Item::Issue(row),
+        };
+        let status = self.status_id(item);
         if preview.page.as_ref().is_some_and(|built| {
             built.width == width
                 && built.light == preview.light
                 && built.unfolded == preview.unfolded
                 && built.note == note
+                && built.status.as_deref() == status
         }) {
             return;
         }
@@ -549,7 +557,14 @@ impl App {
             now,
             viewer: &self.viewer,
             pictures_shown: picker.protocol_type() != ProtocolType::Halfblocks,
+            status: (
+                self.status_name(item),
+                status
+                    .and_then(|id| self.status_field().option(id))
+                    .and_then(|option| option.color.as_deref()),
+            ),
         };
+        let status = status.map(str::to_owned);
         let mut jobs = Vec::new();
         let items = match &preview.subject {
             Subject::Issue {
@@ -614,6 +629,7 @@ impl App {
                 light,
                 unfolded,
                 note,
+                status,
                 page,
                 keys,
             });
@@ -635,11 +651,20 @@ struct Pen<'a> {
     viewer: &'a str,
     /// The terminal shows pictures, so a Mermaid diagram is drawn as one.
     pictures_shown: bool,
+    /// The name of the item's status, and the color its option names.
+    status: (&'a str, Option<&'a str>),
 }
 
 impl Pen<'_> {
     fn width(&self) -> usize {
         self.options.width as usize
+    }
+
+    fn status(&self) -> Span<'static> {
+        let (name, color) = self.status;
+        let color = color.and_then(|color| self.p.named(color));
+        let style = Style::new().fg(color.unwrap_or(self.p.subtext1)).bold();
+        Span::styled(name.to_owned(), style)
     }
 
     /// The color of a login: lavender for the viewer.
@@ -654,7 +679,7 @@ impl Pen<'_> {
 
 /// An issue's page: its header, its text and every comment.
 fn issue_items(pen: &Pen, row: &IssueRow, thread: &Thread, jobs: &mut Vec<Job>) -> Vec<Item> {
-    let mut items = header(row, pen.width(), &pen.p, pen.now, pen.viewer);
+    let mut items = header(row, pen);
     let empty = Some("No description.");
     add_post(&mut items, jobs, &thread.body, pen, pen.width(), empty);
     for (comment, text) in &thread.comments {
@@ -885,10 +910,7 @@ fn pull_header(pen: &Pen, row: &Row, talk: &Conversation, closes: &[u64]) -> Vec
         Span::styled(format!(" in {} {files}", talk.changed_files), p.overlay1),
     ];
     lines.push(Line::from(fit(about, width)));
-    let mut status = vec![Span::styled(
-        row.status.name(),
-        Style::new().fg(p.status(row.status)).bold(),
-    )];
+    let mut status = vec![pen.status()];
     if pr.is_draft {
         status.push(Span::styled("   draft", p.overlay1));
     }
@@ -1243,13 +1265,8 @@ fn plain(line: &str) -> String {
 }
 
 /// The lines above the issue's text: its title, who opened it, its status and its fix.
-fn header(
-    row: &IssueRow,
-    width: usize,
-    p: &Palette,
-    now: jiff::Timestamp,
-    viewer: &str,
-) -> Vec<Item> {
+fn header(row: &IssueRow, pen: &Pen) -> Vec<Item> {
+    let (width, p, now, viewer) = (pen.width(), &pen.p, pen.now, pen.viewer);
     let issue = &row.issue;
     let mut lines: Vec<Line<'static>> = wrap(&issue.title, width)
         .into_iter()
@@ -1280,10 +1297,7 @@ fn header(
         about.push(Span::styled(issue.labels.join(", "), p.subtext0));
     }
     lines.push(Line::from(fit(about, width)));
-    let mut status = vec![Span::styled(
-        row.status.name(),
-        Style::new().fg(p.issue_status(row.status)).bold(),
-    )];
+    let mut status = vec![pen.status()];
     if let Some(fix) = issue.fixes.first() {
         status.push(Span::styled(format!("   #{fix} will close it"), p.overlay1));
     }

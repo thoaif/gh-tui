@@ -1,9 +1,10 @@
 //! Reads the synthetic GitHub answer in `fixtures/rocket.json` and checks what the rules
 //! make of it.
 
+use gh_tui::fields::{Context, Item};
 use gh_tui::github;
-use gh_tui::records::basis;
-use gh_tui::rules::{RepoRules, Status, rows, stacks};
+use gh_tui::records::{Records, basis};
+use gh_tui::rules::{RepoRules, rows, stacks};
 
 fn snapshot() -> gh_tui::model::Snapshot {
     let pages = include_str!("fixtures/rocket.json");
@@ -38,29 +39,45 @@ fn both_pages_are_read() {
     );
 }
 
+/// The status the shipped rules give `item`, with nothing in the records file.
+fn status(item: Item) -> String {
+    let records = Records::default();
+    let cx = Context {
+        viewer: "ann",
+        now: "2026-12-08T09:00:00Z".parse().unwrap(),
+        records: &records,
+        marks: Vec::new(),
+    };
+    let rules = RepoRules::default();
+    let status = rules.computed.value("status", item, &cx);
+    status.unwrap_or_default().to_owned()
+}
+
 #[test]
 fn every_status_comes_out_of_the_fixture() {
     let rows = rows(&snapshot(), &RepoRules::default());
-    let status: Vec<(u64, Status)> = rows.iter().map(|row| (row.pr.number, row.status)).collect();
-    assert_eq!(
-        status,
-        [
-            (101, Status::NotReviewed),
-            (102, Status::ReviewRequested),
-            (103, Status::ChangesRequested),
-            (104, Status::AuthorResponded),
-            (105, Status::ChangesRequested),
-            (106, Status::Reviewed),
-            (107, Status::Reviewed),
-            (108, Status::NotReviewed),
-            (109, Status::ReviewRequested),
-            (110, Status::NotReviewed),
-            // 111 is a draft.
-            (112, Status::Reviewed),
-            (113, Status::NotReviewed),
-            (114, Status::AuthorResponded),
-        ]
-    );
+    let status: Vec<(u64, String)> = rows
+        .iter()
+        .map(|row| (row.pr.number, status(Item::Pr(row))))
+        .collect();
+    let wanted = [
+        (101, "not_reviewed"),
+        (102, "review_requested"),
+        (103, "changes_requested"),
+        (104, "author_responded"),
+        (105, "changes_requested"),
+        (106, "reviewed"),
+        (107, "reviewed"),
+        (108, "not_reviewed"),
+        (109, "review_requested"),
+        (110, "not_reviewed"),
+        // 111 is a draft.
+        (112, "reviewed"),
+        (113, "not_reviewed"),
+        (114, "author_responded"),
+    ];
+    let wanted: Vec<(u64, String)> = wanted.map(|(n, id)| (n, id.to_owned())).into();
+    assert_eq!(status, wanted);
     assert_eq!(
         basis(&rows[0].pr),
         "aaaaaaa.0",
@@ -87,38 +104,37 @@ fn the_fusion_stack_hangs_off_main() {
 
 #[test]
 fn every_issue_status_comes_out_of_the_issue_fixture() {
-    use gh_tui::rules::{IssueStatus, issue_rows};
+    use gh_tui::rules::issue_rows;
     let now = "2026-12-08T09:00:00Z".parse().unwrap();
     let issues =
         github::parse_issues("acme/rocket", include_str!("fixtures/issues.json"), now).unwrap();
     assert!(issues.enabled);
     assert_eq!(issues.rate_remaining, Some(4934), "from the last page");
-    let rows = issue_rows(&issues, &RepoRules::default(), now, 30);
-    let status: Vec<(u64, IssueStatus)> = rows
+    let rows = issue_rows(&issues, now, 30);
+    let status: Vec<(u64, String)> = rows
         .iter()
-        .map(|row| (row.issue.number, row.status))
+        .map(|row| (row.issue.number, status(Item::Issue(row))))
         .collect();
-    assert_eq!(
-        status,
-        [
-            (63, IssueStatus::Answered),
-            (72, IssueStatus::NeedsReply),
-            (78, IssueStatus::New),
-            (81, IssueStatus::Assigned),
-            (85, IssueStatus::Answered),
-            (88, IssueStatus::FixOpen),
-            (90, IssueStatus::New),
-            (93, IssueStatus::FixOpen),
-            (95, IssueStatus::FixOpen),
-            (97, IssueStatus::NeedsReply),
-            (99, IssueStatus::Answered),
-            // A bot's comment does not make it answered.
-            (100, IssueStatus::New),
-            (111, IssueStatus::FixOpen),
-            (115, IssueStatus::New),
-            (116, IssueStatus::Assigned),
-        ]
-    );
+    let wanted = [
+        (63, "answered"),
+        (72, "needs_reply"),
+        (78, "new"),
+        (81, "assigned"),
+        (85, "answered"),
+        (88, "fix_open"),
+        (90, "new"),
+        (93, "fix_open"),
+        (95, "fix_open"),
+        (97, "needs_reply"),
+        (99, "answered"),
+        // A bot's comment does not make it answered.
+        (100, "new"),
+        (111, "fix_open"),
+        (115, "new"),
+        (116, "assigned"),
+    ];
+    let wanted: Vec<(u64, String)> = wanted.map(|(n, id)| (n, id.to_owned())).into();
+    assert_eq!(status, wanted);
     let quiet: Vec<u64> = rows
         .iter()
         .filter(|row| row.quiet)
