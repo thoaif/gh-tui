@@ -18,7 +18,9 @@ fn both_pages_are_read() {
     assert_eq!(snapshot.viewer, "ann");
     assert_eq!(snapshot.rate_remaining, Some(4942));
     let numbers: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
-    assert_eq!(numbers, (101..=114).collect::<Vec<_>>());
+    let mut wanted: Vec<u64> = (101..=114).filter(|&n| n != 111).collect();
+    wanted.push(117);
+    assert_eq!(numbers, wanted);
     let cached = &snapshot.prs[3];
     assert_eq!(cached.requested, Vec::<String>::new());
     assert_eq!(snapshot.prs[1].requested, ["ann", "flight-software"]);
@@ -27,7 +29,7 @@ fn both_pages_are_read() {
         (threads.total, threads.resolved, threads.answered),
         (3, 1, 3)
     );
-    assert!(snapshot.prs[12].comments[0].is_bot);
+    assert!(snapshot.prs[11].comments[0].is_bot);
     let retry = &snapshot.prs[1].closes;
     assert_eq!(
         (retry[0].number, retry[0].title.as_str()),
@@ -70,10 +72,10 @@ fn every_status_comes_out_of_the_fixture() {
         (108, "not_reviewed"),
         (109, "review_requested"),
         (110, "not_reviewed"),
-        // 111 is a draft.
         (112, "reviewed"),
         (113, "not_reviewed"),
         (114, "author_responded"),
+        // 117 is a draft.
     ];
     let wanted: Vec<(u64, String)> = wanted.map(|(n, id)| (n, id.to_owned())).into();
     assert_eq!(status, wanted);

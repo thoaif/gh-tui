@@ -30,6 +30,7 @@ use ratatui::widgets::{Block, BorderType, Clear};
 use ratatui_gfm::{DynamicImage, Item, Options, Page, Picker, ProtocolType, Source};
 
 use super::bars::Hint;
+use super::tab::Id;
 use super::text::{fit, truncate, wrap};
 use super::theme::{self, Palette};
 use super::{Action, App, Hit, ItemKind, ago, day};
@@ -86,6 +87,13 @@ pub(super) struct Preview {
 impl Preview {
     pub(super) fn number(&self) -> u64 {
         self.subject.number()
+    }
+
+    pub(super) fn id(&self) -> Id {
+        match self.subject {
+            Subject::Issue { .. } => Id::issue(self.number()),
+            Subject::Pull { .. } => Id::pr(self.number()),
+        }
     }
 }
 
@@ -199,7 +207,7 @@ impl App {
         // Without a worker, as in a headless render, nothing is read in the background;
         // the text comes through `show_thread` or `show_conversation`.
         let headless = self.worker.is_none();
-        let Some(selected) = self.here().selected else {
+        let Some(selected) = self.target() else {
             return;
         };
         let subject = match selected.kind {

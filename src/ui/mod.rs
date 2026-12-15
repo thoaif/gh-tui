@@ -17,6 +17,7 @@ mod tab;
 mod table;
 mod text;
 mod theme;
+mod unit;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -42,11 +43,12 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::config::{Config, ReadWhen};
 use crate::fields::{Item, Kind as ItemKind, Registry};
-use crate::model::{Issues, Snapshot};
+use crate::model::{IssueRef, Issues, Merged, MergedPr, Snapshot};
 use crate::plugins::{self, Answer, Host, Plugin, Reply, Shown};
 use crate::records::{self, Change, Kind, Record, Records, Seen, basis, issue_basis};
 use crate::rules::{self, IssueRow, RepoRules, Row, Stack};
 use crate::stored::{self, StoredField};
+use crate::units::{self, Parts, Unit, UnitSettings};
 use crate::views::{self, Sort};
 use crate::worker::{self, Worker};
 use bars::{centered, put_line};
@@ -161,6 +163,7 @@ enum Action {
     GoToFix,
     /// Goes from a pull request to the issue it will close.
     GoToIssue,
+    Focus(isize),
     ToggleRead,
     Help,
     Quit,
@@ -187,6 +190,7 @@ enum Hit {
     Act(Action),
     Row(u64),
     Issue(u64),
+    Unit(u64),
     Editor(editor::Hit),
     Confirm(confirm::Hit),
     /// An item of a plugin's pick, by its place.
@@ -262,6 +266,13 @@ pub struct App {
     /// A pull request whose issue `i` asked for before the issues were read.
     issue_wanted_for: Option<u64>,
 
+    unit_settings: UnitSettings,
+    merged: Vec<MergedPr>,
+    linked: Vec<IssueRef>,
+    units_asked: bool,
+    units: Vec<Unit>,
+    focus_moved: bool,
+
     tabs: Vec<Tab>,
     tab: usize,
     /// The search is being typed in the key bar.
@@ -293,7 +304,7 @@ pub struct App {
     notify: bool,
     notice: Option<Notice>,
     /// What the details or the preview showed after the last event.
-    opened: Option<u64>,
+    opened: Option<Id>,
     quit: bool,
     /// Text to put on the clipboard with OSC 52 after the next frame.
     clipboard: Option<String>,
@@ -352,6 +363,12 @@ impl App {
             issues_asked: false,
             quiet_days: config.quiet_days,
             issue_wanted_for: None,
+            unit_settings: config.units,
+            merged: Vec::new(),
+            linked: Vec::new(),
+            units_asked: false,
+            units: Vec::new(),
+            focus_moved: false,
             tabs,
             tab: 0,
             searching: false,
@@ -396,7 +413,7 @@ impl App {
     pub fn load(&mut self, snapshot: Snapshot) {
         let shown: HashMap<u64, Seen> = self.watched(ItemKind::Pr).into_iter().collect();
         self.viewer.clone_from(&snapshot.viewer);
-        self.rows = rules::rows(&snapshot, &self.rules);
+        self.rows = units::rows(&snapshot, &self.rules);
         self.stacks = rules::stacks(&self.rows);
         let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
         let current = self.watched(ItemKind::Pr);
@@ -415,6 +432,7 @@ impl App {
             self.confirm = None;
             self.toast("The pull request is no longer open".to_owned(), Tone::Bad);
         }
+        self.regroup();
         self.keep_selection_listed();
         self.read_what_is_open();
         for index in 0..self.plugins.len() {
@@ -445,11 +463,52 @@ impl App {
             self.confirm = None;
             self.toast("The issue is no longer open".to_owned(), Tone::Bad);
         }
+        self.regroup();
         if let Some(number) = self.issue_wanted_for.take() {
             self.go_to_issue(number);
         }
         self.keep_selection_listed();
         self.read_what_is_open();
+    }
+
+    pub fn load_merged(&mut self, merged: Merged, linked: Vec<IssueRef>) {
+        self.merged = merged.prs;
+        if merged.rate_remaining.is_some() {
+            self.rate_remaining = merged.rate_remaining;
+        }
+        self.linked = linked;
+        self.units_asked = true;
+        self.regroup();
+        self.keep_selection_listed();
+        self.read_what_is_open();
+    }
+
+    fn regroup(&mut self) {
+        if !self.tabs.iter().any(|tab| tab.units) || self.issues_read.is_none() {
+            self.units.clear();
+            return;
+        }
+        let since = self.unit_settings.done_since(self.now());
+        let merged: Vec<&MergedPr> = self
+            .merged
+            .iter()
+            .filter(|pr| since.is_some_and(|since| pr.merged_at >= since))
+            .collect();
+        let prs: Vec<&crate::model::Pr> = self.rows.iter().map(|row| &row.pr).collect();
+        let issues: Vec<&crate::model::Issue> =
+            self.issue_rows.iter().map(|row| &row.issue).collect();
+        self.units = units::group(
+            &prs,
+            &issues,
+            &merged,
+            &self.records.links,
+            &self.linked,
+            self.unit_settings.join_stacks,
+        );
+    }
+
+    fn parts(&self) -> Vec<Parts<'_>> {
+        units::parts(&self.units, &self.rows, &self.issue_rows, &self.merged)
     }
 
     fn forget_closed(&mut self, kind: ItemKind) -> bool {
@@ -458,7 +517,7 @@ impl App {
             .iter()
             .map(|tab| {
                 tab.selected
-                    .is_some_and(|id| id.kind == kind && self.item(id).is_none())
+                    .is_some_and(|id| id.kind == kind && !self.exists(id))
             })
             .collect();
         for (tab, gone) in self.tabs.iter_mut().zip(&gone) {
@@ -525,45 +584,77 @@ impl App {
         });
     }
 
-    /// Reads the item the details or the preview show, once each time they open on it.
     fn read_what_is_open(&mut self) {
         let open = match &self.preview {
-            Some(preview) => Some(preview.number()),
-            None if self.detail_open => self.selected_number(),
+            Some(preview) => Some(preview.id()),
+            None if self.detail_open => self.here().selected.filter(|&id| self.exists(id)),
             None => None,
         };
         if open == self.opened {
             return;
         }
         self.opened = open;
-        if let Some(number) = open
+        if let Some(id) = open
             && self.read_on_open
-            && self.records.is_unread(number)
+            && self.is_unread(id)
         {
-            self.mark(number, true);
+            self.mark(id, true);
         }
     }
 
-    fn mark(&mut self, number: u64, read: bool) -> bool {
-        if read && self.order().iter().any(|id| id.number == number) {
+    fn inbox_numbers(&self, id: Id) -> Vec<u64> {
+        if id.kind != ItemKind::Unit {
+            return vec![id.number];
+        }
+        let unit = self.units.iter().find(|unit| unit.key() == id.number);
+        let open = unit.map(|unit| unit.issues.iter().chain(&unit.prs).copied().collect());
+        open.unwrap_or_default()
+    }
+
+    fn is_unread(&self, id: Id) -> bool {
+        let numbers = self.inbox_numbers(id);
+        numbers.iter().any(|&number| self.records.is_unread(number))
+    }
+
+    fn mark(&mut self, id: Id, read: bool) -> bool {
+        let numbers = self.inbox_numbers(id);
+        let listed = read && {
+            let order = self.order();
+            let unit = self.here().selected.filter(|&unit| {
+                unit.kind == ItemKind::Unit && self.inbox_numbers(unit).contains(&id.number)
+            });
+            order.iter().any(|other| other.number == id.number)
+                || unit.is_some_and(|unit| order.contains(&unit))
+        };
+        if listed {
             let tab = self.here_mut();
-            if !tab.kept.contains(&number) {
-                tab.kept.push(number);
+            for number in &numbers {
+                if !tab.kept.contains(number) {
+                    tab.kept.push(*number);
+                }
             }
         }
         let now = self.now();
         let mut found = false;
-        self.update_records(|records| found = records.mark(number, read, now));
+        self.update_records(|records| {
+            for &number in &numbers {
+                found |= records.mark(number, read, now);
+            }
+        });
         found
     }
 
     fn toggle_read(&mut self) {
-        let shown = self.preview.as_ref().map(preview::Preview::number);
-        let Some(number) = shown.or_else(|| self.selected_number()) else {
+        let shown = self.preview.as_ref().map(preview::Preview::id);
+        let selected = self.here().selected.filter(|&id| self.exists(id));
+        let Some(id) = shown.or(selected) else {
             return;
         };
-        let read = self.records.is_unread(number);
-        if self.mark(number, read) {
+        let read = self.is_unread(id);
+        let number = id.number;
+        if self.inbox_numbers(id).is_empty() {
+            self.toast(format!("Nothing of #{number} is open"), Tone::Info);
+        } else if self.mark(id, read) {
             let now = if read { "read" } else { "unread" };
             self.toast(format!("Marked #{number} {now}"), Tone::Info);
         } else {
@@ -628,10 +719,15 @@ impl App {
             self.repo.clone(),
             self.records_path.clone(),
             self.refresh_every,
+            self.unit_settings,
             || {},
         ));
         self.fetching = true;
         self.want_issues();
+        if self.tabs.iter().any(|tab| tab.units) {
+            self.ask_for_issues();
+            self.ask_for_units();
+        }
         self.start_plugins();
     }
 
@@ -725,6 +821,7 @@ impl App {
                         })
                         .collect();
                     self.records = records;
+                    self.regroup();
                     self.keep_selection_listed();
                     for index in changed {
                         self.show_plugin(index);
@@ -738,6 +835,15 @@ impl App {
                             self.load_issues(issues);
                         }
                         Err(e) => self.error = Some(format!("Could not read the issues: {e}")),
+                    }
+                }
+                worker::Event::Merged(loaded) => {
+                    self.fetching = false;
+                    match loaded {
+                        Ok((merged, linked)) => self.load_merged(merged, linked),
+                        Err(e) => {
+                            self.error = Some(format!("Could not read what merged lately: {e}"));
+                        }
                     }
                 }
                 worker::Event::Records(Err(e)) => self.error = Some(e),
@@ -774,8 +880,25 @@ impl App {
         }
     }
 
+    fn exists(&self, id: Id) -> bool {
+        match id.kind {
+            ItemKind::Unit => self.units.iter().any(|unit| unit.key() == id.number),
+            _ => self.item(id).is_some(),
+        }
+    }
+
+    fn target(&self) -> Option<Id> {
+        let id = self.here().selected?;
+        if id.kind != ItemKind::Unit {
+            return Some(id);
+        }
+        let parts = self.parts();
+        let unit = parts.iter().find(|parts| parts.unit.key() == id.number)?;
+        self.focus(unit)
+    }
+
     fn selected_row(&self) -> Option<&Row> {
-        let id = self.here().selected.filter(|id| id.kind == ItemKind::Pr)?;
+        let id = self.target().filter(|id| id.kind == ItemKind::Pr)?;
         self.row(id.number)
     }
 
@@ -790,16 +913,13 @@ impl App {
     }
 
     fn selected_issue_row(&self) -> Option<&IssueRow> {
-        let id = self
-            .here()
-            .selected
-            .filter(|id| id.kind == ItemKind::Issue)?;
+        let id = self.target().filter(|id| id.kind == ItemKind::Issue)?;
         self.issue_row(id.number)
     }
 
     fn selected_number(&self) -> Option<u64> {
         let id = self.here().selected?;
-        self.item(id).map(Item::number)
+        self.exists(id).then_some(id.number)
     }
 
     fn view_records(&self, tab: &Tab) -> Cow<'_, Records> {
@@ -813,7 +933,10 @@ impl App {
         Cow::Owned(records)
     }
 
-    fn items_of(&self, tab: &Tab) -> Vec<Item<'_>> {
+    fn items_of<'a>(&'a self, tab: &Tab, parts: &'a [Parts<'a>]) -> Vec<Item<'a>> {
+        if tab.units {
+            return parts.iter().map(Item::Unit).collect();
+        }
         let prs = self.rows.iter().filter(|_| tab.prs).map(Item::Pr);
         let issues = self
             .issue_rows
@@ -823,7 +946,7 @@ impl App {
         prs.chain(issues).collect()
     }
 
-    fn passing(&self, at: usize, tiles: bool) -> Vec<Item<'_>> {
+    fn passing<'a>(&'a self, at: usize, tiles: bool, parts: &'a [Parts<'a>]) -> Vec<Item<'a>> {
         let tab = &self.tabs[at];
         let Ok(saved) = &tab.saved else {
             return Vec::new();
@@ -831,7 +954,7 @@ impl App {
         let records = self.view_records(tab);
         let cx = self.context(&records);
         let mut items: Vec<Item> = self
-            .items_of(tab)
+            .items_of(tab, parts)
             .into_iter()
             .filter(|&item| {
                 saved.matches(item, &cx)
@@ -859,17 +982,19 @@ impl App {
                 .filter_map(stacks::StackLine::selectable)
                 .map(Id::pr)
                 .collect(),
-            views::Layout::Table => self
-                .passing(self.tab, true)
-                .into_iter()
-                .map(Id::of)
-                .collect(),
+            views::Layout::Table => {
+                let parts = self.parts();
+                let passing = self.passing(self.tab, true, &parts);
+                passing.into_iter().map(Id::of).collect()
+            }
         }
     }
 
     fn select(&mut self, id: Id) {
         if self.here().selected != Some(id) {
-            self.here_mut().selected = Some(id);
+            let tab = self.here_mut();
+            tab.selected = Some(id);
+            tab.focus = None;
             self.detail_scroll = 0;
             self.editor = None;
         }
@@ -934,7 +1059,7 @@ impl App {
         };
         let records = self.view_records(tab);
         let cx = self.context(&records);
-        let items = self.items_of(tab).into_iter();
+        let items = self.items_of(tab, &[]).into_iter();
         items.filter(|&item| saved.matches(item, &cx)).collect()
     }
 
@@ -1018,7 +1143,7 @@ impl App {
     }
 
     fn want_issues(&mut self) {
-        if self.here().issues {
+        if self.here().issues || self.here().units {
             self.ask_for_issues();
         }
     }
@@ -1029,6 +1154,16 @@ impl App {
         {
             worker.want_issues();
             self.issues_asked = true;
+            self.fetching = true;
+        }
+    }
+
+    fn ask_for_units(&mut self) {
+        if !self.units_asked
+            && let Some(worker) = &self.worker
+        {
+            worker.want_units();
+            self.units_asked = true;
             self.fetching = true;
         }
     }
@@ -1229,13 +1364,16 @@ impl App {
     }
 
     fn selected_link(&self) -> Option<(u64, String)> {
-        let item = self.item(self.here().selected?)?;
-        let url = match item {
-            Item::Pr(row) => &row.pr.url,
-            Item::Issue(row) => &row.issue.url,
-            Item::Unit(_) | Item::Merged(_) => return None,
+        let id = self.target()?;
+        let url = match self.item(id) {
+            Some(Item::Pr(row)) => &row.pr.url,
+            Some(Item::Issue(row)) => &row.issue.url,
+            _ => {
+                let merged = self.merged.iter().find(|pr| pr.number == id.number);
+                &merged.filter(|_| id.kind == ItemKind::Pr)?.url
+            }
         };
-        Some((item.number(), url.clone()))
+        Some((id.number, url.clone()))
     }
 
     fn open_in_browser(&mut self) {
@@ -1268,7 +1406,7 @@ impl App {
     /// Asks whether to assign the viewer to the selected pull request or issue, unless
     /// they are already.
     fn ask_to_assign(&mut self) {
-        let Some(item) = self.here().selected.and_then(|id| self.item(id)) else {
+        let Some(item) = self.target().and_then(|id| self.item(id)) else {
             return;
         };
         let (number, assignees, issue) = match item {
@@ -1591,7 +1729,7 @@ impl App {
     }
 
     fn open_editor(&mut self) {
-        let Some(item) = self.here().selected.and_then(|id| self.item(id)) else {
+        let Some(item) = self.target().and_then(|id| self.item(id)) else {
             return;
         };
         let (number, issue, basis) = match item {
@@ -1703,6 +1841,7 @@ impl App {
                     self.go_to_issue(number);
                 }
             }
+            Action::Focus(by) => self.move_focus(by),
             Action::ToggleRead => self.toggle_read(),
             Action::Help => self.help_open = !self.help_open,
             Action::Quit => self.quit = true,
@@ -1832,8 +1971,9 @@ impl App {
 
     fn action_for(&self, code: KeyCode) -> Option<Action> {
         let detail = self.detail_open && self.selected_number().is_some();
-        Self::builtin_action(self.here().keys(), code, detail).or_else(|| match code {
-            KeyCode::Char(c) if self.here().prs => self
+        let tab = self.here();
+        Self::builtin_action(tab.keys(), code, detail).or_else(|| match code {
+            KeyCode::Char(c) if tab.prs || tab.units => self
                 .plugin_keys
                 .iter()
                 .position(|(_, key)| key.key == c)
@@ -1866,6 +2006,8 @@ impl App {
             KeyCode::Char('p') => Action::Preview,
             KeyCode::Char('f') if keys.issues => Action::GoToFix,
             KeyCode::Char('i') if keys.prs => Action::GoToIssue,
+            KeyCode::Char('[') => Action::Focus(-1),
+            KeyCode::Char(']') => Action::Focus(1),
             KeyCode::Char('v') => Action::Views,
             KeyCode::Char('s') => Action::Sort,
             KeyCode::Char('/') => Action::Search,
@@ -1903,6 +2045,13 @@ impl App {
                     }
                     Hit::Issue(number) => {
                         self.select(Id::issue(number));
+                        self.detail_open = true;
+                        if double {
+                            self.open_in_browser();
+                        }
+                    }
+                    Hit::Unit(key) => {
+                        self.select(Id::unit(key));
                         self.detail_open = true;
                         if double {
                             self.open_in_browser();
@@ -1980,6 +2129,7 @@ impl App {
         {
             self.notice = None;
         }
+        self.regroup();
         self.keep_selection_listed();
         let p = self.palette;
         let area = frame.area();
@@ -2052,21 +2202,23 @@ impl App {
         let tab = self.here();
         let issues_only = tab.issues && !tab.prs;
         let failed = "Nothing to show. Press r to try again.";
-        let waiting = match &tab.saved {
-            Err(e) => Some(format!("This view's filter does not work. {e}")),
-            Ok(_) if issues_only && self.issues_read.is_none() => Some(if self.error.is_some() {
+        let reading = |what: &str| {
+            Some(if self.error.is_some() {
                 failed.to_owned()
             } else {
-                "Reading issues from GitHub…".to_owned()
-            }),
+                format!("Reading {what} from GitHub…")
+            })
+        };
+        let waiting = match &tab.saved {
+            Err(e) => Some(format!("This view's filter does not work. {e}")),
+            Ok(_) if issues_only && self.issues_read.is_none() => reading("issues"),
             Ok(_) if issues_only && !self.issues_enabled => {
                 Some("This repository has issues turned off on GitHub.".to_owned())
             }
-            Ok(_) if tab.prs && self.fetched_at.is_none() => Some(if self.error.is_some() {
-                failed.to_owned()
-            } else {
-                "Reading pull requests from GitHub…".to_owned()
-            }),
+            Ok(_) if (tab.prs || tab.units) && self.fetched_at.is_none() => {
+                reading("pull requests")
+            }
+            Ok(_) if tab.units && self.issues_read.is_none() => reading("issues"),
             Ok(_) => None,
         };
         if let Some(message) = waiting {
@@ -2094,11 +2246,8 @@ impl App {
         } else {
             None
         };
-        let kind = self.here().selected.map(|id| id.kind);
-        match (detail_at, kind) {
-            (Some((at, over)), Some(ItemKind::Issue)) => self.issue_detail(frame, at, over),
-            (Some((at, over)), Some(ItemKind::Pr)) => self.detail(frame, at, over),
-            _ => {}
+        if let Some((at, over)) = detail_at {
+            self.details(frame, at, over);
         }
         self.key_bar(frame, keys);
         if self.preview.is_some() {
@@ -2346,7 +2495,6 @@ mod tests {
     #[test]
     fn the_notice_goes_after_ten_seconds_or_at_a_key() {
         let mut app = fixture_app("notice");
-        app.show_view(1);
         let moved = |number: u64, from: &str, to: &str| Moved {
             number,
             key: "status".to_owned(),
@@ -2375,10 +2523,10 @@ mod tests {
             KeyModifiers::NONE,
         )));
         assert!(app.notice.is_none(), "a key ends it");
-        assert_eq!(app.here().view.name, "list");
+        assert_eq!(app.here().view.name, "work");
         assert_eq!(
             app.here().selected,
-            Some(Id::pr(102)),
+            Some(Id::unit(72)),
             "and does what it does"
         );
         let _ = std::fs::remove_file(&app.records_path);

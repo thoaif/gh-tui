@@ -3,13 +3,16 @@
 //! the command line. Changes and reads take turns, so a read never shows a pull request as
 //! it was before a change that has been made.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
+use jiff::Timestamp;
+
 use crate::github;
-use crate::model::{Issues, Snapshot};
+use crate::model::{Issue, IssueRef, Issues, Merged, Pr, Snapshot};
 use crate::records::{self, Records};
+use crate::units::{self, UnitSettings};
 
 /// How often the records file is checked for a change.
 const RECORDS_CHECK: Duration = Duration::from_secs(2);
@@ -20,6 +23,7 @@ pub enum Event {
     Loaded(Result<Snapshot, String>),
     /// The open issues were read.
     Issues(Result<Issues, String>),
+    Merged(Result<(Merged, Vec<IssueRef>), String>),
     /// The records file changed.
     Records(Result<Records, String>),
     /// The viewer was assigned to a pull request or an issue, which has these assignees
@@ -31,6 +35,7 @@ enum Request {
     Refresh,
     /// Read the issues now, and with every read after this.
     Issues,
+    Units,
     /// Assign this login to this pull request or issue.
     Assign(u64, String),
 }
@@ -47,6 +52,7 @@ impl Worker {
         repo: String,
         records_path: PathBuf,
         refresh_every: Option<Duration>,
+        units: UnitSettings,
         wake: impl Fn() + Send + 'static,
     ) -> Self {
         let (requests, wanted) = mpsc::channel();
@@ -62,6 +68,10 @@ impl Worker {
             let mut read_prs = true;
             let mut issues_wanted = false;
             let mut read_issues = false;
+            let mut units_wanted = false;
+            let mut read_units = false;
+            let mut prs: Vec<Pr> = Vec::new();
+            let mut issues: Vec<Issue> = Vec::new();
             let mut assigns: Vec<(u64, String)> = Vec::new();
             loop {
                 for (number, login) in assigns.drain(..) {
@@ -78,15 +88,29 @@ impl Worker {
                     emit(Event::Fetching);
                     let loaded = github::fetch(&repo).map_err(|e| format!("{e:#}"));
                     fetched = Some(Instant::now());
+                    if let Ok(snapshot) = &loaded {
+                        prs.clone_from(&snapshot.prs);
+                    }
                     if !emit(Event::Loaded(loaded)) {
                         return;
                     }
                     read_issues |= issues_wanted;
+                    read_units |= units_wanted;
                 }
                 if read_issues {
                     emit(Event::Fetching);
                     let loaded = github::fetch_issues(&repo).map_err(|e| format!("{e:#}"));
+                    if let Ok(read) = &loaded {
+                        issues.clone_from(&read.issues);
+                    }
                     if !emit(Event::Issues(loaded)) {
+                        return;
+                    }
+                }
+                if read_units {
+                    emit(Event::Fetching);
+                    let read = read_merged(&repo, &units, &records_watch.path, &prs, &issues);
+                    if !emit(Event::Merged(read.map_err(|e| format!("{e:#}")))) {
                         return;
                     }
                 }
@@ -103,6 +127,7 @@ impl Worker {
                 // Several presses of the refresh key are one request.
                 read_prs = false;
                 read_issues = false;
+                read_units = false;
                 let waiting = std::iter::from_fn(|| wanted.try_recv().ok());
                 for request in first.into_iter().chain(waiting) {
                     match request {
@@ -110,6 +135,10 @@ impl Worker {
                         Request::Issues => {
                             read_issues |= !issues_wanted;
                             issues_wanted = true;
+                        }
+                        Request::Units => {
+                            read_units |= !units_wanted;
+                            units_wanted = true;
                         }
                         Request::Assign(number, login) => assigns.push((number, login)),
                     }
@@ -129,6 +158,10 @@ impl Worker {
         let _ = self.requests.send(Request::Issues);
     }
 
+    pub fn want_units(&self) {
+        let _ = self.requests.send(Request::Units);
+    }
+
     /// Asks to assign `login` to pull request or issue `number`. The answer comes as
     /// [`Event::Assigned`].
     pub fn assign(&self, number: u64, login: String) {
@@ -139,6 +172,28 @@ impl Worker {
     pub fn events(&self) -> impl Iterator<Item = Event> + '_ {
         self.events.try_iter()
     }
+}
+
+fn read_merged(
+    repo: &str,
+    units: &UnitSettings,
+    records_path: &Path,
+    prs: &[Pr],
+    issues: &[Issue],
+) -> anyhow::Result<(Merged, Vec<IssueRef>)> {
+    let now = Timestamp::now();
+    let merged = match units.done_since(now) {
+        Some(since) => github::fetch_merged(repo, since)?,
+        None => Merged {
+            fetched_at: now,
+            rate_remaining: None,
+            prs: Vec::new(),
+        },
+    };
+    let links = Records::load(records_path)?.links;
+    let wanted = units::links_to_read(prs, issues, &merged.prs, &links);
+    let linked = github::fetch_issue_refs(repo, &wanted)?;
+    Ok((merged, linked))
 }
 
 struct RecordsWatch {

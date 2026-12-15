@@ -30,6 +30,13 @@ impl Id {
         }
     }
 
+    pub fn unit(number: u64) -> Self {
+        Self {
+            kind: Kind::Unit,
+            number,
+        }
+    }
+
     pub fn of(item: Item) -> Self {
         Self {
             kind: item.kind(),
@@ -74,11 +81,13 @@ pub(super) struct Tab {
     pub badge: Option<Query>,
     pub prs: bool,
     pub issues: bool,
+    pub units: bool,
     pub tiles: Vec<Tile>,
     pub temps: Vec<(Temp, Query)>,
     pub search: String,
     pub sort: Option<Sort>,
     pub selected: Option<Id>,
+    pub focus: Option<Id>,
     pub table: TableState,
     pub list: ListState,
     pub kept: Vec<u64>,
@@ -93,10 +102,12 @@ impl Tab {
             badge: None,
             prs: false,
             issues: false,
+            units: false,
             tiles: Vec::new(),
             temps: Vec::new(),
             search: String::new(),
             selected: None,
+            focus: None,
             table: TableState::default(),
             list: ListState::default(),
             kept: Vec::new(),
@@ -109,12 +120,18 @@ impl Tab {
         self.saved = Query::new(&self.view.filter, registry).map_err(|e| e.message);
         let can = |kind| self.saved.as_ref().is_ok_and(|query| query.can_match(kind));
         (self.prs, self.issues) = (can(Kind::Pr), can(Kind::Issue));
+        self.units = self.saved.as_ref().is_ok_and(Query::only_units);
         self.badge = self
             .view
             .badge
             .as_ref()
             .and_then(|badge| Query::new(badge, registry).ok());
-        self.tiles = tiles(&self.view.tiles, registry, self.prs, self.issues);
+        let kinds = Kinds {
+            prs: self.prs,
+            issues: self.issues,
+            units: self.units,
+        };
+        self.tiles = tiles(&self.view.tiles, registry, kinds);
         let temps = std::mem::take(&mut self.temps);
         for (temp, _) in temps {
             let _ = self.add(temp, registry);
@@ -131,6 +148,7 @@ impl Tab {
                 Some(tile) => tile.filter.clone(),
                 None => return Ok(()),
             },
+            Temp::Mine if self.units => has("role"),
             Temp::Mine => condition("involves", "@me", false),
             Temp::Target(branch) => condition("base", branch, true),
             Temp::Label(label) => condition("labels", label, true),
@@ -215,6 +233,23 @@ impl Keys {
     };
 }
 
+#[derive(Clone, Copy)]
+struct Kinds {
+    prs: bool,
+    issues: bool,
+    units: bool,
+}
+
+fn has(key: &str) -> Filter {
+    Filter::Cond(Cond {
+        span: 0..0,
+        test: Test::Has(Key {
+            name: key.to_owned(),
+            span: 0..0,
+        }),
+    })
+}
+
 /// `KEY:VALUE`, the value in quotes when `quoted`, so that it is only ever text.
 fn condition(key: &str, value: &str, quoted: bool) -> Filter {
     Filter::Cond(Cond {
@@ -234,7 +269,7 @@ fn condition(key: &str, value: &str, quoted: bool) -> Filter {
     })
 }
 
-fn tiles(keys: &[String], registry: &Registry, prs: bool, issues: bool) -> Vec<Tile> {
+fn tiles(keys: &[String], registry: &Registry, kinds: Kinds) -> Vec<Tile> {
     let mut tiles = Vec::new();
     for (place, key) in keys.iter().enumerate() {
         let Some(field) = registry.get(key) else {
@@ -253,7 +288,7 @@ fn tiles(keys: &[String], registry: &Registry, prs: bool, issues: bool) -> Vec<T
         };
         match &field.ty {
             Type::Select(options) => {
-                for found in option_tiles(field, options, prs, issues) {
+                for found in option_tiles(field, options, kinds) {
                     let values = found.ids.iter().map(|id| condition(&field.key, id, true));
                     let filter = Filter::Or(values.collect());
                     tiles.push(tile(found.name, found.short, found.paint, filter));
@@ -295,13 +330,15 @@ struct Found<'f> {
 fn option_tiles<'f>(
     field: &'f crate::fields::Field,
     options: &'f [Choice],
-    prs: bool,
-    issues: bool,
+    kinds: Kinds,
 ) -> Vec<Found<'f>> {
+    let Kinds { prs, issues, units } = kinds;
     let computed = field.computed();
     let shown = |id: &str| match computed {
         Some(computed) => {
-            (prs && computed.gives(id, Kind::Pr)) || (issues && computed.gives(id, Kind::Issue))
+            (prs && computed.gives(id, Kind::Pr))
+                || (issues && computed.gives(id, Kind::Issue))
+                || (units && computed.gives(id, Kind::Unit))
         }
         None => true,
     };
@@ -366,18 +403,24 @@ mod tests {
 
     #[test]
     fn a_tab_knows_the_kinds_its_filter_can_pass() {
-        let list = tab("list");
-        assert!(list.prs && !list.issues);
+        let stacks = tab("stacks");
+        assert!(stacks.prs && !stacks.issues && !stacks.units);
         let issues = tab("issues");
-        assert!(!issues.prs && issues.issues);
+        assert!(!issues.prs && issues.issues && !issues.units);
         let mine = tab("mine");
         assert!(mine.prs && mine.issues);
+        assert!(
+            !mine.units,
+            "a filter that names no kind lists pull requests and issues"
+        );
+        let work = tab("work");
+        assert!(!work.prs && !work.issues && work.units);
     }
 
     #[test]
     fn tiles_count_the_statuses_of_the_kinds_shown_and_mixed_ones_share() {
         assert_eq!(
-            names(&tab("list")),
+            names(&tab("stacks")),
             [
                 "Not Reviewed",
                 "Review Requested",
@@ -405,6 +448,26 @@ mod tests {
         assert_eq!(mine.tiles[3].short, "Responded / Reply");
         assert_eq!(mine.tiles[3].paint, Paint::Named("mauve"));
         assert_eq!(mine.tiles.len(), 5);
+        assert_eq!(
+            names(&tab("work")),
+            [
+                "New", "Assigned", "Started", "PR open", "Reviewed", "Approved", "Done"
+            ],
+            "no rule gives Addressed yet"
+        );
+        assert_eq!(tab("work").tiles[4].paint, Paint::Named("peach"));
+    }
+
+    #[test]
+    fn mine_on_units_asks_for_a_role() {
+        let registry = Registry::new([]);
+        let mut work = tab("work");
+        work.add(Temp::Mine, &registry).unwrap();
+        let mut mine = tab("mine");
+        mine.add(Temp::Mine, &registry).unwrap();
+        let shown = |tab: &Tab| format!("{:?}", tab.temps[0].1);
+        assert!(shown(&work).contains("role"), "{}", shown(&work));
+        assert!(shown(&mine).contains("involves"), "{}", shown(&mine));
     }
 
     #[test]

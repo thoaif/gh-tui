@@ -25,6 +25,7 @@ use gh_tui::github;
 use gh_tui::records::{Kind, Record, Records, STATUS, Seen, basis, issue_basis};
 use gh_tui::rules::{self, RepoRules};
 use gh_tui::ui::App;
+use gh_tui::units;
 use jiff::Timestamp;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -71,6 +72,11 @@ fn main() -> anyhow::Result<()> {
     let issues = github::parse_issues(
         "acme/rocket",
         include_str!("../tests/fixtures/issues.json"),
+        now,
+    )?;
+    let merged = github::parse_merged(
+        "acme/rocket",
+        include_str!("../tests/fixtures/merged.json"),
         now,
     )?;
 
@@ -140,7 +146,7 @@ fn main() -> anyhow::Result<()> {
         };
         let seen = |item: Item| registry.seen(&keys, item, &cx);
         let was = |id: &str| Seen::from([(STATUS.to_owned(), id.into())]);
-        let rows = rules::rows(&snapshot, &RepoRules::default());
+        let rows = units::rows(&snapshot, &RepoRules::default());
         let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
         let statuses: Vec<(u64, Seen)> = rows
             .iter()
@@ -183,6 +189,7 @@ fn main() -> anyhow::Result<()> {
     }
     app.load(snapshot);
     app.load_issues(issues);
+    app.load_merged(merged, Vec::new());
     // Issue #88's text and its attached picture, for its preview.
     let thread = github::parse_thread(
         "acme/rocket",

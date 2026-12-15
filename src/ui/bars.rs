@@ -34,7 +34,8 @@ struct Tile {
 impl App {
     pub(super) fn counts(&self) -> Vec<usize> {
         let tab = self.here();
-        let items = self.passing(self.tab, false);
+        let parts = self.parts();
+        let items = self.passing(self.tab, false, &parts);
         let records = self.view_records(tab);
         let cx = self.context(&records);
         let count = |tile: &super::tab::Tile| {
@@ -76,10 +77,13 @@ impl App {
             Span::styled(self.repo.clone(), Style::new().fg(p.text).bold()),
         ];
         let tab = self.here();
-        let prs = self.fetched_at.filter(|_| tab.prs).map(|_| self.rows.len());
+        let prs = self
+            .fetched_at
+            .filter(|_| tab.prs || tab.units)
+            .map(|_| self.rows.len());
         let issues = self
             .issues_read
-            .filter(|_| tab.issues)
+            .filter(|_| tab.issues || tab.units)
             .map(|_| self.issue_rows.len());
         let open = match (prs, issues) {
             (None, None) => None,
@@ -244,8 +248,9 @@ impl App {
             return None;
         };
         let cx = self.context(&self.records);
+        let parts = self.parts();
         let count = self
-            .items_of(tab)
+            .items_of(tab, &parts)
             .into_iter()
             .filter(|&item| saved.matches(item, &cx) && badge.matches(item, &cx))
             .count();
@@ -512,7 +517,7 @@ impl App {
             .plugin_keys
             .iter()
             .enumerate()
-            .filter(|_| tab.prs)
+            .filter(|_| tab.prs || tab.units)
             .map(|(i, (index, key))| {
                 let name = self.plugins[*index].plugin.name.clone();
                 (key.key.to_string(), name, Action::Plugin(i))
@@ -565,8 +570,11 @@ impl App {
                 ("n", "note", Some(Action::Note)),
                 ("a", "assign", Some(Action::Assign)),
                 ("u", mark, Some(Action::ToggleRead)),
-                ("/", "search", Some(Action::Search)),
             ];
+            if tab.units {
+                hints.push(("[ ]", "part", Some(Action::Focus(1))));
+            }
+            hints.push(("/", "search", Some(Action::Search)));
             if !tab.tiles.is_empty() {
                 hints.push((tile_keys.as_str(), tile_field.as_str(), None));
             }
@@ -686,11 +694,13 @@ impl App {
     fn help_keys(&self) -> Vec<(String, String)> {
         let tab = self.here();
         let things = match (tab.prs, tab.issues) {
+            _ if tab.units => "units",
             (true, false) => "pull requests",
             (false, true) => "issues",
             _ => "items",
         };
         let one = match (tab.prs, tab.issues) {
+            _ if tab.units => "the part in focus",
             (true, false) => "the pull request",
             (false, true) => "the issue",
             _ => "it",
@@ -732,7 +742,12 @@ impl App {
             keys.push(((place + 1).to_string(), format!("Show {name} {things}")));
         }
         keys.push(("0".into(), "Show all".into()));
-        keys.push(("m".into(), format!("Only {things} involving you")));
+        let mine = if tab.units {
+            "Only units you have a part in".to_owned()
+        } else {
+            format!("Only {things} involving you")
+        };
+        keys.push(("m".into(), mine));
         if tab.prs {
             keys.push(("t".into(), "Next target branch".into()));
         }
@@ -740,6 +755,9 @@ impl App {
             keys.push(("l".into(), "Next label, most used first".into()));
         }
         keys.push(("/".into(), "Search, or a filter: label:bug".into()));
+        if tab.units {
+            keys.push(("[ ]".into(), "Focus the previous or next part".into()));
+        }
         keys.push(("p".into(), format!("Preview {one}, rendered")));
         for (k, h) in [
             ("o", "Open in the browser"),
@@ -763,7 +781,7 @@ impl App {
         ] {
             keys.push((k.into(), h.into()));
         }
-        if tab.prs {
+        if tab.prs || tab.units {
             for (_, key) in &self.plugin_keys {
                 keys.push((key.key.to_string(), key.help.clone()));
             }

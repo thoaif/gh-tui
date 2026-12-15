@@ -469,6 +469,10 @@ impl Field {
 }
 
 impl Compiled {
+    pub fn copies(&self) -> Option<(Option<Part>, &fields::Field)> {
+        self.copies.as_ref().map(|(part, field)| (*part, field))
+    }
+
     /// What each field this rule reads holds on `item`, such as `decision is
     /// changes_requested`.
     pub fn values(&self, item: Item, cx: &Context) -> Vec<String> {
@@ -2217,9 +2221,9 @@ status is Changes Requested, from rule 3.
         let held = rules.computed.get("held").unwrap();
         assert_eq!(held.manual.unwrap().after, 0, "no step: over every rule");
         let (prs, _) = rows(&rules);
-        let (open, draft) = (pr(&prs, 102), pr(&prs, 111));
+        let (open, draft) = (pr(&prs, 102), pr(&prs, 117));
         let mut records = Records::default();
-        for (number, row) in [(102, &open), (111, &draft)] {
+        for (number, row) in [(102, &open), (117, &draft)] {
             let basis = crate::records::basis(&row.pr);
             let on_hold = by_hand("on_hold", basis.clone(), "never");
             records.set_field(number, "move", Some(on_hold));

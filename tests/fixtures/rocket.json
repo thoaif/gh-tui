@@ -728,55 +728,6 @@
        }
       },
       {
-       "number": 111,
-       "title": "Flight computer simulator, first sketch",
-       "url": "https://github.com/acme/rocket/pull/111",
-       "isDraft": true,
-       "isCrossRepository": false,
-       "updatedAt": "2026-12-01T09:00:00Z",
-       "author": {
-        "login": "eli"
-       },
-       "baseRefName": "main",
-       "headRefName": "feature/111",
-       "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6f",
-       "closingIssuesReferences": {
-        "nodes": []
-       },
-       "reviewDecision": null,
-       "labels": {
-        "nodes": []
-       },
-       "assignees": {
-        "nodes": []
-       },
-       "reviewRequests": {
-        "nodes": []
-       },
-       "reviews": {
-        "nodes": []
-       },
-       "commits": {
-        "nodes": [
-         {
-          "commit": {
-           "committedDate": "2026-12-01T09:00:00Z",
-           "statusCheckRollup": {
-            "state": "SUCCESS"
-           }
-          }
-         }
-        ]
-       },
-       "comments": {
-        "nodes": []
-       },
-       "reviewThreads": {
-        "totalCount": 0,
-        "nodes": []
-       }
-      },
-      {
        "number": 112,
        "title": "Backport the thruster valve fix",
        "url": "https://github.com/acme/rocket/pull/112",
@@ -980,6 +931,63 @@
           "createdAt": "2026-12-06T17:05:00Z"
          }
         ]
+       },
+       "reviewThreads": {
+        "totalCount": 0,
+        "nodes": []
+       }
+      },
+      {
+       "number": 117,
+       "title": "Flight computer simulator, first sketch",
+       "url": "https://github.com/acme/rocket/pull/117",
+       "isDraft": true,
+       "isCrossRepository": false,
+       "updatedAt": "2026-12-01T09:00:00Z",
+       "author": {
+        "login": "eli"
+       },
+       "baseRefName": "main",
+       "headRefName": "feature/117",
+       "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6f",
+       "closingIssuesReferences": {
+        "nodes": [
+         {
+          "number": 97,
+          "title": "Add a dry-run mode to every deploy step",
+          "repository": {
+           "nameWithOwner": "acme/rocket"
+          }
+         }
+        ]
+       },
+       "reviewDecision": null,
+       "labels": {
+        "nodes": []
+       },
+       "assignees": {
+        "nodes": []
+       },
+       "reviewRequests": {
+        "nodes": []
+       },
+       "reviews": {
+        "nodes": []
+       },
+       "commits": {
+        "nodes": [
+         {
+          "commit": {
+           "committedDate": "2026-12-01T09:00:00Z",
+           "statusCheckRollup": {
+            "state": "SUCCESS"
+           }
+          }
+         }
+        ]
+       },
+       "comments": {
+        "nodes": []
        },
        "reviewThreads": {
         "totalCount": 0,

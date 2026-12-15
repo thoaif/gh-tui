@@ -63,6 +63,9 @@ pub(super) enum Draw {
     Names,
     Updated,
     Mark,
+    Refs,
+    Strip,
+    Next,
 }
 
 impl Column {
@@ -80,6 +83,11 @@ impl Column {
             "reviewed_by" => Width::Fixed(18),
             "requested" => Width::Fixed(16),
             "labels" => Width::Fixed(14),
+            "refs" => Width::Fit {
+                least: heading,
+                most: 16,
+            },
+            "stage" if matches!(field.ty, Type::Select(_)) => Width::Fixed(strip_width(field)),
             _ if mark => Width::Fixed(1),
             _ => match field.ty {
                 Type::Text | Type::People | Type::Tags => Width::Fit {
@@ -110,6 +118,9 @@ impl Column {
             "reviewed_by" => Draw::ReviewedBy,
             "requested" => Draw::Names,
             "updated" => Draw::Updated,
+            "refs" => Draw::Refs,
+            "stage" if matches!(field.ty, Type::Select(_)) => Draw::Strip,
+            "next" => Draw::Next,
             _ if mark => Draw::Mark,
             _ => Draw::ByType,
         };
@@ -211,6 +222,14 @@ fn layout(columns: &[&Column], natural: &[usize], room: usize) -> Vec<(usize, us
         .enumerate()
         .filter_map(|(i, size)| Some((i, size?)))
         .collect()
+}
+
+fn strip_width(field: &Field) -> usize {
+    let Type::Select(options) = &field.ty else {
+        return 0;
+    };
+    let longest = options.iter().map(|option| width(&option.name)).max();
+    options.len() + 1 + longest.unwrap_or(0)
 }
 
 /// The width of the longest name of an option that an item of `kind` can have.
@@ -345,12 +364,13 @@ impl App {
                 .map(|item| match item {
                     Item::Pr(row) => Hit::Row(row.pr.number),
                     Item::Issue(row) => Hit::Issue(row.issue.number),
-                    Item::Unit(_) | Item::Merged(_) => Hit::Nothing,
+                    Item::Unit(unit) => Hit::Unit(unit.unit.key()),
+                    Item::Merged(_) => Hit::Nothing,
                 })
                 .collect(),
             unread: items
                 .iter()
-                .map(|item| self.records.is_unread(item.number()))
+                .map(|&item| self.is_unread(Id::of(item)))
                 .collect(),
             selected: items
                 .iter()
@@ -502,6 +522,22 @@ impl App {
                     vec![Span::styled(age, p.overlay1)]
                 }
             }
+            (Draw::Refs, _) => self.unit_refs(item),
+            (Draw::Strip, Value::Select(id)) => self.pips(field, &id),
+            (Draw::Next, Value::People(logins)) => {
+                let mut spans = Vec::new();
+                for (i, login) in logins.into_iter().enumerate() {
+                    if i > 0 {
+                        spans.push(Span::styled(", ", p.overlay1));
+                    }
+                    if login.eq_ignore_ascii_case(cx.viewer) {
+                        spans.push(Span::styled("you", Style::new().fg(p.lavender).bold()));
+                    } else {
+                        spans.push(Span::styled(login, p.subtext1));
+                    }
+                }
+                spans
+            }
             (Draw::Mark, Value::Text(mark)) => {
                 let shown = cx
                     .marks
@@ -564,6 +600,76 @@ impl App {
             spans.push(Span::styled(format!(" +{}", rest.len()), p.overlay1));
         }
         spans
+    }
+
+    fn unit_refs(&self, item: Item) -> Vec<Span<'static>> {
+        let p = self.palette;
+        let Item::Unit(unit) = item else {
+            return Vec::new();
+        };
+        let unit = unit.unit;
+        let issue = |unit: &crate::units::Unit| {
+            let open = unit.issues.first().map(|&number| (number, true));
+            let closed = unit
+                .closed_issues
+                .first()
+                .map(|issue| (issue.number, false));
+            let more = (unit.issues.len() + unit.closed_issues.len()).saturating_sub(1);
+            let more = if more > 0 {
+                format!(" +{more}")
+            } else {
+                String::new()
+            };
+            open.or(closed)
+                .map(|(number, open)| (format!("#{number}"), more, open))
+        };
+        let room = self
+            .units
+            .iter()
+            .filter_map(|unit| issue(unit).map(|(number, more, _)| width(&number) + width(&more)))
+            .max()
+            .unwrap_or(0);
+        let mut spans = Vec::new();
+        let used = match issue(unit) {
+            Some((number, more, open)) => {
+                let used = width(&number) + width(&more);
+                spans.push(Span::styled(number, if open { p.text } else { p.overlay0 }));
+                spans.push(Span::styled(more, p.overlay1));
+                used
+            }
+            None => 0,
+        };
+        let open = unit.prs.first().map(|&number| (number, true));
+        let merged = unit.merged.first().map(|&number| (number, false));
+        if let Some((number, open)) = open.or(merged) {
+            spans.push(Span::raw(" ".repeat(room - used)));
+            if room > 0 {
+                let arrow = if used > 0 { " ←" } else { "  " };
+                spans.push(Span::styled(arrow, p.overlay1));
+            }
+            let color = if open { p.subtext1 } else { p.overlay0 };
+            spans.push(Span::styled(format!("#{number}"), color));
+            let more = (unit.prs.len() + unit.merged.len()).saturating_sub(1);
+            if more > 0 {
+                spans.push(Span::styled(format!(" +{more}"), p.overlay1));
+            }
+        }
+        spans
+    }
+
+    pub(super) fn pips(&self, field: &Field, id: &str) -> Vec<Span<'static>> {
+        let p = self.palette;
+        let Type::Select(options) = &field.ty else {
+            return Vec::new();
+        };
+        let at = options.iter().position(|option| option.id == id);
+        let filled = at.map_or(0, |at| at + 1);
+        let color = self.option_color(&field.key, id).unwrap_or(p.subtext1);
+        vec![
+            Span::styled("▮".repeat(filled), p.subtext0),
+            Span::styled("▯".repeat(options.len() - filled), p.surface2),
+            Span::styled(format!(" {}", option_name(field, id)), color),
+        ]
     }
 
     pub(super) fn status_color(&self, id: &str) -> Color {
@@ -642,7 +748,19 @@ mod tests {
     }
 
     fn default_columns(name: &str, fields: &Registry) -> Vec<Column> {
-        let views = views::views(&crate::config::Config::default(), "acme/rocket");
+        let config: crate::config::Config = toml::from_str(
+            r#"
+            [view.list]
+            filter = "is:pr"
+            columns = [
+              "number", "plugin.*", "title", "status", "notes", "author", "base", "reviewed_by",
+              "requested", "assignees", "updated",
+            ]
+            drop = ["assignees", "requested", "reviewed_by", "author", "base", "notes"]
+            "#,
+        )
+        .unwrap();
+        let views = views::views(&config, "acme/rocket");
         let view = views.iter().find(|view| view.name == name).unwrap();
         columns(view, fields, name != "issues")
     }
@@ -796,6 +914,44 @@ mod tests {
             keys(&fix).contains(&"fixes"),
             "the title keeps 24 beside it"
         );
+    }
+
+    #[test]
+    fn work_draws_its_units_with_their_refs_stage_and_next() {
+        let fields = Registry::new([]);
+        let columns = default_columns("work", &fields);
+        let keys: Vec<&str> = columns.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, ["refs", "title", "stage", "next", "updated"]);
+        let draws: Vec<Draw> = columns.iter().map(|c| c.draw).collect();
+        assert_eq!(
+            draws,
+            [
+                Draw::Refs,
+                Draw::Title,
+                Draw::Strip,
+                Draw::Next,
+                Draw::Updated
+            ]
+        );
+        assert_eq!(columns[0].heading, "Issue ← PR");
+        let stage = fields.get("stage").unwrap();
+        assert_eq!(
+            columns[2].width,
+            Width::Fixed(8 + 1 + "Addressed".len()),
+            "a pip for each stage, then the longest name"
+        );
+        assert_eq!(strip_width(stage), 18);
+        let room = |room| keys_of(&shown(&columns, Kind::Unit, room));
+        assert_eq!(room(200), ["refs", "title", "stage", "next", "updated"]);
+        assert_eq!(
+            room(60),
+            ["refs", "title", "stage"],
+            "Updated, then Next, drop"
+        );
+    }
+
+    fn keys_of(shown: &[(String, usize)]) -> Vec<String> {
+        shown.iter().map(|(key, _)| key.clone()).collect()
     }
 
     #[test]

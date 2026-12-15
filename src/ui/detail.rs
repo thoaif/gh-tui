@@ -1,13 +1,12 @@
-//! The detail panel: everything about the selected pull request, and your note on it.
-
 use ratatui::Frame;
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
+use super::tab::Id;
 use super::text::{fit, truncate, wrap};
-use super::{Action, App, Hit, day, put_line};
+use super::{Action, App, Hit, ItemKind, day, put_line};
 use crate::fields::Item;
 use crate::model::{Checks, Decision};
 use crate::rules::Row;
@@ -19,41 +18,80 @@ const LABEL: usize = 12;
 pub(super) type PanelAction = (String, String, Action);
 
 impl App {
-    /// Draws the panel. `over` is true when it covers the list on a narrow screen.
-    pub(super) fn detail(&mut self, frame: &mut Frame, area: Rect, over: bool) {
-        let Some(row) = self.selected_row().cloned() else {
+    pub(super) fn details(&mut self, frame: &mut Frame, area: Rect, over: bool) {
+        let Some(id) = self.here().selected else {
             return;
         };
-        let edit = if self.records.records.contains_key(&row.pr.number) {
+        match id.kind {
+            ItemKind::Pr => {
+                let Some(row) = self.row(id.number).cloned() else {
+                    return;
+                };
+                let actions = self.actions(id, false);
+                self.detail_panel(frame, area, over, "Details", actions, |app, width| {
+                    (app.pr_section(&row, width), None)
+                });
+            }
+            ItemKind::Issue => {
+                let Some(row) = self.issue_row(id.number).cloned() else {
+                    return;
+                };
+                let actions = self.actions(id, false);
+                self.detail_panel(frame, area, over, "Details", actions, |app, width| {
+                    (app.issue_section(&row, width), None)
+                });
+            }
+            ItemKind::Unit => self.unit_detail(frame, area, over),
+        }
+    }
+
+    pub(super) fn actions(&self, id: Id, in_unit: bool) -> Vec<PanelAction> {
+        let note = if self.records.records.contains_key(&id.number) {
             "edit note"
         } else {
             "write note"
         };
-        let mut actions: Vec<PanelAction> = vec![
-            ("p".into(), "preview".into(), Action::Preview),
-            ("o".into(), "open".into(), Action::Open),
-            ("y".into(), "copy link".into(), Action::Copy),
-            ("n".into(), edit.into(), Action::Note),
-        ];
-        for (i, (index, key)) in self.plugin_keys.iter().enumerate() {
-            let name = self.plugins[*index].plugin.name.clone();
-            actions.push((key.key.to_string(), name, Action::Plugin(i)));
+        let note: PanelAction = ("n".into(), note.into(), Action::Note);
+        let open: PanelAction = ("o".into(), "open".into(), Action::Open);
+        let copy: PanelAction = ("y".into(), "copy link".into(), Action::Copy);
+        let preview: PanelAction = ("p".into(), "preview".into(), Action::Preview);
+        match id.kind {
+            ItemKind::Issue => {
+                let mut actions = vec![preview, note];
+                let fixes = self
+                    .issue_row(id.number)
+                    .is_some_and(|row| !row.issue.fixes.is_empty());
+                if fixes && !in_unit {
+                    actions.push(("f".into(), "fix".into(), Action::GoToFix));
+                }
+                actions.push(open);
+                actions.push(("a".into(), "assign".into(), Action::Assign));
+                actions
+            }
+            _ if self.merged.iter().any(|pr| pr.number == id.number) => vec![open, copy],
+            _ => {
+                let mut actions = if in_unit {
+                    vec![preview, note, open, copy]
+                } else {
+                    vec![preview, open, copy, note]
+                };
+                for (i, (index, key)) in self.plugin_keys.iter().enumerate() {
+                    let name = self.plugins[*index].plugin.name.clone();
+                    actions.push((key.key.to_string(), name, Action::Plugin(i)));
+                }
+                actions
+            }
         }
-        self.detail_panel(frame, area, over, actions, |app, width| {
-            app.detail_lines(&row, width)
-        });
     }
 
-    /// Draws a details panel of `lines`, which `lines` makes for a width, scrolled, with
-    /// `actions` along the bottom. `over` is true when it covers the list on a narrow
-    /// screen.
     pub(super) fn detail_panel(
         &mut self,
         frame: &mut Frame,
         area: Rect,
         over: bool,
+        title: &str,
         mut actions: Vec<PanelAction>,
-        lines: impl FnOnce(&Self, usize) -> Vec<Line<'static>>,
+        lines: impl FnOnce(&Self, usize) -> (Vec<Line<'static>>, Option<usize>),
     ) {
         let p = self.palette;
         self.detail_area = Some(area);
@@ -61,7 +99,10 @@ impl App {
         let mut block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(if over { p.lavender } else { p.surface2 }))
-            .title(Line::styled(" Details ", Style::new().fg(p.text).bold()))
+            .title(Line::styled(
+                format!(" {title} "),
+                Style::new().fg(p.text).bold(),
+            ))
             .style(Style::new().bg(p.base));
         if over {
             block = block.title_top(Line::styled(" esc ", p.overlay1).right_aligned());
@@ -76,8 +117,13 @@ impl App {
             height: inner.height - 2,
             ..inner.inner(Margin::new(1, 0))
         };
-        let lines = lines(self, content.width as usize);
+        let (lines, focus) = lines(self, content.width as usize);
         let most = lines.len().saturating_sub(content.height as usize) as u16;
+        if std::mem::take(&mut self.focus_moved)
+            && let Some(line) = focus
+        {
+            self.detail_scroll = line as u16;
+        }
         self.detail_scroll = self.detail_scroll.min(most);
         frame.render_widget(
             Paragraph::new(lines).scroll((self.detail_scroll, 0)),
@@ -124,7 +170,7 @@ impl App {
         }
     }
 
-    fn detail_lines(&self, row: &Row, width: usize) -> Vec<Line<'static>> {
+    pub(super) fn pr_section(&self, row: &Row, width: usize) -> Vec<Line<'static>> {
         let p = self.palette;
         let pr = &row.pr;
         let mut lines: Vec<Line<'static>> = Vec::new();

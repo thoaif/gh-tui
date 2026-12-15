@@ -50,7 +50,7 @@ impl StackLine {
 /// pull requests passes the filters.
 pub(super) fn lines(app: &App) -> Vec<StackLine> {
     let listed: Vec<u64> = app
-        .passing(app.tab, true)
+        .passing(app.tab, true, &[])
         .iter()
         .map(|item| item.number())
         .collect();

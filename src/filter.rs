@@ -643,6 +643,10 @@ impl Query {
         self.root.kind_decides(kind) == Some(true)
     }
 
+    pub fn only_units(&self) -> bool {
+        self.can_match(Kind::Unit) && !self.can_match(Kind::Pr) && !self.can_match(Kind::Issue)
+    }
+
     pub fn names_me(&self) -> bool {
         self.root.names_me()
     }

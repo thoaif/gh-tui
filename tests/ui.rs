@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use gh_tui::config::{Config, ReadWhen, Unread};
 use gh_tui::fields::{Context, Item, Registry};
 use gh_tui::github;
-use gh_tui::model::{Issues, Snapshot};
+use gh_tui::model::{IssueRef, Issues, Merged, MergedPr, Snapshot};
 use gh_tui::plugins;
 use gh_tui::records::{Kind, Records, Seen};
 use gh_tui::ui::App;
@@ -43,6 +43,11 @@ fn fixture_issues() -> Issues {
     github::parse_issues("acme/rocket", include_str!("fixtures/issues.json"), now).unwrap()
 }
 
+fn fixture_merged() -> Merged {
+    let now = "2026-12-08T09:00:00Z".parse().unwrap();
+    github::parse_merged("acme/rocket", include_str!("fixtures/merged.json"), now).unwrap()
+}
+
 fn statuses<'a>(
     items: impl Iterator<Item = Item<'a>>,
     records: &Records,
@@ -58,6 +63,27 @@ fn statuses<'a>(
     let keys = ["status".to_owned()];
     let seen = items.map(|item| (item.number(), registry.seen(&keys, item, &cx)));
     seen.collect()
+}
+
+const LIST: &str = r#"
+[view.list]
+filter = "is:pr -is:draft"
+columns = [
+  "number", "plugin.*", "title", "status", "notes", "author", "base", "reviewed_by",
+  "requested", "assignees", "updated",
+]
+drop = ["assignees", "requested", "reviewed_by", "author", "base", "notes"]
+sort = "number"
+tiles = "status"
+"#;
+
+fn with_list(config: &Config) -> Config {
+    let mut config = config.clone();
+    if !config.view.0.iter().any(|(name, _)| name == "list") {
+        let mut list: Config = toml::from_str(LIST).unwrap();
+        config.view.0.append(&mut list.view.0);
+    }
+    config
 }
 
 impl Screen {
@@ -92,7 +118,8 @@ impl Screen {
         kept: Option<&Records>,
         config: &Config,
     ) -> Self {
-        let mut screen = Self::opening(name, width, height, plugins, kept, config);
+        let config = with_list(config);
+        let mut screen = Self::opening(name, width, height, plugins, kept, &config);
         screen.open("list");
         screen
     }
@@ -121,6 +148,7 @@ impl Screen {
         }
         app.load(fixture_pulls());
         app.load_issues(fixture_issues());
+        app.load_merged(fixture_merged(), Vec::new());
         let thread =
             github::parse_thread("acme/rocket", 88, include_str!("fixtures/issue-88.json"))
                 .unwrap();
@@ -449,7 +477,8 @@ fn no_screen_size_breaks_any_view() {
     ];
     let heights = [1, 2, 3, 4, 6, 8, 12, 24, 50];
     let issues = |s: &mut Screen| s.open("issues");
-    let states: [&dyn Fn(&mut Screen); 23] = [
+    let work = |s: &mut Screen| s.open("work");
+    let states: [&dyn Fn(&mut Screen); 29] = [
         &|_| {},
         &|s| s.press(KeyCode::Enter),
         &|s| s.open("stacks"),
@@ -492,6 +521,26 @@ fn no_screen_size_breaks_any_view() {
             issues(s);
             s.keys("s");
         },
+        &|s| work(s),
+        &|s| {
+            work(s);
+            s.keys("jjjjj");
+            s.press(KeyCode::Enter);
+        },
+        &|s| {
+            work(s);
+            s.keys("jjjjj]");
+        },
+        &|s| {
+            work(s);
+            s.keys("7");
+            s.press(KeyCode::Enter);
+        },
+        &|s| {
+            work(s);
+            s.keys("?");
+        },
+        &|s| s.open("my move"),
     ];
     let plugins = fixture_plugins();
     for (i, state) in states.iter().enumerate() {
@@ -587,6 +636,7 @@ fn a_plugin_that_takes_a_key_of_gh_tuis_loses_it_and_says_so() {
             {"key": "u", "action": "u", "help": "Nor this, which came later"},
             {"key": "v", "action": "v", "help": "Nor the views"},
             {"key": "s", "action": "s", "help": "Nor the sort"},
+            {"key": "]", "action": "]", "help": "Nor the focus"},
             {"key": "x", "action": "x", "help": "This one"}]}"#,
     )
     .unwrap();
@@ -599,6 +649,7 @@ fn a_plugin_that_takes_a_key_of_gh_tuis_loses_it_and_says_so() {
     assert!(screen.has("plugin clash: the key u is gh-tui's"));
     assert!(screen.has("plugin clash: the key v is gh-tui's"));
     assert!(screen.has("plugin clash: the key s is gh-tui's"));
+    assert!(screen.has("plugin clash: the key ] is gh-tui's"));
     assert!(screen.has("x clash"));
     screen.keys("n");
     assert!(screen.has(" Note on #101 "), "n still writes a note");
@@ -833,8 +884,12 @@ fn f_goes_to_the_fixing_pull_request_and_i_comes_back() {
         screen.text()
     );
     screen.keys("jjjjjf");
-    assert!(screen.has(" Pull requests "), "{}", screen.text());
-    assert!(screen.has("Stage 2: fuse the IMU"));
+    assert!(
+        screen.has(" Stacks "),
+        "the first view that lists #108: {}",
+        screen.text()
+    );
+    assert!(screen.has("▌    ├─#108 Stage 2: fuse the IMU"));
     screen.press(KeyCode::Esc);
     screen.keys("i");
     assert!(screen.has(" Issues "), "{}", screen.text());
@@ -1384,18 +1439,18 @@ fn config(text: &str) -> Config {
 #[test]
 fn gh_tui_opens_on_the_first_view_and_the_views_are_the_tabs() {
     let mut screen = Screen::opening("views-open", 132, 36, None, None, &Config::default());
-    assert_eq!(tab_bar(&screen), "Inbox │ List │ Mine │ Stacks │ Issues");
-    assert!(
-        screen.has(" Pull requests and issues "),
-        "{}",
-        screen.text()
+    assert_eq!(
+        tab_bar(&screen),
+        "Work │ Inbox │ My move │ Reviewing │ Mine │ Stacks │ Issues"
     );
+    assert!(screen.has(" Units of work "), "{}", screen.text());
+    assert!(screen.has(" 26 of 26 "), "{}", screen.text());
+    screen.press(KeyCode::Tab);
     assert!(
         screen.has("No pull request or issue passes this view's filter."),
-        "the first read reads everything"
+        "the first read reads everything: {}",
+        screen.text()
     );
-    screen.press(KeyCode::Tab);
-    assert!(screen.has(" 13 of 13 "), "{}", screen.text());
     screen.press(KeyCode::BackTab);
     screen.press(KeyCode::BackTab);
     assert!(
@@ -1417,7 +1472,10 @@ fn gh_tui_opens_on_the_first_view_and_the_views_are_the_tabs() {
 
     let ordered = config("[views]\norder = [\"issues\", \"stacks\"]");
     let screen = Screen::opening("views-order", 132, 36, None, None, &ordered);
-    assert_eq!(tab_bar(&screen), "Issues │ Stacks │ Inbox │ List │ Mine");
+    assert_eq!(
+        tab_bar(&screen),
+        "Issues │ Stacks │ Work │ Inbox │ My move │ Reviewing │ Mine"
+    );
     assert!(screen.has(" 15 of 15 "), "on Issues: {}", screen.text());
 }
 
@@ -1533,7 +1591,7 @@ fn the_inbox_keeps_a_row_read_there_until_you_leave_it() {
     let mut screen = Screen::new("views-inbox", 132, 36);
     screen.read(requested_on_101_and(&[113]));
     assert!(
-        tab_bar(&screen).starts_with("Inbox 2 │"),
+        tab_bar(&screen).starts_with("Work │ Inbox 2 │"),
         "{}",
         screen.text()
     );
@@ -1561,7 +1619,7 @@ fn the_inbox_keeps_a_row_read_there_until_you_leave_it() {
     );
     assert_eq!(was(&screen), 2, "and so does its Was");
     assert!(
-        tab_bar(&screen).starts_with("Inbox 1 │"),
+        tab_bar(&screen).starts_with("Work │ Inbox 1 │"),
         "{}",
         screen.text()
     );
@@ -1569,7 +1627,10 @@ fn the_inbox_keeps_a_row_read_there_until_you_leave_it() {
     screen.keys("ju");
     assert_eq!(screen.unread(), Vec::<u64>::new());
     assert!(screen.has(" 2 of 2 "), "{}", screen.text());
-    assert!(tab_bar(&screen).starts_with("Inbox │"), "no badge at 0");
+    assert!(
+        tab_bar(&screen).starts_with("Work │ Inbox │"),
+        "no badge at 0"
+    );
     screen.open("list");
     screen.open("inbox");
     assert!(
@@ -1709,9 +1770,9 @@ fn tabs_that_do_not_fit_leave_room_for_v() {
     ] {
         views.push_str(&format!("[view.{name}]\nfilter = \"is:pr\"\n\n"));
     }
-    let mut screen = Screen::with_config("views-more", 80, 24, &config(&views));
+    let mut screen = Screen::opening("views-more", 80, 24, None, None, &config(&views));
     let bar = tab_bar(&screen);
-    assert!(bar.starts_with("Inbox │ List │"), "{}", screen.text());
+    assert!(bar.starts_with("Work │ Inbox │"), "{}", screen.text());
     assert!(bar.ends_with(" v"), "{}", screen.text());
     screen.open("golf");
     let bar = tab_bar(&screen);
@@ -1742,12 +1803,20 @@ fn every_view_of_the_examples_draws() {
     let mut screen = Screen::opening("views-examples", 132, 36, None, Some(&records), &config);
     assert_eq!(
         tab_bar(&screen),
-        "Inbox │ Waiting │ Mine │ List │ Issues │ Triage │ Heavy │ Areas"
+        "Work │ Inbox │ My move │ Doing │ Reviewing │ Waiting │ Mine │ Issues │ Triage │ Heavy \
+         │ Areas"
     );
-    for _ in 0..8 {
+    for _ in 0..11 {
         screen.press(KeyCode::Tab);
         assert!(!screen.has("does not work"), "{}", screen.text());
     }
+    screen.open("doing");
+    assert!(screen.has(" Units of work "), "{}", screen.text());
+    assert!(
+        screen.has("#81 ") && screen.has("#101 "),
+        "assigned to #81, and the author of #101: {}",
+        screen.text()
+    );
     screen.open("areas");
     assert_eq!(
         headings(&screen),
@@ -1796,4 +1865,298 @@ fn a_status_set_by_hand_shows_in_the_table_and_the_details() {
         screen.text()
     );
     assert!(screen.has("│ Rule 8: is:issue has:assignees "));
+}
+
+fn unit_keys(screen: &Screen) -> Vec<u64> {
+    let lines = screen.lines();
+    let table = lines.iter().skip_while(|line| !line.contains("Issue ← PR"));
+    table
+        .skip(1)
+        .filter_map(|line| {
+            let first = line.split_whitespace().find(|word| word.starts_with('#'))?;
+            first.trim_start_matches('#').parse().ok()
+        })
+        .collect()
+}
+
+fn unit_line(screen: &Screen, key: u64) -> String {
+    let lines = screen.lines();
+    let found = lines.iter().find(|line| {
+        line.split_whitespace().find(|word| word.starts_with('#')) == Some(&format!("#{key}"))
+    });
+    found
+        .cloned()
+        .unwrap_or_else(|| panic!("no line for #{key}:\n{}", screen.text()))
+}
+
+fn merged_pr(number: u64, closes: &[u64]) -> MergedPr {
+    MergedPr {
+        number,
+        title: format!("Merged {number}"),
+        url: format!("https://github.com/acme/rocket/pull/{number}"),
+        author: "ann".to_owned(),
+        merged_at: "2026-12-07T09:00:00Z".parse().unwrap(),
+        base: "main".to_owned(),
+        head: format!("feature/{number}"),
+        is_fork: false,
+        closes: closes
+            .iter()
+            .map(|&number| IssueRef {
+                number,
+                title: format!("Issue {number}"),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn work_draws_one_line_per_unit_with_its_stage_and_next() {
+    let read = fixture_issues();
+    let issue = read.issues.iter().find(|issue| issue.number == 72).unwrap();
+    let mut records = Records::default();
+    let started = gh_tui::records::FieldValue {
+        v: true.into(),
+        by: "ann".into(),
+        at: "2026-12-08T08:00:00Z".parse().unwrap(),
+        basis: gh_tui::records::issue_basis(issue),
+        until: "never".into(),
+        why: None,
+        rules_said: None,
+        seen: Default::default(),
+    };
+    records.set_field(72, "started", Some(started));
+    let config = Config::default();
+    let mut screen = Screen::opening("units-work", 132, 40, None, Some(&records), &config);
+    let mut merged = fixture_merged();
+    merged.prs.push(merged_pr(92, &[63]));
+    screen.app.load_merged(merged, Vec::new());
+    screen.draw();
+    assert!(screen.has(" Units of work "), "{}", screen.text());
+    assert_eq!(
+        unit_keys(&screen),
+        [
+            63, 72, 78, 81, 85, 88, 89, 90, 93, 95, 97, 98, 99, 100, 101, 103, 104, 105, 106, 107,
+            109, 110, 111, 112, 115, 116
+        ],
+        "one line each, and #87 merged more than three days ago: {}",
+        screen.text()
+    );
+    let cases: [(u64, &str, &str); 23] = [
+        (63, "Started", ""),
+        (72, "Started", ""),
+        (78, "New", ""),
+        (81, "Assigned", "you"),
+        (85, "New", ""),
+        (88, "PR open", "cy"),
+        (89, "Done", ""),
+        (93, "Reviewed", "cy"),
+        (95, "PR open", "you, flight-software"),
+        (97, "Started", ""),
+        (98, "Done", ""),
+        (101, "PR open", "you"),
+        (103, "Reviewed", "cy"),
+        (104, "Reviewed", "bob"),
+        (105, "Reviewed", "eli"),
+        (106, "Reviewed", "bob"),
+        (107, "Approved", "cy"),
+        (109, "PR open", "dee"),
+        (110, "PR open", "dee"),
+        (111, "PR open", "guest"),
+        (112, "Reviewed", "you"),
+        (115, "New", ""),
+        (116, "Assigned", "cy"),
+    ];
+    for (key, stage, next) in cases {
+        let line = unit_line(&screen, key);
+        let pips = line.rfind(['▮', '▯']).unwrap();
+        let after = line[pips + '▮'.len_utf8()..]
+            .strip_prefix(&format!(" {stage} "))
+            .unwrap_or_else(|| panic!("#{key} is not {stage}: {line}"))
+            .trim_start();
+        if next.is_empty() {
+            assert!(after.starts_with(char::is_numeric), "#{key}: {line}");
+        } else {
+            assert!(after.starts_with(next), "#{key}: {line}");
+        }
+    }
+    assert!(unit_line(&screen, 93).contains("#93  ←#114  Gimbal overshoots"));
+    assert!(unit_line(&screen, 93).contains("▮▮▮▮▮▯▯▯ Reviewed"));
+    assert!(
+        unit_line(&screen, 63).contains("#63  ←#92 "),
+        "a merge, the issue open"
+    );
+    assert!(unit_line(&screen, 101).contains("      #101  Parse launch windows"));
+    assert!(unit_line(&screen, 97).contains("#97  ←#117"), "a draft");
+    assert!(screen.has("1-7 stage"), "{}", screen.text());
+}
+
+#[test]
+fn an_issue_one_of_its_two_pull_requests_closed_stays_one_line_at_the_open_ones_stage() {
+    let config = Config::default();
+    let mut screen = Screen::opening("units-closed", 132, 40, None, None, &config);
+    // #92 merged into main and GitHub closed #93. #114, still open, also closes #93.
+    let mut issues = fixture_issues();
+    issues.issues.retain(|issue| issue.number != 93);
+    screen.read_issues(issues);
+    let mut merged = fixture_merged();
+    merged.prs.push(merged_pr(92, &[93]));
+    screen.app.load_merged(merged, Vec::new());
+    screen.draw();
+    let keys = unit_keys(&screen);
+    assert_eq!(keys.iter().filter(|&&key| key == 93).count(), 1);
+    assert!(!keys.contains(&114) && !keys.contains(&92), "{keys:?}");
+    let line = unit_line(&screen, 93);
+    assert!(line.contains("#93  ←#114 +1  Gimbal overshoots"), "{line}");
+    assert!(
+        line.contains("▮▮▮▮▮▯▯▯ Reviewed   cy"),
+        "#114's stage: {line}"
+    );
+
+    screen.keys("/#93");
+    screen.press(KeyCode::Enter);
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("│ Issue #93 (closed), pull request #114 and "),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("│ pull request #92 (merged) "));
+}
+
+#[test]
+fn a_done_unit_leaves_after_keep_done() {
+    let defaults = Config::default();
+    let mut screen = Screen::opening("units-done", 132, 40, None, None, &defaults);
+    screen.keys("7");
+    assert_eq!(
+        unit_keys(&screen),
+        [89, 98],
+        "#87's merge is older than three days: {}",
+        screen.text()
+    );
+    assert!(unit_line(&screen, 89).contains("#89  ←#96   Uplink handshake times out"));
+    assert!(unit_line(&screen, 89).contains("▮▮▮▮▮▮▮▮ Done"));
+    // Three days after #96 merged, with no read of GitHub since.
+    screen
+        .app
+        .set_headless("2026-12-10T16:00:00Z".parse().unwrap());
+    screen.draw();
+    assert_eq!(unit_keys(&screen), [0; 0], "{}", screen.text());
+    screen.press(KeyCode::Esc);
+    assert!(!unit_keys(&screen).contains(&89));
+
+    let off = config("[units]\nkeep_done = \"0d\"");
+    let mut screen = Screen::opening("units-done-off", 132, 40, None, None, &off);
+    screen.keys("7");
+    assert_eq!(unit_keys(&screen), [0; 0], "{}", screen.text());
+}
+
+#[test]
+fn a_units_details_show_its_parts_and_keys_act_on_the_one_in_focus() {
+    let config = Config::default();
+    let mut screen = Screen::opening("units-details", 132, 60, None, None, &config);
+    screen.keys("/#88");
+    screen.press(KeyCode::Enter);
+    screen.press(KeyCode::Enter);
+    for text in [
+        " Unit ",
+        "│ IMU drift grows after 20 minutes of flight ",
+        "│ Issue #88 and pull request #108 ",
+        "│ ▌▮ PR open ",
+        "│  ▯ Reviewed ",
+        "│ Rule 4: has:pr pr.draft:no ",
+        "│ Next  cy ",
+        "│ Rule 3: stage:pr_open → pr.author ",
+        "│   Issue #88 ─",
+        "│ Thumbs up   4 ",
+        "│ ▌ Pull request #108 ─",
+        "│ Stage 2: fuse the IMU through the trait ",
+        "[ ] issue   p preview   n write note",
+    ] {
+        assert!(screen.has(text), "{text}: {}", screen.text());
+    }
+    assert!(screen.has("[ ] part"), "the key bar: {}", screen.text());
+    screen.keys("y");
+    assert!(
+        screen.has("Copied the link to #108"),
+        "the next move is #108's author's"
+    );
+    screen.keys("n");
+    assert!(screen.has(" Note on #108 "), "{}", screen.text());
+    screen.press(KeyCode::Esc);
+
+    screen.keys("]");
+    assert!(screen.has("│ ▌ Issue #88 ─"), "{}", screen.text());
+    assert!(screen.has("│   Pull request #108 ─"));
+    assert!(screen.has("[ ] pull request   p preview   n write note "));
+    screen.keys("n");
+    assert!(screen.has(" Note on issue #88 "), "{}", screen.text());
+    screen.press(KeyCode::Esc);
+    screen.keys("p");
+    assert!(screen.has(" Issue #88 "), "the preview: {}", screen.text());
+    assert!(screen.has("What happens"));
+    screen.press(KeyCode::Esc);
+    screen.keys("[");
+    assert!(screen.has("│ ▌ Pull request #108 ─"), "{}", screen.text());
+    screen.keys("y");
+    assert!(screen.has("Copied the link to #108"));
+}
+
+#[test]
+fn a_unit_is_read_and_marked_with_its_parts() {
+    let config = Config::default();
+    let mut screen = Screen::opening("units-read", 132, 40, None, None, &config);
+    // #108 of #88 changed, and so did #101, which is a unit of its own.
+    screen.read(requested_on_101_and(&[108]));
+    assert_eq!(screen.unread(), [88, 101], "{}", screen.text());
+    screen.keys("/#88");
+    screen.press(KeyCode::Enter);
+    screen.press(KeyCode::Enter);
+    assert_eq!(screen.unread(), Vec::<u64>::new(), "the details read it");
+    assert!(!Records::load(&screen.records).unwrap().is_unread(108));
+    screen.keys("u");
+    assert!(screen.has("Marked #88 unread"), "{}", screen.text());
+    let records = Records::load(&screen.records).unwrap();
+    assert!(
+        records.is_unread(88) && records.is_unread(108),
+        "both parts"
+    );
+    assert_eq!(screen.unread(), [88]);
+    screen.keys("u");
+    let records = Records::load(&screen.records).unwrap();
+    assert!(!records.is_unread(88) && !records.is_unread(108));
+}
+
+#[test]
+fn a_plugin_key_acts_on_the_pull_request_in_focus() {
+    let plugins = fixture_plugins();
+    let config = Config::default();
+    let mut screen = Screen::opening("units-plugin", 132, 40, Some(&plugins), None, &config);
+    assert!(screen.has("h fake"), "{}", screen.text());
+    screen.keys("/#88");
+    screen.press(KeyCode::Enter);
+    screen.keys("h");
+    assert!(screen.has("Done: poke"), "{}", screen.text());
+    // The fake plugin keeps each request under #101.
+    let records = Records::load(&screen.records).unwrap();
+    let request = records.plugin_data("fake", 101).unwrap();
+    assert_eq!(request["prs"][0]["pr"]["number"], 108);
+}
+
+#[test]
+fn my_move_and_reviewing_list_the_units_for_you() {
+    let config = Config::default();
+    let mut screen = Screen::opening("units-mine", 132, 40, None, None, &config);
+    screen.open("my move");
+    assert_eq!(unit_keys(&screen), [81, 95, 101, 112], "{}", screen.text());
+    screen.open("reviewing");
+    assert_eq!(unit_keys(&screen), [95, 106, 107], "{}", screen.text());
+    screen.open("work");
+    screen.keys("m");
+    assert_eq!(
+        unit_keys(&screen),
+        [81, 95, 99, 101, 104, 106, 107, 112],
+        "a unit you have a role in: {}",
+        screen.text()
+    );
 }
