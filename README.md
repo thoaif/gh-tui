@@ -572,15 +572,17 @@ gh-tui list --view issues --filter "label:bug" --json
 A plugin is a program that adds keys, asks you to pick from a list (a popup that you
 search as in fzf, and that fills in as slower sources answer), draws one character in each
 pull request's row and one row in its details, and keeps a little JSON about each pull
-request. It is a folder in
+request. A plugin can ask for issues too, and then does the same for them. It is a folder in
 `~/.config/gh-tui/plugins/` with a `plugin.json`, in any language.
 [docs/plugins.md](docs/plugins.md) is the protocol.
 
 ![A plugin asking which workspace to use, searched with "ro", while one machine did not answer](docs/screenshots/picker.png)
 
-[`plugins/herdr`](plugins/herdr) links a pull request to a [herdr](https://herdr.dev) tab:
-`h` goes to the tab, or asks which workspace to make one in, on any machine saved in herdr.
-Its column shows what the agent there is doing.
+[`plugins/herdr`](plugins/herdr) links a pull request or an issue to a
+[herdr](https://herdr.dev) tab: `h` goes to the tab, or asks which workspace to make one in,
+on any machine saved in herdr. Its column shows what the agent there is doing. A tab it
+makes says in environment variables which item it is for, so an agent started there can be
+told.
 
 ```
 mkdir -p ~/.config/gh-tui/plugins
