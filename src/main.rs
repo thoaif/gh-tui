@@ -112,11 +112,11 @@ enum Cmd {
         #[arg(long, value_name = "QUERY", conflicts_with = "number")]
         filter: Option<String>,
     },
-    /// Print, set or clear what a plugin keeps about a pull request. Does not use the
-    /// network.
+    /// Print, set or clear what a plugin keeps about a pull request or an issue. Does not
+    /// use the network.
     Data {
-        /// The pull request's number.
-        pr: u64,
+        /// The pull request's or the issue's number.
+        number: u64,
         /// The plugin's name.
         #[arg(long, value_name = "NAME")]
         plugin: String,
@@ -260,7 +260,7 @@ fn main() -> Result<()> {
             }
         }
         Some(Cmd::Data {
-            pr,
+            number,
             plugin,
             set,
             clear,
@@ -272,14 +272,14 @@ fn main() -> Result<()> {
                 (None, true) => serde_json::Value::Null,
                 (None, false) => {
                     let records = Records::load(&path)?;
-                    if let Some(data) = records.plugin_data(&plugin, pr) {
+                    if let Some(data) = records.plugin_data(&plugin, number) {
                         println!("{data}");
                     }
                     return Ok(());
                 }
             };
             Records::update(&path, |records| {
-                records.set_plugin_data(&plugin, pr, data);
+                records.set_plugin_data(&plugin, number, data);
             })?;
             Ok(())
         }

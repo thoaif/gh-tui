@@ -626,10 +626,11 @@ In a view of units, `n`, `a`, `o`, `y` and `p` act on the part of the selected u
 focus, and `t`, `l`, `i` and `f` do nothing.
 
 A plugin's keys come after `n` in the key bar, under the plugin's name, and in the `?`
-list. A plugin cannot take one of the keys above that works on pull requests. Plugins act on
-pull requests, so their keys do nothing in a view of issues only, where `f` and `l` are
-gh-tui's, or while an issue is selected or in focus. In a unit, they act on the pull
-request in focus.
+list. A plugin cannot take a key that gh-tui uses in a view where the plugin's keys work,
+such as `l` or a tile's number. A plugin acts on pull requests, and on issues too when it
+asks for them. Its keys work in each view that shows a kind of item it acts on, and act on
+the selected item, or in a unit on the part in focus. On an item of another kind, the key
+bar says the plugin does not act on it.
 
 `Ctrl+Enter` saves a note too in terminals with the kitty keyboard protocol, such as kitty,
 WezTerm, foot and Ghostty. Elsewhere a terminal sends it as a plain `Enter`.

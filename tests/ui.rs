@@ -774,6 +774,151 @@ fn a_pick_opens_at_once_and_what_it_loads_joins_as_it_comes() {
     assert!(screen.has("✗ farm did not answer"));
 }
 
+/// A folder with plugin `both`, which acts on issues as well as pull requests. `show`
+/// marks issue #88 and pull request #101, and keeps the request it was sent under #2.
+/// `poke` keeps the request it was sent under #1.
+fn plugin_for_both(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gh-tui-ui-{name}-{}", std::process::id()));
+    let folder = dir.join("both");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("plugin.json"),
+        r#"{"protocol": 1, "name": "both", "heading": "B", "run": ["sh", "./both.sh"],
+            "kinds": ["pr", "issue"],
+            "keys": [{"key": "h", "action": "poke", "help": "Poke both kinds"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("both.sh"),
+        r#"case "$1" in
+show)
+  printf '%s' '{"show": {
+    "88": {"mark": "»", "color": "yellow", "line": "Tab 9 · agent working"},
+    "101": {"mark": "!", "color": "red", "line": "Waiting on you"}}, "data": {"2": '
+  cat
+  printf '}}'
+  ;;
+poke)
+  printf '{"message": "Done: poke", "tone": "good", "data": {"1": '
+  cat
+  printf '}}'
+  ;;
+esac"#,
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn a_plugin_that_asks_for_issues_acts_on_them_and_marks_them() {
+    let dir = plugin_for_both("plugin-both");
+    let config = config(
+        r#"[view.marked]
+        filter = "is:issue"
+        columns = ["number", "plugin.*", "title"]
+
+        [view.agents]
+        filter = "is:unit issue.plugin.both:»"
+        columns = ["refs", "title"]"#,
+    );
+    let mut screen = Screen::build_with("plugin-both", 132, 36, Some(&dir), None, &config);
+    let records = Records::load(&screen.records).unwrap();
+    let show = records.plugin_data("both", 2).unwrap();
+    assert_eq!(show["action"], "show");
+    let issues = show["issues"].as_array().unwrap();
+    assert!(issues.iter().any(|entry| entry["issue"]["number"] == 88));
+    let pr = show["prs"].as_array().unwrap();
+    let pr = pr
+        .iter()
+        .find(|entry| entry["pr"]["number"] == 108)
+        .unwrap();
+    assert_eq!(pr["pr"]["closes"], serde_json::json!([88]), "{pr}");
+
+    screen.open("marked");
+    assert!(screen.has("88   »  IMU drift grows"), "{}", screen.text());
+    assert!(screen.has("h both"), "{}", screen.text());
+    screen.keys("/#88");
+    screen.press(KeyCode::Enter);
+    screen.keys("h");
+    assert!(screen.has("Done: poke"), "{}", screen.text());
+    let records = Records::load(&screen.records).unwrap();
+    let request = records.plugin_data("both", 1).unwrap();
+    assert_eq!(request["prs"], serde_json::json!([]));
+    let issue = &request["issues"][0];
+    assert_eq!(issue["issue"]["number"], 88);
+    assert_eq!(issue["issue"]["closed_by"], serde_json::json!([108]));
+    assert_eq!(issue["issue"]["status"], "Fix Open");
+    assert_eq!(issue["data"], serde_json::Value::Null);
+
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("both        » Tab 9 · agent working"),
+        "{}",
+        screen.text()
+    );
+    assert!(
+        screen.has("h both"),
+        "the details list its key: {}",
+        screen.text()
+    );
+    screen.press(KeyCode::Esc);
+    screen.keys("?");
+    assert!(screen.has("Poke both kinds"));
+    screen.press(KeyCode::Esc);
+
+    screen.open("agents");
+    assert!(screen.has(" 1 of 1 "), "{}", screen.text());
+    assert!(
+        screen.has("#88  ←#108"),
+        "a filter reaches the issue's mark: {}",
+        screen.text()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_plugin_for_pull_requests_says_so_on_an_issue() {
+    let mut screen = Screen::with_plugins("plugin-pr-only", 132, 36, &fixture_plugins());
+    screen.open("mine");
+    assert!(screen.has("h fake"), "{}", screen.text());
+    screen.keys("/#81");
+    screen.press(KeyCode::Enter);
+    screen.keys("h");
+    assert!(
+        screen.has("fake acts on pull requests only"),
+        "{}",
+        screen.text()
+    );
+    let records = Records::load(&screen.records).unwrap();
+    assert_eq!(records.plugin_data("fake", 101), None, "it was not called");
+    let shown = records.plugins.get("fake");
+    assert!(shown.is_none(), "{shown:?}");
+}
+
+#[test]
+fn a_plugin_key_that_a_view_takes_is_left_out_and_names_the_view() {
+    let dir = std::env::temp_dir().join(format!("gh-tui-ui-views-{}", std::process::id()));
+    let folder = dir.join("clash");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("plugin.json"),
+        r#"{"protocol": 1, "name": "clash", "run": ["true"], "keys": [
+            {"key": "l", "action": "l", "help": "Labels, in views of issues"},
+            {"key": "8", "action": "8", "help": "Work's eighth tile"},
+            {"key": "9", "action": "9", "help": "No view has nine tiles"}]}"#,
+    )
+    .unwrap();
+    let screen = Screen::with_plugins("plugin-views", 260, 36, &dir);
+    assert!(
+        screen.has("plugin clash: the key l is gh-tui's in Inbox"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("plugin clash: the key 8 is gh-tui's in Work"));
+    assert!(screen.has("9 clash"), "{}", screen.text());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn issues(screen: &mut Screen) {
     screen.open("issues");
 }
@@ -2538,6 +2683,40 @@ fn a_plugin_key_acts_on_the_pull_request_in_focus() {
     let records = Records::load(&screen.records).unwrap();
     let request = records.plugin_data("fake", 101).unwrap();
     assert_eq!(request["prs"][0]["pr"]["number"], 108);
+}
+
+#[test]
+fn a_plugin_key_acts_on_the_issue_in_focus_when_the_plugin_asks_for_issues() {
+    let dir = plugin_for_both("units-both");
+    let config = Config::default();
+    let mut screen = Screen::opening("units-both", 132, 40, Some(&dir), None, &config);
+    screen.keys("/#88");
+    screen.press(KeyCode::Enter);
+    screen.keys("[");
+    assert!(screen.has("▌ Issue #88 ─"), "{}", screen.text());
+    assert!(
+        screen.has("both        » Tab 9 · agent working"),
+        "the unit's details have the issue's row: {}",
+        screen.text()
+    );
+    screen.keys("h");
+    assert!(screen.has("Done: poke"), "{}", screen.text());
+    let records = Records::load(&screen.records).unwrap();
+    let request = records.plugin_data("both", 1).unwrap();
+    assert_eq!(request["issues"][0]["issue"]["number"], 88, "{request}");
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let plugins = fixture_plugins();
+    let mut screen = Screen::opening("units-pr-only", 132, 40, Some(&plugins), None, &config);
+    screen.keys("/#88");
+    screen.press(KeyCode::Enter);
+    screen.keys("[");
+    screen.keys("h");
+    assert!(
+        screen.has("fake acts on pull requests only"),
+        "{}",
+        screen.text()
+    );
 }
 
 #[test]

@@ -202,7 +202,7 @@ pub struct Context<'a> {
     /// The time that ages, and times such as `<7d`, count back from.
     pub now: Timestamp,
     pub records: &'a Records,
-    /// What each plugin shows for each pull request, by plugin name.
+    /// What each plugin shows for each pull request and issue, by plugin name.
     pub marks: Vec<(&'a str, &'a BTreeMap<u64, Shown>)>,
 }
 
@@ -737,7 +737,12 @@ fn own(item: Item) -> Option<u64> {
 
 fn mark(plugin: &str, item: Item, cx: &Context) -> Option<Value> {
     let (_, shown) = cx.marks.iter().find(|(name, _)| *name == plugin)?;
-    let mark = shown.get(&item.pr()?.pr.number)?.mark?;
+    let number = match item {
+        Item::Pr(row) => row.pr.number,
+        Item::Issue(row) => row.issue.number,
+        Item::Merged(_) | Item::Unit(_) => return None,
+    };
+    let mark = shown.get(&number)?.mark?;
     Some(Value::Text(mark.to_string()))
 }
 

@@ -484,6 +484,11 @@ impl App {
         }
         self.keep_selection_listed();
         self.read_what_is_open();
+        for index in 0..self.plugins.len() {
+            if self.plugins[index].plugin.acts_on(Kind::Issue) {
+                self.show_plugin(index);
+            }
+        }
     }
 
     pub fn load_merged(&mut self, merged: Merged, linked: Vec<IssueRef>) {
@@ -683,11 +688,24 @@ impl App {
         self.problems.extend(problems);
         for plugin in plugins {
             let index = self.plugins.len();
+            let views: Vec<&Tab> = self
+                .tabs
+                .iter()
+                .filter(|tab| works_in(&plugin, tab))
+                .collect();
             for key in &plugin.keys {
-                let builtin =
-                    Self::builtin_action(Keys::PULL_REQUESTS, KeyCode::Char(key.key), false);
-                let owner = if builtin.is_some() {
-                    Some("gh-tui's".to_owned())
+                let code = KeyCode::Char(key.key);
+                let taken: Vec<&Tab> = views
+                    .iter()
+                    .copied()
+                    .filter(|tab| Self::builtin_action(tab.keys(), code, false).is_some())
+                    .collect();
+                let owner = if let Some(tab) = taken.first() {
+                    Some(if taken.len() == views.len() {
+                        "gh-tui's".to_owned()
+                    } else {
+                        format!("gh-tui's in {}", tab.view.title())
+                    })
                 } else {
                     self.plugin_keys
                         .iter()
@@ -1480,26 +1498,32 @@ impl App {
         }
     }
 
-    /// What plugin `index` is sent about pull requests `numbers`: each row, the name of its
-    /// status and what the plugin keeps about it.
-    #[allow(clippy::type_complexity)]
-    fn sent(
-        &self,
-        index: usize,
-        numbers: &[u64],
-    ) -> Vec<(&Row, Option<&str>, Option<&serde_json::Value>)> {
-        let name = &self.plugins[index].plugin.name;
-        let sent = numbers.iter().filter_map(|&number| self.row(number));
-        sent.map(|row| {
-            let status = self.status_id(Item::Pr(row));
-            let status = status.map(|id| self.status_field().name_of(id));
-            (row, status, self.records.plugin_data(name, row.pr.number))
-        })
-        .collect()
+    /// What plugin `index` is sent about items `numbers`: each open pull request and, when
+    /// the plugin acts on issues, each open issue, with the name of its status and what the
+    /// plugin keeps about it.
+    fn sent(&self, index: usize, numbers: &[u64]) -> plugins::Items<'_> {
+        let plugin = &self.plugins[index].plugin;
+        let status = |item: Item| {
+            let id = self.status_id(item)?;
+            Some(self.status_field().name_of(id))
+        };
+        let data = |number: u64| self.records.plugin_data(&plugin.name, number);
+        let mut items = plugins::Items {
+            prs: Vec::new(),
+            issues: plugin.acts_on(Kind::Issue).then(Vec::new),
+        };
+        for &number in numbers {
+            if let Some(row) = self.row(number).filter(|_| plugin.acts_on(Kind::Pr)) {
+                items.prs.push((row, status(Item::Pr(row)), data(number)));
+            } else if let (Some(issues), Some(row)) = (&mut items.issues, self.issue_row(number)) {
+                issues.push((row, status(Item::Issue(row)), data(number)));
+            }
+        }
+        items
     }
 
-    /// Sends plugin `index` the action about pull requests `numbers`, with the value of
-    /// the item `picked` when the action is the one a pick named.
+    /// Sends plugin `index` the action about items `numbers`, with the value of the item
+    /// `picked` when the action is the one a pick named.
     fn call_plugin(
         &mut self,
         index: usize,
@@ -1507,8 +1531,8 @@ impl App {
         numbers: &[u64],
         picked: Option<&serde_json::Value>,
     ) {
-        let prs = self.sent(index, numbers);
-        let input = plugins::request(&self.repo, action, &prs, picked, None);
+        let items = self.sent(index, numbers);
+        let input = plugins::request(&self.repo, action, &items, picked, None);
         if action != plugins::SHOW {
             let asking = asking(&self.plugins[index].plugin.name);
             self.toast(asking, Tone::Info);
@@ -1532,8 +1556,8 @@ impl App {
     /// Starts loading the items of a pick's source, at once and beside any other call, so
     /// that the picker can show the items it has meanwhile.
     fn start_load(&mut self, index: usize, numbers: &[u64], load: &plugins::Load, tag: u64) {
-        let prs = self.sent(index, numbers);
-        let input = plugins::request(&self.repo, &load.action, &prs, None, Some(&load.value));
+        let items = self.sent(index, numbers);
+        let input = plugins::request(&self.repo, &load.action, &items, None, Some(&load.value));
         match &self.host {
             Some(host) => host.call_now(index, &load.action, numbers.to_vec(), input, tag),
             None => {
@@ -1559,20 +1583,44 @@ impl App {
         picker.loaded(tag, items.map(|reply| reply.items));
     }
 
-    /// Asks plugin `index` what to draw for every pull request.
+    /// Asks plugin `index` what to draw for every open item it acts on.
     fn show_plugin(&mut self, index: usize) {
         self.plugins[index].shown_at = Some(Instant::now());
-        let numbers: Vec<u64> = self.rows.iter().map(|row| row.pr.number).collect();
+        let plugin = &self.plugins[index].plugin;
+        let prs = self.rows.iter().filter(|_| plugin.acts_on(Kind::Pr));
+        let issues = self
+            .issue_rows
+            .iter()
+            .filter(|_| plugin.acts_on(Kind::Issue));
+        let numbers: Vec<u64> = prs
+            .map(|row| row.pr.number)
+            .chain(issues.map(|row| row.issue.number))
+            .collect();
         self.call_plugin(index, plugins::SHOW, &numbers, None);
     }
 
+    /// Runs a plugin's key on the item in focus, when the plugin acts on its kind.
     fn press_plugin_key(&mut self, key: usize) {
-        let Some(number) = self.selected_row().map(|row| row.pr.number) else {
+        let Some(id) = self.target().filter(|&id| self.item(id).is_some()) else {
             return;
         };
         let (index, key) = &self.plugin_keys[key];
         let (index, action) = (*index, key.action.clone());
-        self.call_plugin(index, &action, &[number], None);
+        let plugin = &self.plugins[index].plugin;
+        let (kind, other) = match id.kind {
+            ItemKind::Issue => (Kind::Issue, "pull requests"),
+            _ => (Kind::Pr, "issues"),
+        };
+        if !plugin.acts_on(kind) {
+            self.toast(format!("{} acts on {other} only", plugin.name), Tone::Info);
+            return;
+        }
+        self.call_plugin(index, &action, &[id.number], None);
+    }
+
+    /// Whether plugin `index`'s keys work in `tab`.
+    fn plugin_works_in(&self, index: usize, tab: &Tab) -> bool {
+        works_in(&self.plugins[index].plugin, tab)
     }
 
     /// Runs the action the open pick named, with the value of the item picked.
@@ -1606,12 +1654,13 @@ impl App {
                 return;
             }
         };
+        let asked = numbers.first().copied().unwrap_or_default();
         let numbers: Vec<u64> = numbers
             .into_iter()
-            .filter(|&number| self.row(number).is_some())
+            .filter(|&number| self.row(number).is_some() || self.issue_row(number).is_some())
             .collect();
         if numbers.is_empty() {
-            self.toast("The pull request is no longer open".to_owned(), Tone::Bad);
+            self.toast(format!("#{asked} is no longer open"), Tone::Bad);
             return;
         }
         self.call_plugin(plugin, &action, &numbers, Some(&value));
@@ -2009,10 +2058,10 @@ impl App {
         let detail = self.detail_open && self.selected_number().is_some();
         let tab = self.here();
         Self::builtin_action(tab.keys(), code, detail).or_else(|| match code {
-            KeyCode::Char(c) if tab.prs || tab.units => self
+            KeyCode::Char(c) => self
                 .plugin_keys
                 .iter()
-                .position(|(_, key)| key.key == c)
+                .position(|&(index, ref key)| key.key == c && self.plugin_works_in(index, tab))
                 .map(Action::Plugin),
             _ => None,
         })
@@ -2384,6 +2433,14 @@ fn moved(
         }
     }
     moves
+}
+
+/// Whether `plugin`'s keys work in `tab`: it shows a kind of item the plugin acts on. A
+/// view of units shows both kinds, as their parts.
+fn works_in(plugin: &Plugin, tab: &Tab) -> bool {
+    let prs = (tab.prs || tab.units) && plugin.acts_on(Kind::Pr);
+    let issues = (tab.issues || tab.units) && plugin.acts_on(Kind::Issue);
+    prs || issues
 }
 
 /// What the key bar says while a plugin works on a key's action.

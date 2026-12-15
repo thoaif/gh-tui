@@ -225,14 +225,6 @@ pub(super) struct Keys {
     pub tiles: usize,
 }
 
-impl Keys {
-    pub const PULL_REQUESTS: Self = Self {
-        prs: true,
-        issues: false,
-        tiles: 6,
-    };
-}
-
 #[derive(Clone, Copy)]
 struct Kinds {
     prs: bool,
