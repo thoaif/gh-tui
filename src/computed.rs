@@ -389,6 +389,11 @@ impl Field {
         self.options.iter().find(|option| option.id == id)
     }
 
+    pub fn extra_at(&self, before: &str) -> Option<usize> {
+        let mut rules = self.rules.iter();
+        rules.position(|rule| !rule.is_extra() && rule.then == before)
+    }
+
     /// The name of the option `id`, or `id` when it is none.
     pub fn name_of<'f>(&'f self, id: &'f str) -> &'f str {
         let choice = self.choices.iter().find(|choice| choice.id == id);
@@ -462,7 +467,7 @@ impl Field {
 
     /// Whether a value set by hand can be the option `id` on an item of `kind`: a rule able
     /// to match such an item gives it, or no rule gives it.
-    fn fits(&self, id: &str, kind: Kind) -> bool {
+    pub fn fits(&self, id: &str, kind: Kind) -> bool {
         self.choices.iter().any(|choice| choice.id == id)
             && (self.gives(id, kind) || !self.rules.iter().any(|rule| rule.then == id))
     }
@@ -471,6 +476,16 @@ impl Field {
 impl Compiled {
     pub fn copies(&self) -> Option<(Option<Part>, &fields::Field)> {
         self.copies.as_ref().map(|(part, field)| (*part, field))
+    }
+
+    pub fn is_extra(&self) -> bool {
+        self.extra_place().is_some()
+    }
+
+    pub fn extra_place(&self) -> Option<usize> {
+        let rest = self.from.as_deref()?.strip_prefix("extra rule ")?;
+        let number: usize = rest.split(' ').next()?.parse().ok()?;
+        number.checked_sub(1)
     }
 
     /// What each field this rule reads holds on `item`, such as `decision is
@@ -563,18 +578,31 @@ impl Computed {
         };
 
         let mut registry = Registry::builtin([]).with_stored(&stored);
+        let mut shipped = Registry::builtin([])
+            .with_stored(&stored::defined(BTreeMap::new()).unwrap_or_default());
         let mut fields = Vec::new();
         for key in order {
+            let mut compiled = None;
             for plan in candidates.remove(&key).unwrap_or_default() {
                 match compile(&key, plan, &registry) {
                     Ok(field) => {
-                        let field = Arc::new(field);
-                        registry = registry.with_computed([&field]);
-                        fields.push(field);
+                        compiled = Some(field);
                         break;
                     }
                     Err(why) => problems.push(problem(&key, why)),
                 }
+            }
+            if compiled.is_none()
+                && let Some(table) = SHIPPED_TABLES.get(&key)
+                && let Ok(plan) = checked(&key, shipped_plan(&key, table), &keys)
+            {
+                compiled = compile(&key, plan, &shipped).ok();
+            }
+            if let Some(field) = compiled {
+                let field = Arc::new(field);
+                registry = registry.with_computed([&field]);
+                shipped = shipped.with_computed([&field]);
+                fields.push(field);
             }
         }
         Self { fields, problems }
@@ -1180,6 +1208,14 @@ fn problem(key: &str, why: Why) -> Problem {
     }
 }
 
+pub fn conditions(when: &str) -> Vec<String> {
+    match filter::parse(when) {
+        Ok(Filter::And(terms)) => terms.iter().map(|term| text(term, when)).collect(),
+        Ok(other) => vec![text(&other, when)],
+        Err(_) => Vec::new(),
+    }
+}
+
 fn text(term: &Filter, when: &str) -> String {
     fn first(filter: &Filter) -> Range<usize> {
         match filter {
@@ -1325,11 +1361,11 @@ mod tests {
 
     fn shipped(computed: &Computed) -> bool {
         let status = computed.get("status").unwrap();
-        status.rules.len() == 10 && status.rules.iter().all(|rule| rule.from.is_none())
+        status.rules.len() == 12 && status.rules.iter().all(|rule| rule.from.is_none())
     }
 
     #[test]
-    fn the_shipped_status_has_ten_options_and_no_problem() {
+    fn the_shipped_status_has_eleven_options_and_no_problem() {
         let shipped = Computed::default();
         assert_eq!(shipped.problems(), []);
         let status = shipped.get("status").unwrap();
@@ -1345,6 +1381,7 @@ mod tests {
                 ("review_requested", "Review Requested"),
                 ("changes_requested", "Changes Requested"),
                 ("author_responded", "Author Responded"),
+                ("review_addressed", "Review Addressed"),
                 ("reviewed", "Reviewed"),
                 ("new", "New"),
                 ("assigned", "Assigned"),
@@ -1419,7 +1456,7 @@ mod tests {
             r#"
             [field.status]
             options = [
-              { id = "blocked", name = "Blocked", color = "red", key = 6,
+              { id = "blocked", name = "Blocked", color = "red", key = 7,
                 meaning = "A label says it waits on something else." },
               { id = "reviewed", color = "teal" },
             ]
@@ -1433,7 +1470,7 @@ mod tests {
         let computed = config.rules("acme/rocket").computed;
         assert_eq!(computed.problems(), []);
         let status = computed.get("status").unwrap();
-        assert_eq!(status.options.len(), 11, "the shipped ten and one more");
+        assert_eq!(status.options.len(), 12, "the shipped eleven and one more");
         assert_eq!(status.name_of("blocked"), "Blocked");
         assert!(status.gives("blocked", Kind::Pr) && !status.gives("blocked", Kind::Issue));
         let reviewed = status.option("reviewed").unwrap();
@@ -1443,7 +1480,7 @@ mod tests {
                 reviewed.color.as_deref(),
                 reviewed.key
             ),
-            (Some("Reviewed"), Some("teal"), Some(5)),
+            (Some("Reviewed"), Some("teal"), Some(6)),
             "only the color changes"
         );
         assert_eq!(
@@ -1511,12 +1548,12 @@ mod tests {
         assert_eq!(
             extra,
             [
-                (3, "extra rule 1 of [field.status]"),
-                (4, "extra rule 3 of [field.status]"),
-                (9, "extra rule 2 of [field.status]"),
+                (5, "extra rule 1 of [field.status]"),
+                (6, "extra rule 3 of [field.status]"),
+                (11, "extra rule 2 of [field.status]"),
             ]
         );
-        assert_eq!(status.rules.len(), 13, "the shipped rules stay");
+        assert_eq!(status.rules.len(), 15, "the shipped rules stay");
         assert_eq!(
             changed(&config, "acme/rocket"),
             [
@@ -1581,9 +1618,9 @@ mod tests {
 
         let other = config.rules("acme/other").computed;
         let status = other.get("status").unwrap();
-        assert_eq!(status.rules.len(), 11);
+        assert_eq!(status.rules.len(), 13);
         assert_eq!(
-            status.rules[2].from.as_deref(),
+            status.rules[4].from.as_deref(),
             Some("extra rule 1 of [field.status]")
         );
     }
@@ -1784,6 +1821,26 @@ mod tests {
     }
 
     #[test]
+    fn an_addressed_of_yours_the_shipped_rules_cannot_read_leaves_them_reading_gh_tuis() {
+        let config = config(
+            r#"
+            [field.addressed]
+            on = "pr"
+            options = ["done", "not_yet"]
+            "#,
+        );
+        let computed = config.rules("acme/rocket").computed;
+        let problems = texts(&computed);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with("status uses the shipped rules. Rule 2 of the shipped rules:"),
+            "{problems:?}"
+        );
+        assert!(shipped(&computed));
+        assert!(changed(&config, "acme/rocket").is_empty());
+    }
+
+    #[test]
     fn a_broken_field_of_your_own_has_no_value_but_stays_a_field() {
         let config = config(
             r#"
@@ -1904,28 +1961,32 @@ mod tests {
             explained.unwrap(),
             format!(
                 "Pull request #102: {}
-status is Changes Requested, from rule 3.
+status is Changes Requested, from rule 5.
 
     no   {{ manual = true }}
          nothing is set by hand
- 1  no   is:pr decision:changes_requested responded:yes → author_responded
+ 1  no   is:pr decision:changes_requested addressed:yes → review_addressed
          decision:changes_requested fails: decision has no value
- 2  no   is:pr decision:changes_requested → changes_requested
+ 2  no   is:pr decision:changes_requested addressed:partly,no → changes_requested
          decision:changes_requested fails: decision has no value
- 3  yes  is:pr label:telemetry -is:draft → changes_requested   (extra rule 1 of [field.status])
- 4  yes  is:pr has:requested → review_requested
- 5  no   is:pr has:reviewed_by → reviewed
+ 3  no   is:pr decision:changes_requested responded:yes → author_responded
+         decision:changes_requested fails: decision has no value
+ 4  no   is:pr decision:changes_requested → changes_requested
+         decision:changes_requested fails: decision has no value
+ 5  yes  is:pr label:telemetry -is:draft → changes_requested   (extra rule 1 of [field.status])
+ 6  yes  is:pr has:requested → review_requested
+ 7  no   is:pr has:reviewed_by → reviewed
          has:reviewed_by fails: reviewed_by has no value
- 6  yes  is:pr → not_reviewed
- 7  no   is:issue has:fixes → fix_open
+ 8  yes  is:pr → not_reviewed
+ 9  no   is:issue has:fixes → fix_open
          is:issue fails: it is a pull request
- 8  no   is:issue last_word:outside team_commented:yes → needs_reply
+10  no   is:issue last_word:outside team_commented:yes → needs_reply
          is:issue fails: it is a pull request
- 9  no   is:issue has:assignees → assigned
+11  no   is:issue has:assignees → assigned
          is:issue fails: it is a pull request
-10  no   is:issue team_commented:yes → answered
+12  no   is:issue team_commented:yes → answered
          is:issue fails: it is a pull request
-11  no   is:issue → new
+13  no   is:issue → new
          is:issue fails: it is a pull request
 ",
                 pr.pr.title
@@ -1937,13 +1998,13 @@ status is Changes Requested, from rule 3.
             .explain("STATUS", Item::Issue(issue), &cx)
             .unwrap();
         let lines: Vec<&str> = explained.lines().collect();
-        assert_eq!(lines[1], "status is Assigned, from rule 9.");
+        assert_eq!(lines[1], "status is Assigned, from rule 11.");
         assert_eq!(
             lines[5],
-            " 1  no   is:pr decision:changes_requested responded:yes → author_responded"
+            " 1  no   is:pr decision:changes_requested addressed:yes → review_addressed"
         );
         assert_eq!(lines[6], "         is:pr fails: it is an issue");
-        assert!(explained.contains(" 8  no   is:issue last_word:outside team_commented:yes → needs_reply\n         last_word:outside fails: last_word is team\n"), "{explained}");
+        assert!(explained.contains("10  no   is:issue last_word:outside team_commented:yes → needs_reply\n         last_word:outside fails: last_word is team\n"), "{explained}");
         assert_eq!(
             rules.computed.explain("effort", Item::Issue(issue), &cx),
             None
@@ -2041,12 +2102,12 @@ status is Changes Requested, from rule 3.
         assert_eq!(
             lines[1..7],
             [
-                "status is Reviewed, set by hand. The rules give Changes Requested, from rule 2.",
+                "status is Reviewed, set by hand. The rules give Changes Requested, from rule 4.",
                 "",
                 "    yes  { manual = true } → reviewed",
                 "         set by me at 2026-12-07T10:00:00Z, until change",
                 "         why: dee's point was answered in the thread",
-                " 1  no   is:pr decision:changes_requested responded:yes → author_responded",
+                " 1  no   is:pr decision:changes_requested addressed:yes → review_addressed",
             ]
         );
 
@@ -2180,7 +2241,7 @@ status is Changes Requested, from rule 3.
         assert_eq!(
             lines[1..5],
             [
-                "status is Changes Requested, from rule 2.",
+                "status is Changes Requested, from rule 4.",
                 "",
                 "    no   { manual = true } → changes_requested",
                 "         set by me at 2026-12-07T10:00:00Z, until change. The rules give it \
@@ -2272,7 +2333,7 @@ status is Changes Requested, from rule 3.
         assert_eq!(
             error,
             "`new` is not an option of `status` on a pull request: not_reviewed, \
-             review_requested, changes_requested, author_responded, reviewed"
+             review_requested, changes_requested, author_responded, review_addressed, reviewed"
         );
         let reviewed = by_hand("reviewed", basis, "change");
         let error = status
@@ -2300,6 +2361,7 @@ status is Changes Requested, from rule 3.
         assert_eq!(
             kept.seen,
             BTreeMap::from([
+                ("addressed".to_owned(), serde_json::Value::Null),
                 ("decision".to_owned(), "changes_requested".into()),
                 ("requested".to_owned(), serde_json::Value::Null),
                 ("responded".to_owned(), false.into()),

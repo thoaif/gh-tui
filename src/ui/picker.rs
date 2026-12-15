@@ -2,6 +2,8 @@
 //! sort by. It works like fzf: what is typed in the bar at the top filters the items, best
 //! match first, and the items a plugin is still loading join the list as they come.
 
+use std::collections::BTreeMap;
+
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
@@ -14,6 +16,7 @@ use super::centered;
 use super::text::{fit, width};
 use super::theme::Palette;
 use crate::plugins::{Item, Pick};
+use crate::stored::Until;
 
 /// What the app should do after a key or a click in the popup.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +25,9 @@ pub(super) enum Outcome {
     /// This item's value was picked.
     Pick(Value),
     Cancel,
+    Tab {
+        back: bool,
+    },
 }
 
 /// Where a source of more items stands.
@@ -59,6 +65,10 @@ pub(super) enum Purpose {
     },
     View,
     Sort,
+    Fields {
+        number: u64,
+        until: BTreeMap<String, Until>,
+    },
 }
 
 pub(super) struct Picker {
@@ -73,6 +83,7 @@ pub(super) struct Picker {
     /// A place in `matches`.
     selected: usize,
     list: ListState,
+    pub note: Vec<Line<'static>>,
 }
 
 impl Picker {
@@ -99,6 +110,7 @@ impl Picker {
             matches: Vec::new(),
             selected: 0,
             list: ListState::default(),
+            note: Vec::new(),
         };
         picker.filter(false);
         picker
@@ -134,6 +146,8 @@ impl Picker {
         match key.code {
             KeyCode::Esc => return Outcome::Cancel,
             KeyCode::Enter => return self.pick(),
+            KeyCode::Tab => return Outcome::Tab { back: false },
+            KeyCode::BackTab => return Outcome::Tab { back: true },
             KeyCode::Down => self.move_by(1),
             KeyCode::Up => self.move_by(-1),
             KeyCode::Char('n' | 'j') if ctrl => self.move_by(1),
@@ -174,9 +188,24 @@ impl Picker {
     }
 
     fn pick(&self) -> Outcome {
-        match self.matches.get(self.selected) {
-            Some(found) => Outcome::Pick(self.groups[found.group][found.index].value.clone()),
+        match self.selected_value() {
+            Some(value) => Outcome::Pick(value.clone()),
             None => Outcome::Continue,
+        }
+    }
+
+    pub fn selected_value(&self) -> Option<&Value> {
+        let found = self.matches.get(self.selected)?;
+        Some(&self.groups[found.group][found.index].value)
+    }
+
+    pub fn select_value(&mut self, value: &Value) {
+        let place = self
+            .matches
+            .iter()
+            .position(|found| self.groups[found.group][found.index].value == *value);
+        if let Some(place) = place {
+            self.selected = place;
         }
     }
 
@@ -246,10 +275,15 @@ impl Picker {
         hits: &mut Vec<(Rect, usize)>,
     ) {
         // A fixed size, so that the popup does not jump as items load or the query narrows.
+        let below = if self.note.is_empty() {
+            0
+        } else {
+            self.note.len() as u16 + 1
+        };
         let at = centered(
             area,
             64.min(area.width.saturating_sub(4)),
-            18.min(area.height.saturating_sub(2)),
+            (18 + below).min(area.height.saturating_sub(2)),
         );
         frame.render_widget(Clear, at);
         let mut sources = Vec::new();
@@ -280,12 +314,21 @@ impl Picker {
         if inner.height == 0 || inner.width == 0 {
             return;
         }
-        let [bar, rule, body] = Layout::vertical([
+        let [bar, rule, body, note] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Fill(1),
+            Constraint::Length(below),
         ])
         .areas(inner);
+        for (line, y) in self.note.iter().zip(note.y + 1..note.bottom()) {
+            let row = Rect {
+                y,
+                height: 1,
+                ..note
+            };
+            frame.render_widget(Line::from(fit(line.spans.clone(), row.width as usize)), row);
+        }
 
         // The search bar: the prompt and the query, and how many match of how many.
         let total: usize = self.groups.iter().map(Vec::len).sum();

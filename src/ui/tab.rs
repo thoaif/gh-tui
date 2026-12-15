@@ -229,7 +229,7 @@ impl Keys {
     pub const PULL_REQUESTS: Self = Self {
         prs: true,
         issues: false,
-        tiles: 5,
+        tiles: 6,
     };
 }
 
@@ -426,6 +426,7 @@ mod tests {
                 "Review Requested",
                 "Changes Requested",
                 "Author Responded",
+                "Review Addressed",
                 "Reviewed"
             ]
         );
@@ -447,13 +448,20 @@ mod tests {
         assert_eq!(names(&mine)[3], "Author Responded / Needs Reply");
         assert_eq!(mine.tiles[3].short, "Responded / Reply");
         assert_eq!(mine.tiles[3].paint, Paint::Named("mauve"));
-        assert_eq!(mine.tiles.len(), 5);
+        assert_eq!(names(&mine)[5], "Reviewed / Fix Open");
+        assert_eq!(mine.tiles.len(), 6);
         assert_eq!(
             names(&tab("work")),
             [
-                "New", "Assigned", "Started", "PR open", "Reviewed", "Approved", "Done"
-            ],
-            "no rule gives Addressed yet"
+                "New",
+                "Assigned",
+                "Started",
+                "PR open",
+                "Reviewed",
+                "Addressed",
+                "Approved",
+                "Done"
+            ]
         );
         assert_eq!(tab("work").tiles[4].paint, Paint::Named("peach"));
     }

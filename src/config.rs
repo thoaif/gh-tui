@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
-use crate::computed::Computed;
+use crate::computed::{Computed, Extra};
 use crate::rules::RepoRules;
 use crate::stored::{self, FieldConfig};
 use crate::units::UnitSettings;
@@ -153,6 +153,87 @@ fn default_path() -> Option<PathBuf> {
     Some(dir()?.join("config.toml"))
 }
 
+pub fn path(given: Option<&Path>) -> Option<PathBuf> {
+    given.map(Path::to_path_buf).or_else(default_path)
+}
+
+pub fn add_extra(
+    path: &Path,
+    repo: Option<&str>,
+    key: &str,
+    extra: &Extra,
+    ahead_of: Option<usize>,
+    comment: &str,
+) -> Result<()> {
+    use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
+
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
+    };
+    let mut doc: DocumentMut = text
+        .parse()
+        .with_context(|| format!("in config file {}", path.display()))?;
+    let mut keys = vec!["field", key];
+    if let Some(repo) = repo {
+        keys.splice(0..0, ["repo", repo]);
+    }
+    let mut table = doc.as_table_mut() as &mut dyn toml_edit::TableLike;
+    for name in keys {
+        let item = table.entry(name).or_insert_with(|| {
+            let mut new = Table::new();
+            new.set_implicit(true);
+            Item::Table(new)
+        });
+        table = match item.as_table_like_mut() {
+            Some(inner) => inner,
+            None => bail!("in config file {}: `{name}` is not a table", path.display()),
+        };
+    }
+    let mut rule = Table::new();
+    rule.insert("before", toml_edit::value(&extra.before));
+    rule.insert("when", toml_edit::value(&extra.when));
+    rule.insert("then", toml_edit::value(&extra.then));
+    let lines: Vec<String> = comment.lines().map(|line| format!("# {line}\n")).collect();
+    let blank = if text.trim().is_empty() { "" } else { "\n" };
+    rule.decor_mut()
+        .set_prefix(format!("{blank}{}", lines.concat()));
+    match table.get_mut("extra") {
+        None => {
+            let mut rules = ArrayOfTables::new();
+            rules.push(rule);
+            table.insert("extra", Item::ArrayOfTables(rules));
+        }
+        Some(Item::ArrayOfTables(rules)) => {
+            let at = ahead_of.unwrap_or(rules.len()).min(rules.len());
+            rules.insert(at, rule);
+        }
+        Some(Item::Value(Value::Array(rules))) => {
+            let mut inline = InlineTable::new();
+            for (name, value) in rule.iter() {
+                if let Some(value) = value.as_value() {
+                    inline.insert(name, value.clone());
+                }
+            }
+            let at = ahead_of.unwrap_or(rules.len()).min(rules.len());
+            rules.insert(at, inline);
+        }
+        Some(_) => bail!(
+            "in config file {}: `extra` is not a list of rules",
+            path.display()
+        ),
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("could not create {}", dir.display()))?;
+    }
+    let temp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+    std::fs::write(&temp, doc.to_string())
+        .and_then(|()| std::fs::rename(&temp, path))
+        .with_context(|| format!("could not write {}", path.display()))
+}
+
 /// gh-tui's folder in the config home: `~/.config/gh-tui`. It holds the config file and
 /// the `plugins` folder.
 pub fn dir() -> Option<PathBuf> {
@@ -216,6 +297,156 @@ mod tests {
         }
         assert_eq!(repo_from_remote(""), None);
         assert_eq!(repo_from_remote("name"), None);
+    }
+
+    fn extra(before: &str, when: &str, then: &str) -> Extra {
+        Extra {
+            before: before.into(),
+            when: when.into(),
+            then: then.into(),
+        }
+    }
+
+    fn added(name: &str, text: Option<&str>, repo: Option<&str>, extra: &Extra) -> String {
+        added_at(name, text, repo, extra, None)
+    }
+
+    fn added_at(
+        name: &str,
+        text: Option<&str>,
+        repo: Option<&str>,
+        extra: &Extra,
+        ahead_of: Option<usize>,
+    ) -> String {
+        let dir = std::env::temp_dir().join(format!("gh-tui-extra-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("gh-tui/config.toml");
+        if let Some(text) = text {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        }
+        add_extra(
+            &path,
+            repo,
+            "status",
+            extra,
+            ahead_of,
+            "Made with R from #114.",
+        )
+        .unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        Config::load(Some(&path)).unwrap_or_else(|e| panic!("{e:#}\n{after}"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        after
+    }
+
+    #[test]
+    fn a_rule_goes_after_the_extra_rules_there_and_the_comments_stay() {
+        let text = "# Read GitHub less often.\nrefresh_minutes = 10  # minutes\n\n\
+                    # Failing checks hold it back.\n[[field.status.extra]]\n\
+                    before = \"author_responded\"\n\
+                    when = \"is:pr decision:changes_requested checks:failing\"\n\
+                    then = \"changes_requested\"\n";
+        let rule = extra(
+            "reviewed",
+            "is:pr has:reviewed_by label:docs",
+            "not_reviewed",
+        );
+        let after = added("after", Some(text), None, &rule);
+        assert_eq!(
+            after,
+            format!(
+                "{text}\n# Made with R from #114.\n[[field.status.extra]]\nbefore = \"reviewed\"\n\
+                 when = \"is:pr has:reviewed_by label:docs\"\nthen = \"not_reviewed\"\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_rule_ahead_of_one_of_yours_goes_before_it_in_the_file_and_the_rules() {
+        let yours = |when: &str| {
+            format!(
+                "[[field.status.extra]]\nbefore = \"author_responded\"\nwhen = \"{when}\"\n\
+                 then = \"reviewed\"\n"
+            )
+        };
+        let text = format!(
+            "{}\n{}",
+            yours("is:pr decision:changes_requested label:docs"),
+            yours("is:pr decision:changes_requested checks:passing")
+        );
+        let rule = extra(
+            "author_responded",
+            "is:pr decision:changes_requested checks:passing author:bob",
+            "changes_requested",
+        );
+        let after = added_at("ahead", Some(&text), None, &rule, Some(1));
+        let at = |text: &str| after.find(text).unwrap();
+        assert!(
+            at("label:docs") < at("author:bob") && at("author:bob") < at("checks:passing\""),
+            "{after}"
+        );
+        let config: Config = toml::from_str(&after).unwrap();
+        let rules = config.rules("acme/rocket").computed;
+        let status = rules.get("status").unwrap();
+        let whens: Vec<&str> = status.rules[2..5].iter().map(|r| r.when.as_str()).collect();
+        assert_eq!(
+            whens,
+            [
+                "is:pr decision:changes_requested label:docs",
+                "is:pr decision:changes_requested checks:passing author:bob",
+                "is:pr decision:changes_requested checks:passing",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rule_joins_extra_rules_written_inline_or_makes_the_file() {
+        let rule = extra("new", "is:issue label:question", "answered");
+        let text = "[field.status]\nextra = [\n  { before = \"reviewed\", when = \"is:pr\", \
+                    then = \"reviewed\" },\n]\n";
+        let after = added("inline", Some(text), None, &rule);
+        assert!(
+            after.starts_with("[field.status]\nextra = [\n  { before = \"reviewed\""),
+            "{after}"
+        );
+        assert!(
+            after.contains(
+                "{ before = \"new\", when = \"is:issue label:question\", then = \"answered\" }"
+            ),
+            "{after}"
+        );
+        let made = added("new-file", None, None, &rule);
+        assert_eq!(
+            made,
+            "# Made with R from #114.\n[[field.status.extra]]\nbefore = \"new\"\n\
+             when = \"is:issue label:question\"\nthen = \"answered\"\n"
+        );
+    }
+
+    #[test]
+    fn a_rule_of_a_repository_with_its_own_rules_goes_in_its_table() {
+        let text = "[repo.\"Acme/Rocket\"]\nskip_bases = [\"release\"]\n\n\
+                    [repo.\"Acme/Rocket\".field.status]\nrules = [\n\
+                    { when = \"is:pr has:requested\", then = \"review_requested\" },\n\
+                    { when = \"is:pr\", then = \"not_reviewed\" },\n]\n";
+        let rule = extra("not_reviewed", "is:pr label:docs", "review_requested");
+        let after = added("repo", Some(text), Some("Acme/Rocket"), &rule);
+        assert!(
+            after.ends_with(
+                "[[repo.\"Acme/Rocket\".field.status.extra]]\nbefore = \"not_reviewed\"\n\
+                 when = \"is:pr label:docs\"\nthen = \"review_requested\"\n"
+            ),
+            "{after}"
+        );
+        let config: Config = toml::from_str(&after).unwrap();
+        let rules = config.rules("acme/rocket").computed;
+        assert_eq!(rules.problems(), []);
+        let status = rules.get("status").unwrap();
+        assert_eq!(
+            status.rules[1].when, "is:pr label:docs",
+            "just above not_reviewed"
+        );
     }
 
     #[test]

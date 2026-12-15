@@ -49,6 +49,7 @@ impl App {
 
         lines.push(Line::default());
         lines.extend(self.status_lines(Item::Issue(row), width));
+        lines.extend(self.field_lines(Item::Issue(row), width));
         if row.quiet {
             let days = now.duration_since(issue.updated_at).as_secs() / 86_400;
             let quiet = format!(

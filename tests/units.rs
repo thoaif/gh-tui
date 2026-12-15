@@ -438,6 +438,22 @@ fn stage_and_next_follow_a_unit_through_the_workflow() {
         seen: BTreeMap::new(),
     };
     records.set_field(72, "started", Some(started));
+    let row = fixtures
+        .prs
+        .iter()
+        .find(|row| row.pr.number == 114)
+        .unwrap();
+    let addressed = FieldValue {
+        v: "yes".into(),
+        by: "me".into(),
+        at: now(),
+        basis: gh_tui::records::basis(&row.pr),
+        until: "change".into(),
+        why: Some("Every point is answered in the thread".into()),
+        rules_said: None,
+        seen: BTreeMap::new(),
+    };
+    records.set_field(114, "addressed", Some(addressed));
     let passing = |query| fixtures.passing_with(query, &records);
     assert_eq!(passing("stage:new"), [78, 85, 90, 99, 100, 115]);
     assert_eq!(passing("stage:assigned"), [81, 116]);
@@ -447,8 +463,12 @@ fn stage_and_next_follow_a_unit_through_the_workflow() {
         "a merge with the issue open, started by hand, and a draft"
     );
     assert_eq!(passing("stage:pr_open"), [88, 95, 101, 109, 110, 111]);
-    assert_eq!(passing("stage:reviewed"), [93, 103, 104, 105, 106, 112]);
-    assert_eq!(passing("stage:addressed"), [0; 0], "no rule gives it yet");
+    assert_eq!(passing("stage:reviewed"), [103, 104, 105, 106, 112]);
+    assert_eq!(
+        passing("stage:addressed"),
+        [93],
+        "addressed says yes on #114, so it is Review Addressed"
+    );
     assert_eq!(passing("stage:approved"), [107]);
     assert_eq!(passing("stage:done"), [87, 89, 98]);
     assert_eq!(passing("has:stage").len(), 27, "every unit has one");
@@ -476,7 +496,7 @@ fn stage_and_next_follow_a_unit_through_the_workflow() {
         (
             93,
             &["cy"],
-            "the author of #114 responded: whoever asked for changes",
+            "#114's review is addressed: whoever asked for changes",
         ),
         (
             104,
@@ -524,11 +544,11 @@ fn stage_reads_started_from_the_records_file() {
         .explain("stage", Item::Unit(unit), &fixtures.context(&records))
         .unwrap();
     assert!(
-        explained.contains("stage is Started, from rule 7.\n"),
+        explained.contains("stage is Started, from rule 8.\n"),
         "{explained}"
     );
     assert!(
-        explained.contains("\n7  yes  issue.started:yes → started\n"),
+        explained.contains("\n 8  yes  issue.started:yes → started\n"),
         "{explained}"
     );
 }

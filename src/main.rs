@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand};
@@ -15,7 +15,8 @@ use gh_tui::records::{
     self, FieldValue, Kind, Record, Records, Seen, Standing, basis, issue_basis,
 };
 use gh_tui::rules::{self, IssueRow, RepoRules, Row};
-use gh_tui::stored::{self, Setting};
+use gh_tui::stored::{self, Setting, Watched};
+use gh_tui::suggest;
 use gh_tui::units::{self, Parts};
 use gh_tui::views;
 
@@ -147,6 +148,11 @@ enum Cmd {
         #[arg(long, value_name = "KEY", default_value = "status")]
         field: String,
     },
+    /// Suggest rules from the values set by hand on a field worked out by rules.
+    Rules {
+        #[command(subcommand)]
+        command: RulesCmd,
+    },
     /// Link a pull request by hand to an issue it works on but does not close, so that
     /// they are one unit of work. Does not use the network.
     Link {
@@ -160,11 +166,26 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum RulesCmd {
+    /// Print rules to try, from the values set by hand on FIELD: the conditions that held on
+    /// the items you set by hand, and that hold on few of the open items the rules give the
+    /// same now, with their counts. Applies none of them. Reads the open items from GitHub.
+    Suggest {
+        /// The field worked out by rules.
+        #[arg(default_value = "status")]
+        field: String,
+    },
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let repo = config::repo(cli.repo.as_deref())?;
     match cli.command {
-        None => gh_tui::ui::run(repo, &Config::load(cli.config.as_deref())?),
+        None => {
+            let config = Config::load(cli.config.as_deref())?;
+            gh_tui::ui::run(repo, &config, config::path(cli.config.as_deref()))
+        }
         Some(Cmd::List {
             json,
             issues,
@@ -279,6 +300,12 @@ fn main() -> Result<()> {
         Some(Cmd::Explain { number, field }) => {
             let config = Config::load(cli.config.as_deref())?;
             explain(&repo, &config, number, &field)
+        }
+        Some(Cmd::Rules {
+            command: RulesCmd::Suggest { field },
+        }) => {
+            let config = Config::load(cli.config.as_deref())?;
+            suggest(&repo, &config, &field)
         }
         Some(Cmd::Link { pr, issue, remove }) => {
             let path = records::path(&repo)?;
@@ -595,14 +622,15 @@ fn set(repo: &str, config: &Config, number: u64, setting: Setting) -> Result<()>
         records: &records,
         marks: Vec::new(),
     };
-    let (key, value) = kept(&fields, &rules, item, &cx, setting)?;
+    let (key, value) = stored::kept(&fields, &rules.computed, item, &cx, setting)?;
     let registry = registry(config, &rules, repo)?;
-    let read = Read {
+    let watched = Watched {
         registry: &registry,
         watching: &config.unread.fields,
         viewer: &snapshot.viewer,
     };
-    keep(&path, vec![(item, key, value)], &read)
+    stored::keep(&path, vec![(item, key, value)], &watched, Timestamp::now())?;
+    Ok(())
 }
 
 /// `gh-tui set --filter QUERY`: the value on each item that `list --filter QUERY` lists, at
@@ -653,7 +681,7 @@ fn set_all(repo: &str, config: &Config, filter: &str, setting: Setting) -> Resul
     let mut values = Vec::new();
     for item in items.filter(|&item| query.matches(item, &cx)) {
         let number = item.number();
-        let (key, value) = kept(&fields, &rules, item, &cx, setting.clone())
+        let (key, value) = stored::kept(&fields, &rules.computed, item, &cx, setting.clone())
             .map_err(|e| anyhow!("#{number}: {e}"))?;
         values.push((item, key, value));
     }
@@ -666,94 +694,61 @@ fn set_all(repo: &str, config: &Config, filter: &str, setting: Setting) -> Resul
         .map(|(item, _, _)| format!("#{}", item.number()))
         .collect();
     let did = if text.is_empty() { "Cleared" } else { "Set" };
-    let read = Read {
+    let watched = Watched {
         registry: &registry,
         watching: &config.unread.fields,
         viewer: &viewer,
     };
-    keep(&path, values, &read)?;
+    stored::keep(&path, values, &watched, Timestamp::now())?;
     eprintln!("{did} {} on {}.", field.key, numbers.join(", "));
     Ok(())
 }
 
-struct Read<'a> {
-    registry: &'a Registry,
-    watching: &'a [String],
-    viewer: &'a str,
-}
-
-/// Writes `values` to the records file. A change they make to an item's watched fields is
-/// read at once, as a change made in gh-tui is, unless the item was unread already.
-fn keep(path: &Path, values: Vec<(Item, String, Option<FieldValue>)>, read: &Read) -> Result<()> {
-    let now = Timestamp::now();
-    Records::update(path, |records| {
-        for (item, key, value) in values {
-            let number = item.number();
-            records.set_field(number, &key, value);
-            let Some(before) = records
-                .inbox
-                .get(&number)
-                .filter(|kept| kept.read.is_some())
-            else {
-                continue;
-            };
-            let cx = Context {
-                viewer: read.viewer,
-                now,
-                records,
-                marks: Vec::new(),
-            };
-            let seen = read.registry.seen(read.watching, item, &cx);
-            if before.seen != seen {
-                let kind = match item.kind() {
-                    fields::Kind::Issue => Kind::Issue,
-                    _ => Kind::Pr,
-                };
-                records.set_here(number, kind, seen, now);
-            }
-        }
-    })?;
-    Ok(())
-}
-
-/// What `set` keeps on `item`, which it has read, at the basis the item has now. A value
-/// set by hand on a field worked out by rules also keeps what the rules give the item and
-/// the values they read.
-fn kept(
-    fields: &[stored::StoredField],
-    rules: &RepoRules,
-    item: Item,
-    cx: &Context,
-    setting: Setting,
-) -> Result<(String, Option<FieldValue>)> {
-    let number = item.number();
-    let basis = item
-        .basis()
-        .expect("an open pull request or issue has a basis");
-    if let Some(given) = &setting.basis
-        && *given != basis
-    {
-        bail!(
-            "#{number} has changed since you read it: its basis is {basis} now, not {given}. \
-             Read it again before you set it"
-        );
+fn suggest(repo: &str, config: &Config, key: &str) -> Result<()> {
+    let rules = config.rules(repo);
+    for problem in rules.computed.problems() {
+        eprintln!("{problem}");
     }
-    let setting = Setting {
-        basis: Some(basis),
-        ..setting
+    let by_hand = |field: &&computed::Field| field.manual.is_some();
+    let Some(field) = rules.computed.get(key).filter(by_hand) else {
+        let fields = rules.computed.fields().iter().map(AsRef::as_ref);
+        let keys: Vec<&str> = fields.filter(by_hand).map(|f| f.key.as_str()).collect();
+        bail!(
+            "`{key}` takes no value set by hand. The fields that do: {}",
+            keys.join(", ")
+        );
     };
-    let (key, value) = stored::assign(fields, &rules.computed, number, setting)?;
-    let by_hand = rules
-        .computed
-        .get(&key)
-        .filter(|field| field.manual.is_some());
-    let value = match (value, by_hand) {
-        (Some(value), Some(field)) => {
-            Some(field.set_by_hand(item, cx, value).map_err(|e| anyhow!(e))?)
-        }
-        (value, _) => value,
+    let records = Records::load(&records::path(repo)?)?;
+    let hands = suggest::hands(&records.fields, &field.key);
+    let now = Timestamp::now();
+    let mut viewer = String::new();
+    let mut prs = Vec::new();
+    let mut issues = Vec::new();
+    let on = |kind| hands.iter().any(|hand| hand.kind == kind);
+    if on(fields::Kind::Pr) || rules.computed.names_me() {
+        let snapshot = github::fetch(repo)?;
+        prs = rules::rows(&snapshot, &rules);
+        viewer = snapshot.viewer;
+    }
+    if on(fields::Kind::Issue) {
+        let read = github::fetch_issues(repo)?;
+        issues = rules::issue_rows(&read, now, config.quiet_days);
+    }
+    let registry = registry(config, &rules, repo)?;
+    let cx = Context {
+        viewer: &viewer,
+        now,
+        records: &records,
+        marks: Vec::new(),
     };
-    Ok((key, value))
+    let items: Vec<Item> = prs
+        .iter()
+        .map(Item::Pr)
+        .chain(issues.iter().map(Item::Issue))
+        .collect();
+    let suggestions = suggest::suggest(field, &registry, &hands, &items, &cx);
+    print!("{}", suggest::report(field, &suggestions));
+    Ok(())
 }
 
 fn list_units(repo: &str, config: &Config, query: Option<&Query>) -> Result<()> {
@@ -1321,8 +1316,14 @@ mod tests {
             at: now,
         };
         let item = Item::Pr(row);
-        let (key, value) =
-            kept(&fields, &rules, item, &cx, setting("Status=Reviewed", None)).unwrap();
+        let (key, value) = stored::kept(
+            &fields,
+            &rules.computed,
+            item,
+            &cx,
+            setting("Status=Reviewed", None),
+        )
+        .unwrap();
         let value = value.unwrap();
         assert_eq!((key.as_str(), &value.v), ("status", &"reviewed".into()));
         assert_eq!(value.basis, basis(&row.pr), "the basis it has now");
@@ -1331,9 +1332,15 @@ mod tests {
         assert_eq!(value.seen["decision"], "changes_requested");
 
         let wrong = |assignment, basis| {
-            kept(&fields, &rules, item, &cx, setting(assignment, basis))
-                .unwrap_err()
-                .to_string()
+            stored::kept(
+                &fields,
+                &rules.computed,
+                item,
+                &cx,
+                setting(assignment, basis),
+            )
+            .unwrap_err()
+            .to_string()
         };
         assert_eq!(
             wrong("status=reviewed", Some("aaaaaaa.0")),
@@ -1346,7 +1353,7 @@ mod tests {
         assert_eq!(
             wrong("status=needs_reply", None),
             "`needs_reply` is not an option of `status` on a pull request: not_reviewed, \
-             review_requested, changes_requested, author_responded, reviewed"
+             review_requested, changes_requested, author_responded, review_addressed, reviewed"
         );
         assert!(
             wrong("status=maybe", None).starts_with(
@@ -1355,9 +1362,17 @@ mod tests {
         );
         assert!(wrong("stage=done", None).starts_with(
             "`stage` is worked out by rules, and has no `manual` setting to set it by hand. \
-                 The fields you can set:\n  started (yes or no), on issues\n  status ("
+                 The fields you can set:\n  addressed (yes, partly, no), on pull requests\n  \
+                 started (yes or no), on issues\n  status ("
         ));
-        let (_, cleared) = kept(&fields, &rules, item, &cx, setting("status=", None)).unwrap();
+        let (_, cleared) = stored::kept(
+            &fields,
+            &rules.computed,
+            item,
+            &cx,
+            setting("status=", None),
+        )
+        .unwrap();
         assert_eq!(cleared, None);
     }
 
@@ -1442,7 +1457,7 @@ mod tests {
             records.mark(103, false, now);
         })
         .unwrap();
-        let read = Read {
+        let watched = Watched {
             registry: &registry,
             watching,
             viewer: "ann",
@@ -1461,7 +1476,7 @@ mod tests {
             };
             (Item::Pr(row), "status".to_owned(), Some(kept))
         };
-        keep(&path, vec![value(105), value(103)], &read).unwrap();
+        stored::keep(&path, vec![value(105), value(103)], &watched, now).unwrap();
         let records = Records::load(&path).unwrap();
         assert!(!records.is_unread(105), "you set it");
         assert_eq!(records.inbox[&105].seen["status"], "reviewed");

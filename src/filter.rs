@@ -1967,8 +1967,8 @@ mod tests {
             assert_eq!(
                 message,
                 "status has no option reviewd. Its options are not_reviewed, review_requested, \
-                 changes_requested, author_responded, reviewed, new, assigned, answered, \
-                 needs_reply, fix_open."
+                 changes_requested, author_responded, review_addressed, reviewed, new, assigned, \
+                 answered, needs_reply, fix_open."
             );
             assert_eq!(
                 fails("quiet:maybe"),

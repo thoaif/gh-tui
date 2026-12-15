@@ -53,7 +53,8 @@ with `q`.
 the issues. `gh-tui list --filter QUERY` prints those that pass a [filter](#filters), and
 `gh-tui list --view NAME` those a [view](#views) shows, in its order: the units of work, for
 a view of units such as `work`.
-`gh-tui explain NUMBER` says why a pull request or an issue has its status.
+`gh-tui explain NUMBER` says why a pull request or an issue has its status, and
+`gh-tui rules suggest` suggests rules from the statuses you set by hand.
 
 ## What it shows
 
@@ -95,8 +96,10 @@ The first rule that matches gives the status. These are the rules of
 
 | Status | Rule | What it means |
 |---|---|---|
+| Review Addressed | `is:pr decision:changes_requested addressed:yes` | Addressed says yes: the answer deals with every point of the last request for changes. Nobody has reviewed it again yet. |
+| Changes Requested | `is:pr decision:changes_requested addressed:partly,no` | A reviewer asked for changes. The author has not both pushed and replied since, or addressed says partly or no. |
 | Author Responded | `is:pr decision:changes_requested responded:yes` | The author pushed and replied since the last request for changes. Nothing has said yet whether that deals with it. |
-| Changes Requested | `is:pr decision:changes_requested` | A reviewer asked for changes. No answer from the author yet. |
+| Changes Requested | `is:pr decision:changes_requested` | A reviewer asked for changes. The author has not both pushed and replied since, or addressed says partly or no. |
 | Review Requested | `is:pr has:requested` | A review is requested and still open. |
 | Reviewed | `is:pr has:reviewed_by` | Reviewed, with no changes requested and no review open. |
 | Not Reviewed | `is:pr` | Nobody has reviewed it and no review is requested. |
@@ -104,6 +107,12 @@ The first rule that matches gives the status. These are the rules of
 `decision` is GitHub's review decision, and `responded` says that since the last request for
 changes the author has both pushed a commit and replied. `reviewed_by` is everyone but the
 author with a standing review.
+
+Whether the author's answer deals with the request takes reading, so no rule decides it.
+`addressed` is a field you set, with `e` or `gh-tui set 114 addressed=yes`, and the first two
+rules read it: `yes` gives Review Addressed, and `partly` or `no` Changes Requested. Until it
+is set, a pull request whose author pushed and replied stays Author Responded. A new push,
+review or comment ends it, so the question comes back.
 
 Each status has its own color, and its name is always printed in it. The colors alone do
 not hold up for color-blind readers, so the name carries the status. Where a name does not
@@ -137,10 +146,14 @@ item show the rule that gave its status and what the fields it reads hold.
 `gh-tui explain NUMBER` prints each rule in order, whether it matches, and the condition
 that fails.
 
-When the rules get a status wrong, set it by hand: `gh-tui set 105 status=reviewed`. It
-wins over the rules until the item changes, or as `--until` says. It shows wherever the
-status does, and the details and `gh-tui explain` say what the rules give. See
-[Values set by hand](docs/fields.md#values-set-by-hand).
+When the rules get a status wrong, set it by hand: `e` on the item, or
+`gh-tui set 105 status=reviewed`. It wins over the rules until the item changes, or as
+`Tab` in that popup or `--until` says. It shows wherever the status does, with `✎` in the
+table, and the details and `gh-tui explain` say who set it, until when and what the rules
+give. When you keep setting the same status for the same reason, `R` on the item makes a
+rule of it, and `gh-tui rules suggest` looks for one in what you set. See
+[Values set by hand](docs/fields.md#values-set-by-hand) and
+[From values set by hand to rules](docs/fields.md#from-values-set-by-hand-to-rules).
 
 ## Preview
 
@@ -189,8 +202,8 @@ gh-tui keeps three kinds of content apart:
 
 Every status says what happened on GitHub, and no rule stands in for a judgment. Author
 Responded says that the author pushed and replied after the last request for changes.
-Whether that deals with the request takes reading the review, and the status does not
-claim it.
+Whether that deals with the request takes reading the review, so the status does not claim
+it: `addressed`, which you set, says it, and Review Addressed reads it.
 
 ## Notes
 
@@ -228,7 +241,8 @@ note written from the command line within a few seconds.
 
 A field of your own holds what you, or a script, decide about a pull request or an issue,
 such as whether a review was addressed or how much work an issue is. `[field.KEY]` in the
-config defines one (see [Config](#config)), and `gh-tui set` sets its value:
+config defines one (see [Config](#config)). `e` in the TUI sets its value, and so does
+`gh-tui set`:
 
 ```
 gh-tui list --json
@@ -246,8 +260,17 @@ does not use the network for a field of your own. `--filter QUERY` in place of t
 sets or clears the value on each item that `gh-tui list --filter QUERY` lists, which it reads
 from GitHub.
 
-gh-tui ships one such field, `started`: a yes/no on issues, for work that has started,
-which lasts until you clear it. A `[field.started]` of yours replaces it.
+gh-tui ships two such fields. `addressed`, on pull requests, says whether the author's answer
+deals with the last request for changes: `yes`, `partly` or `no`, until the next push,
+review or comment. The status rules read it. `started`, a yes/no on issues, says that work
+has started, and lasts until you clear it. A `[field.addressed]` or `[field.started]` of
+yours replaces the shipped one.
+
+`e` on a pull request or an issue lists the values its fields can take: the statuses, then
+the options of each field of yours with options, yes or no, or a scale. Type to narrow
+them, `Tab` changes how long the value lasts, and `Enter` sets it. A text or number field,
+or tags, are set with `gh-tui set`. The details show each value under the status, with who
+set it, when and why.
 
 The values are kept in the records file under `fields`, with who set them, when, the basis
 and the reason, and `list --json` prints them. A [view](#views) can show them as columns,
@@ -337,8 +360,8 @@ issue while another of its pull requests is open, at the stage of the open one, 
 The details of a unit show the stages of the workflow with the one it is at marked, and the
 rule that gave it; then whose move it is and the rule that says so; then a section for each
 of its parts, as the details of an issue or a pull request alone show it. The keys that act
-on one item, `n`, `a`, `o`, `y`, `p` and a plugin's, act on the part in focus, which is
-marked. The focus starts on the part where the next move is, and `[` and `]` move it. `u`,
+on one item, `n`, `a`, `o`, `y`, `p`, `e`, `R` and a plugin's, act on the part in focus,
+which is marked. The focus starts on the part where the next move is, and `[` and `]` move it. `u`,
 and opening the details, read or mark the whole unit. In a view of units, `m` keeps the
 units you have a part in.
 
@@ -397,10 +420,11 @@ parts, `refs` the numbers of its parts, and `role` what you do in it:
 | `reporter` | The author of one of its issues |
 
 `stage` says where a unit is in the workflow: `new`, `assigned`, `started`, `pr_open`,
-`reviewed`, `approved` or `done`. `next` says whose move it is: those asked to review, the
-author, or whoever asked for changes. Rules in [`src/defaults.toml`](src/defaults.toml) work
-both out: see [Stage and next](docs/fields.md#stage-and-next). `next:@me` lists the units
-where the move is yours.
+`reviewed`, `addressed`, `approved` or `done`. `next` says whose move it is: those asked to
+review, the author, or whoever asked for changes. Rules in
+[`src/defaults.toml`](src/defaults.toml) work both out: see
+[Stage and next](docs/fields.md#stage-and-next). `next:@me` lists the units where the move
+is yours.
 
 Mark that work on an issue has started with `gh-tui set 81 started=yes --basis TOKEN`, and
 find it with `issue.started:yes`. `started` ships with gh-tui as a field of your own on
@@ -578,6 +602,8 @@ A plugin runs as you. Read one before you install it.
 | `o` | Open the pull request or issue in the browser |
 | `y` | Copy its link, with OSC 52 |
 | `n` | Write a note (`Ctrl+S` saves it, `Esc` drops it) |
+| `e` | Set the status or a field of yours by hand: type to narrow the values, `Tab` changes how long it lasts, `Enter` sets it. "Back to the rules" clears a status set by hand |
+| `R` | Make a rule from the value set by hand on the pull request or issue: `Space` ticks a condition, `Enter` adds the rule to the config file |
 | `a` | Assign yourself on GitHub, after you say yes (`y` or `Enter` assigns, `n` or `Esc` does not) |
 | `u` | Mark the pull request or issue read, or unread again |
 | `1` to `9` | Show one tile: a status, a stage in a view of units, or Quiet in Issues |
@@ -665,18 +691,19 @@ keep_done = "3d"
 # unit in the stack has an issue. The default is false.
 join_stacks = false
 
-# A field of your own, which `gh-tui set` sets. On "pr" or "issue"; without `on`, both.
-[field.addressed]
+# A field of your own, which `e` and `gh-tui set` set. On "pr" or "issue"; without `on`,
+# both.
+[field.risk]
 on = "pr"
-description = "Does the answer deal with every point of the last request for changes?"
+description = "How much could this change break?"
 # A field with options and no type is a select field.
 options = [
-  { id = "yes",    color = "green" },
-  { id = "partly", color = "yellow" },
-  { id = "no",     color = "red" },
+  { id = "low",    color = "green" },
+  { id = "medium", color = "yellow" },
+  { id = "high",   color = "red" },
 ]
 # How long a value lasts: "change" (the default), "push", "never" or a date.
-until = "change"
+until = "push"
 
 # The types are select, tags, scale, number, text and yes/no.
 [field.effort]
@@ -753,6 +780,7 @@ cargo run --example render -- --light --ansi --keys "v text:mine Enter n text:Fi
 cargo run --example render -- --plugins tests/fixtures/plugins --keys "v text:mine Enter Enter"
 cargo run --example render -- --size 132x50 --keys "v text:issues Enter j j j j j p"
 cargo run --example render -- --size 132x50 --keys "v text:stacks Enter / text:frames Enter p z"
+cargo run --example render -- --keys "j j j j j j j j Enter e Down Down Tab Enter R"
 ```
 
 The README's screenshots are such frames printed with `--ansi` in kitty, JetBrains Mono at

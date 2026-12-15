@@ -361,12 +361,14 @@ mod tests {
             ids
         };
         let mut statuses: Vec<&str> = rows(&snapshot, &every).iter().map(rust_status).collect();
+        statuses.push("review_addressed");
         statuses.sort();
         statuses.dedup();
         assert_eq!(
             statuses,
             options(Kind::Pr),
-            "a pull request for every status"
+            "a pull request for every status but Review Addressed, which needs a value of \
+             addressed: see the next test"
         );
 
         let issues = include_str!("../tests/fixtures/issues.json");
@@ -427,7 +429,7 @@ mod tests {
             then = "changes_requested"
 
             [[field.status.extra]]
-            before = "author_responded"
+            before = "review_addressed"
             when = "is:pr decision:changes_requested addressed:yes assignees:@me"
             then = "reviewed"
             "#,
@@ -469,7 +471,7 @@ mod tests {
         );
         assert_eq!(
             status(&records, "ann"),
-            "changes_requested",
+            "review_addressed",
             "@me is the viewer"
         );
     }
@@ -563,6 +565,51 @@ mod tests {
         pr.reviews
             .push(review("ann", ReviewState::ChangesRequested, 5));
         assert_eq!(status(&pr), "changes_requested", "asked again since");
+    }
+
+    #[test]
+    fn addressed_says_whether_a_response_deals_with_the_request() {
+        let mut pr = pr(1);
+        pr.decision = Some(Decision::ChangesRequested);
+        pr.reviews = vec![
+            review("ann", ReviewState::ChangesRequested, 3),
+            review("author", ReviewState::Commented, 4),
+        ];
+        pr.pushed_at = Some(at(4));
+        let rules = RepoRules::default();
+        let row = super::row(&pr, &rules, None);
+        let status = |v: Option<&str>, basis: &str| {
+            let mut records = Records::default();
+            let value = v.map(|v| crate::records::FieldValue {
+                v: v.into(),
+                by: "ann".into(),
+                at: at(5),
+                basis: basis.to_owned(),
+                until: "change".into(),
+                why: None,
+                rules_said: None,
+                seen: Default::default(),
+            });
+            records.set_field(1, "addressed", value);
+            let cx = Context {
+                viewer: "me",
+                now: at(6),
+                records: &records,
+                marks: Vec::new(),
+            };
+            let status = rules.computed.value("status", Item::Pr(&row), &cx);
+            status.unwrap().to_owned()
+        };
+        let now = crate::records::basis(&row.pr);
+        assert_eq!(status(None, &now), "author_responded", "until it is set");
+        assert_eq!(status(Some("yes"), &now), "review_addressed");
+        assert_eq!(status(Some("partly"), &now), "changes_requested");
+        assert_eq!(status(Some("no"), &now), "changes_requested");
+        assert_eq!(
+            status(Some("yes"), "0000000.0"),
+            "author_responded",
+            "set before the latest push, so it has ended"
+        );
     }
 
     #[test]
