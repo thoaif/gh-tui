@@ -539,3 +539,37 @@ fn stage_reads_started_from_the_records_file() {
         "{explained}"
     );
 }
+
+#[test]
+fn stage_reads_a_status_set_by_hand_on_a_pull_request() {
+    let fixtures = Fixtures::new();
+    let row = fixtures
+        .prs
+        .iter()
+        .find(|row| row.pr.number == 102)
+        .unwrap();
+    let mut records = Records::default();
+    assert_eq!(
+        fixtures.passing_with("stage:pr_open number:95", &records),
+        [95]
+    );
+    let value = FieldValue {
+        v: "changes_requested".into(),
+        by: "me".into(),
+        at: now(),
+        basis: gh_tui::records::basis(&row.pr),
+        until: "change".into(),
+        why: None,
+        rules_said: Some("review_requested".into()),
+        seen: BTreeMap::new(),
+    };
+    records.set_field(102, "status", Some(value));
+    let passing = |query| fixtures.passing_with(query, &records);
+    assert_eq!(passing("pr.status:changes_requested number:95"), [95]);
+    assert_eq!(
+        passing("stage:reviewed number:95"),
+        [95],
+        "#102 is reviewed"
+    );
+    assert_eq!(passing("next:bob number:95"), [95], "the author's move");
+}

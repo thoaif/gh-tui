@@ -133,7 +133,7 @@ that fails.
 
 When the rules get a status wrong, set it by hand: `gh-tui set 105 status=reviewed`. It
 wins over the rules until the item changes, or as `--until` says. It shows wherever the
-status does, and `gh-tui explain` says what the rules give. See
+status does, and the details and `gh-tui explain` say what the rules give. See
 [Values set by hand](docs/fields.md#values-set-by-hand).
 
 ## Preview

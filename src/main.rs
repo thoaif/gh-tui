@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand};
@@ -593,8 +593,13 @@ fn set(repo: &str, config: &Config, number: u64, setting: Setting) -> Result<()>
         marks: Vec::new(),
     };
     let (key, value) = kept(&fields, &rules, item, &cx, setting)?;
-    Records::update(&path, |records| records.set_field(number, &key, value))?;
-    Ok(())
+    let registry = registry(config, &rules, repo)?;
+    let read = Read {
+        registry: &registry,
+        watching: &config.unread.fields,
+        viewer: &snapshot.viewer,
+    };
+    keep(&path, vec![(item, key, value)], &read)
 }
 
 /// `gh-tui set --filter QUERY`: the value on each item that `list --filter QUERY` lists, at
@@ -647,20 +652,65 @@ fn set_all(repo: &str, config: &Config, filter: &str, setting: Setting) -> Resul
         let number = item.number();
         let (key, value) = kept(&fields, &rules, item, &cx, setting.clone())
             .map_err(|e| anyhow!("#{number}: {e}"))?;
-        values.push((number, key, value));
+        values.push((item, key, value));
     }
     if values.is_empty() {
         eprintln!("No open pull request or issue in {repo} passes the filter.");
         return Ok(());
     }
-    let numbers: Vec<String> = values.iter().map(|(n, _, _)| format!("#{n}")).collect();
+    let numbers: Vec<String> = values
+        .iter()
+        .map(|(item, _, _)| format!("#{}", item.number()))
+        .collect();
     let did = if text.is_empty() { "Cleared" } else { "Set" };
-    Records::update(&path, |records| {
-        for (number, key, value) in values {
+    let read = Read {
+        registry: &registry,
+        watching: &config.unread.fields,
+        viewer: &viewer,
+    };
+    keep(&path, values, &read)?;
+    eprintln!("{did} {} on {}.", field.key, numbers.join(", "));
+    Ok(())
+}
+
+/// How the inbox reads an item: the fields whose change makes it unread, and the viewer.
+struct Read<'a> {
+    registry: &'a Registry,
+    watching: &'a [String],
+    viewer: &'a str,
+}
+
+/// Writes `values` to the records file. A change they make to an item's watched fields is
+/// read at once, as a change made in gh-tui is, unless the item was unread already.
+fn keep(path: &Path, values: Vec<(Item, String, Option<FieldValue>)>, read: &Read) -> Result<()> {
+    let now = Timestamp::now();
+    Records::update(path, |records| {
+        for (item, key, value) in values {
+            let number = item.number();
             records.set_field(number, &key, value);
+            let Some(before) = records
+                .inbox
+                .get(&number)
+                .filter(|kept| kept.read.is_some())
+            else {
+                continue;
+            };
+            let cx = Context {
+                viewer: read.viewer,
+                now,
+                records,
+                marks: Vec::new(),
+            };
+            let seen = read.registry.seen(read.watching, item, &cx);
+            if before.seen != seen {
+                let kind = match item.kind() {
+                    fields::Kind::Issue => Kind::Issue,
+                    _ => Kind::Pr,
+                };
+                records.set_here(number, kind, seen, now);
+            }
         }
     })?;
-    eprintln!("{did} {} on {}.", field.key, numbers.join(", "));
     Ok(())
 }
 
@@ -1351,5 +1401,65 @@ mod tests {
             [103, 105],
             "#106 is Reviewed by the rules too"
         );
+        assert_eq!(passing("status:reviewed"), [103, 106, 107, 112]);
+        let json = |number: u64| {
+            let row = rows.iter().find(|row| row.pr.number == number).unwrap();
+            serde_json::to_value(entry(row, status_field(&rules), &cx)).unwrap()
+        };
+        assert_eq!(json(103)["status"], "Reviewed", "set by hand");
+        assert_eq!(json(105)["status"], "Changes Requested", "it ended");
+    }
+
+    #[test]
+    fn a_change_set_makes_is_read_at_once_unless_the_item_was_unread() {
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let config = Config::default();
+        let rules = config.rules("acme/rocket");
+        let pages = include_str!("../tests/fixtures/rocket.json");
+        let snapshot = github::parse("acme/rocket", pages, now).unwrap();
+        let rows = rules::rows(&snapshot, &rules);
+        let registry = registry(&config, &rules, "acme/rocket").unwrap();
+        let watching = &config.unread.fields;
+        let dir = std::env::temp_dir().join(format!("gh-tui-keep-{}", std::process::id()));
+        let path = dir.join("rocket.json");
+        let open: Vec<u64> = rows.iter().map(|row| row.pr.number).collect();
+        Records::update(&path, |records| {
+            let seen = watched(
+                &registry,
+                watching,
+                rows.iter().map(Item::Pr),
+                "ann",
+                records,
+            );
+            records.observe(Kind::Pr, &open, &seen, now);
+            records.mark(103, false, now);
+        })
+        .unwrap();
+        let read = Read {
+            registry: &registry,
+            watching,
+            viewer: "ann",
+        };
+        let value = |number: u64| {
+            let row = rows.iter().find(|row| row.pr.number == number).unwrap();
+            let kept = FieldValue {
+                v: "reviewed".into(),
+                by: "me".into(),
+                at: now,
+                basis: basis(&row.pr),
+                until: "change".into(),
+                why: None,
+                rules_said: None,
+                seen: BTreeMap::new(),
+            };
+            (Item::Pr(row), "status".to_owned(), Some(kept))
+        };
+        keep(&path, vec![value(105), value(103)], &read).unwrap();
+        let records = Records::load(&path).unwrap();
+        assert!(!records.is_unread(105), "you set it");
+        assert_eq!(records.inbox[&105].seen["status"], "reviewed");
+        assert_eq!(records.was(105), None);
+        assert!(records.is_unread(103), "unread before, and still");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

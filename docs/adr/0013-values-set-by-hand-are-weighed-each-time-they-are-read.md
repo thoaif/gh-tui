@@ -47,7 +47,9 @@ and `seen`, for the TUI to use too.
 
 The status is a field read in context (0012), so a value set by hand shows wherever the
 status does: the table, the tiles, the details, `list`, `status:` in a filter and the rules
-of other fields, such as `stage` through `pr.status`.
+of other fields, such as `stage` through `pr.status`. `set` marks the change it makes to an
+item's watched fields read, as a change made in the TUI is, so the next read of GitHub does
+not find it new. It leaves an item that was unread already as it was.
 
 `manual` is a select field, `yes` or `stale`, on pull requests and issues. No rule can read
 it, since whether a value set by hand is in force depends on the rules.

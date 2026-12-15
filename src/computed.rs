@@ -330,6 +330,11 @@ impl Field {
         self.hand_against(item, cx, self.first(item, cx))
     }
 
+    /// The value set by hand that gives `item` its value now, when one does.
+    pub fn by_hand<'c>(&self, item: Item, cx: &Context<'c>) -> Option<&'c FieldValue> {
+        self.winning(item, cx, self.first(item, cx))
+    }
+
     /// The values the rules that can match `item` read on it, by field, as `gh-tui set` keeps
     /// them with a value set by hand: `null` for no value. Fields of the other kind of item
     /// are left out.
@@ -1102,14 +1107,16 @@ fn unreadable(filter: &Filter, registry: &Registry) -> Option<(Range<usize>, Str
                 Test::Field(key, _) | Test::Has(key) | Test::Yes(key) => key,
                 _ => return None,
             };
-            if key.name.to_ascii_lowercase().starts_with("plugin.") {
+            // `pr.was` reads `was` on a part of a unit.
+            let name = key.field();
+            if name.to_ascii_lowercase().starts_with("plugin.") {
                 let message = format!(
                     "Rules cannot read {}, because gh-tui list runs no plugins.",
                     key.name
                 );
                 return Some((key.span.clone(), message));
             }
-            let field = registry.get(&key.name)?;
+            let field = registry.get(&name)?;
             let read = field.key.as_str();
             FROM_INBOX
                 .contains(&read)
@@ -2039,6 +2046,7 @@ status is Changes Requested, from rule 3.
         assert_eq!(rules.computed.value("status", item, &cx), Some("reviewed"));
         assert_eq!(status.rules_say(item, &cx), Some("changes_requested"));
         assert_eq!(status.hand(item, &cx).unwrap().state, HandState::Live);
+        assert_eq!(status.by_hand(item, &cx).unwrap().by, "me");
 
         let explained = rules.computed.explain("status", item, &cx).unwrap();
         let lines: Vec<&str> = explained.lines().collect();
@@ -2318,6 +2326,24 @@ status is Changes Requested, from rule 3.
             .unwrap();
         assert_eq!(kept.rules_said.as_deref(), Some("needs_reply"));
         assert_eq!(kept.seen["last_word"], "outside");
+    }
+
+    #[test]
+    fn a_rule_on_units_reaches_neither_the_inbox_nor_a_plugin_through_a_part() {
+        for (when, wanted) in [
+            ("pr.was:reviewed", "was comes from the inbox"),
+            ("has:issue.changed", "changed comes from the inbox"),
+            ("pr.plugin.ci:x", "Rules cannot read pr.plugin.ci"),
+        ] {
+            let text = format!(
+                "[field.u]\non = \"unit\"\noptions = [\"a\"]\n\
+                 rules = [{{ when = \"{when}\", then = \"a\" }}]"
+            );
+            let computed = config(&text).rules("acme/rocket").computed;
+            let problems = texts(&computed);
+            let wanted = format!("u has no value. Rule 1 of [field.u]: {wanted}");
+            assert!(problems[0].starts_with(&wanted), "{problems:?}");
+        }
     }
 
     #[test]

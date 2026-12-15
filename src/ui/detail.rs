@@ -251,8 +251,8 @@ impl App {
         lines
     }
 
-    /// The status of `item`: its name in its color, what it means, the rule that gave it,
-    /// and what the fields that rule reads hold.
+    /// The status of `item`: its name in its color, what it means, who set it by hand if
+    /// someone did, the rule that the rules go by, and what the fields that rule reads hold.
     pub(super) fn status_lines(&self, item: Item, width: usize) -> Vec<Line<'static>> {
         let p = self.palette;
         let field = self.status_field();
@@ -262,11 +262,16 @@ impl App {
             let wrapped = wrap(text, width).into_iter();
             lines.extend(wrapped.map(|line| Line::styled(line, style)));
         };
-        let Some((place, rule)) = field.rule(item, &cx) else {
-            para("No status: no rule matches.", Style::new().fg(p.overlay1));
-            return lines;
+        let by_hand = field.by_hand(item, &cx);
+        let rule = field.rule(item, &cx);
+        let id = match (by_hand.and_then(|kept| kept.v.as_str()), &rule) {
+            (Some(id), _) => id,
+            (None, Some((_, rule))) => rule.then.as_str(),
+            (None, None) => {
+                para("No status: no rule matches.", Style::new().fg(p.overlay1));
+                return lines;
+            }
         };
-        let id = rule.then.as_str();
         let color = self.status_color(id);
         para(field.name_of(id), Style::new().fg(color).bold());
         if let Some(meaning) = field
@@ -275,6 +280,14 @@ impl App {
         {
             para(meaning, Style::new().fg(p.text));
         }
+        if let Some(kept) = by_hand {
+            let rules = rule.map_or("nothing", |(_, rule)| field.name_of(&rule.then));
+            let text = format!("Set by hand by {}. The rules give {rules}.", kept.by);
+            para(&text, Style::new().fg(p.subtext0));
+        }
+        let Some((place, rule)) = rule else {
+            return lines;
+        };
         let from = rule.from.as_ref().map(|from| format!(", {from}"));
         let rule_text = format!("Rule {place}{}: {}", from.unwrap_or_default(), rule.when);
         para(&rule_text, Style::new().fg(p.overlay1));

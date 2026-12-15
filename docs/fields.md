@@ -416,8 +416,9 @@ status is Reviewed, set by hand. The rules give Changes Requested, from rule 2.
  …
 ```
 
-A status set by hand shows in the table and the tiles, in `gh-tui list`, in `status:` in a
-filter, and in the rules of other fields that read `status`, such as `stage`.
+A status set by hand shows wherever the status does: the table, the tiles, the details,
+`gh-tui list`, `status:` in a filter, and the rules of other fields that read `status`, such
+as `stage`. The details say who set it and what the rules give.
 
 ## Setting a value
 
@@ -441,7 +442,8 @@ gh-tui set --filter "manual:stale" status=
 - On a field worked out by rules, such as `status`, `set` reads the item from GitHub. It
   keeps the basis the item has now, what the rules give it (`rules_said`) and the values
   they read (`seen`). `--basis` is not needed there. When you give one and the item has
-  changed since, `set` stops and says so.
+  changed since, `set` stops and says so. A change to the status that you make this way is
+  read at once, as one made in the TUI is, unless the item was unread already.
 - `--filter QUERY` sets or clears the value on each item that `gh-tui list --filter QUERY`
   lists, each at the basis it has now. It reads them from GitHub. When one of them cannot
   take the value, it sets none.

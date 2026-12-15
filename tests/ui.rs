@@ -1763,3 +1763,38 @@ fn every_view_of_the_examples_draws() {
         );
     }
 }
+
+#[test]
+fn a_status_set_by_hand_shows_in_the_table_and_the_details() {
+    let read = fixture_issues();
+    let issue = read.issues.iter().find(|issue| issue.number == 81).unwrap();
+    let mut records = Records::default();
+    let value = gh_tui::records::FieldValue {
+        v: "answered".into(),
+        by: "ann".into(),
+        at: "2026-12-08T08:00:00Z".parse().unwrap(),
+        basis: gh_tui::records::issue_basis(issue),
+        until: "change".into(),
+        why: None,
+        rules_said: Some("assigned".into()),
+        seen: Default::default(),
+    };
+    records.set_field(81, "status", Some(value));
+    let mut screen = Screen::with_records("status-by-hand", 132, 36, &records);
+    issues(&mut screen);
+    let lines = screen.lines();
+    let row = lines
+        .iter()
+        .find(|line| line.contains("Star tracker loses lock"))
+        .unwrap_or_else(|| panic!("{}", screen.text()));
+    assert!(row.contains(" Answered "), "{row}");
+    screen.keys("jjj");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("│ Answered "), "{}", screen.text());
+    assert!(
+        screen.has("│ Set by hand by ann. The rules give "),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("│ Rule 8: is:issue has:assignees "));
+}
