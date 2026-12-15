@@ -54,6 +54,10 @@ not find it new. It leaves an item that was unread already as it was.
 `manual` is a select field, `yes` or `stale`, on pull requests and issues. No rule can read
 it, since whether a value set by hand is in force depends on the rules.
 
+A rule of a field on units reads the unit's parts through a prefix, and what rules cannot
+read stays out of reach that way too. `pr.was` reads `was` on each open pull request of the
+unit, so it fails as `was` does, and so do `pr.plugin.NAME` and `pr.manual`.
+
 `stage` reads `issue.started` and `pr.status`, which rules may read since 0012. A unit
 keeps no values of its own, so `manual` and fields you set cannot be on units.
 

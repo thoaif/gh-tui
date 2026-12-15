@@ -673,7 +673,6 @@ fn set_all(repo: &str, config: &Config, filter: &str, setting: Setting) -> Resul
     Ok(())
 }
 
-/// How the inbox reads an item: the fields whose change makes it unread, and the viewer.
 struct Read<'a> {
     registry: &'a Registry,
     watching: &'a [String],

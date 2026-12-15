@@ -226,7 +226,6 @@ enum Source {
     Mark(String),
     Stored,
     Computed(Arc<computed::Field>),
-    /// The fields worked out by rules that take a value set by hand.
     Manual(Vec<Arc<computed::Field>>),
 }
 
@@ -706,8 +705,6 @@ fn by_hand() -> Field {
     }
 }
 
-/// `yes` when a value set by hand on one of `fields` is in force on `item`, or else `stale`
-/// when one has ended.
 fn manual(fields: &[Arc<computed::Field>], item: Item, cx: &Context) -> Option<Value> {
     let mut stale = false;
     for hand in fields.iter().filter_map(|field| field.hand(item, cx)) {

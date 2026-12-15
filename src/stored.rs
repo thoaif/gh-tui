@@ -65,7 +65,6 @@ pub struct FieldConfig {
     pub min: Option<i64>,
     pub max: Option<i64>,
     pub until: Option<Until>,
-    /// A field worked out by rules takes a value set by hand over them.
     pub manual: Option<ManualConfig>,
     pub rules: Option<Vec<Step>>,
     pub extra: Vec<Extra>,
@@ -595,7 +594,6 @@ pub fn settable(fields: &[StoredField], computed: &Computed, key: &str) -> Resul
     found.ok_or_else(|| anyhow!("{}", unknown(fields, computed, key)))
 }
 
-/// A field worked out by rules, as a field you set, when it takes a value set by hand.
 fn by_hand(field: &computed::Field) -> Option<StoredField> {
     let manual = field.manual.as_ref()?;
     Some(StoredField {

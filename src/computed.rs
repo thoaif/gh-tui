@@ -119,7 +119,6 @@ pub struct Field {
     pub people: bool,
 }
 
-/// The `manual` setting of a field, and where its `{ manual = true }` step is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Manual {
     /// How many rules go before the step. They win even over a value set by hand.
@@ -128,7 +127,6 @@ pub struct Manual {
     pub until: Until,
 }
 
-/// A value set by hand on an item, and how it stands against the item as it is now.
 #[derive(Clone, Copy, Debug)]
 pub struct Hand<'a> {
     pub kept: &'a FieldValue,
@@ -145,7 +143,6 @@ pub enum HandState {
     Retired,
 }
 
-/// What gives a field its value on an item.
 enum Winner<'f> {
     /// The rule at this place, from 0.
     Rule(usize),
@@ -299,7 +296,6 @@ impl Field {
         }
     }
 
-    /// Its value on `item`, as a filter or a column reads it.
     pub fn read(&self, item: Item, cx: &Context) -> Option<Value> {
         match self.winner(item, cx)? {
             Winner::Hand(id) => Some(Value::Select(id.to_owned())),
@@ -318,8 +314,6 @@ impl Field {
         }
     }
 
-    /// What the rules give `item`, whatever is set by hand: the `then` of the first rule
-    /// that matches.
     pub fn rules_say(&self, item: Item, cx: &Context) -> Option<&str> {
         self.rule(item, cx).map(|(_, rule)| rule.then.as_str())
     }
@@ -427,8 +421,6 @@ impl Field {
         first.map(Winner::Rule)
     }
 
-    /// The value set by hand that gives `item` its value, against `first`, the rule that
-    /// matches it.
     fn winning<'c>(
         &self,
         item: Item,
@@ -443,7 +435,6 @@ impl Field {
         (hand.state == HandState::Live).then_some(hand.kept)
     }
 
-    /// The value set by hand on `item`, against `first`, the rule that matches it.
     fn hand_against<'c>(
         &self,
         item: Item,
@@ -1081,7 +1072,6 @@ fn key_of(name: &str) -> Key {
     }
 }
 
-/// A value as the records file keeps what the rules saw.
 fn json(value: &Value) -> serde_json::Value {
     match value {
         Value::Text(text) | Value::Select(text) => text.as_str().into(),
@@ -1107,7 +1097,6 @@ fn unreadable(filter: &Filter, registry: &Registry) -> Option<(Range<usize>, Str
                 Test::Field(key, _) | Test::Has(key) | Test::Yes(key) => key,
                 _ => return None,
             };
-            // `pr.was` reads `was` on a part of a unit.
             let name = key.field();
             if name.to_ascii_lowercase().starts_with("plugin.") {
                 let message = format!(
