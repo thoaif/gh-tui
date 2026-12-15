@@ -391,7 +391,6 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
         issues: show_issues,
         viewer: needs_viewer,
     } = reads(listed.issues, query.as_ref());
-    // The viewer comes with the pull requests.
     let read_prs = show_prs || needs_viewer || rules.computed.names_me();
 
     let path = records::path(repo)?;
@@ -838,7 +837,6 @@ fn status_field(rules: &RepoRules) -> &computed::Field {
     status.expect("gh-tui ships the rules of status")
 }
 
-/// The values of the fields `keys` on each of `items`, as the inbox keeps them.
 fn watched<'a>(
     registry: &Registry,
     keys: &[String],

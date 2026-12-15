@@ -213,8 +213,7 @@ fn layout(columns: &[&Column], natural: &[usize], room: usize) -> Vec<(usize, us
         .collect()
 }
 
-/// The width of the longest name of an option that an item of `kind` can have. `was` holds
-/// a status, so it takes the status's options.
+/// The width of the longest name of an option that an item of `kind` can have.
 fn longest_option(field: &Field, kind: Kind, registry: &Registry) -> usize {
     let Type::Select(options) = &field.ty else {
         return 0;
@@ -250,13 +249,11 @@ pub(super) struct Laid {
 }
 
 impl App {
-    /// The status as the repository's rules work it out.
     pub(super) fn status_field(&self) -> &computed::Field {
         let status = self.rules.computed.get("status");
         status.expect("gh-tui ships the rules of status")
     }
 
-    /// The id of the status the rules give `item`.
     pub(super) fn status_id(&self, item: Item) -> Option<&str> {
         let cx = self.context(&self.records);
         self.status_field().value(item, &cx)
@@ -569,7 +566,6 @@ impl App {
         spans
     }
 
-    /// The color of the status `id`.
     pub(super) fn status_color(&self, id: &str) -> Color {
         self.option_color("status", id)
             .unwrap_or(self.palette.subtext1)

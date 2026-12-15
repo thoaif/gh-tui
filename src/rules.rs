@@ -213,7 +213,6 @@ fn node(number: u64, children: &HashMap<u64, Vec<u64>>) -> Node {
     }
 }
 
-/// One open issue with what is worked out from it.
 #[derive(Clone, Debug)]
 pub struct IssueRow {
     pub issue: Issue,
@@ -255,7 +254,6 @@ pub fn issue_rows(issues: &Issues, now: Timestamp, quiet_days: u32) -> Vec<Issue
         .collect()
 }
 
-/// One issue, as [`issue_rows`] gives it.
 pub fn issue_row(issue: &Issue, now: Timestamp, quiet_days: u32) -> IssueRow {
     let quiet_for = SignedDuration::from_hours(24 * i64::from(quiet_days));
     IssueRow {
@@ -308,8 +306,6 @@ mod tests {
         }
     }
 
-    /// The status that the rules of `rules` give `item`, as the TUI and `list` read it: a
-    /// field, here with nothing in the records file.
     fn given<'r>(rules: &'r RepoRules, item: Item) -> &'r str {
         let records = Records::default();
         let cx = Context {

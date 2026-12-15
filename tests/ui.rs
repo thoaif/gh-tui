@@ -43,7 +43,6 @@ fn fixture_issues() -> Issues {
     github::parse_issues("acme/rocket", include_str!("fixtures/issues.json"), now).unwrap()
 }
 
-/// The status of each of `items` as the inbox keeps it, from the shipped rules.
 fn statuses<'a>(
     items: impl Iterator<Item = Item<'a>>,
     records: &Records,
