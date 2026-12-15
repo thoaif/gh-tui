@@ -5,7 +5,15 @@
 #
 # gh-tui adds to the filter of each view here that can show pull requests: -is:draft,
 # unless the repository's include_drafts is true, and -base:"NAME" for each branch in its
-# skip_bases.
+# skip_bases. A view of units keeps its drafts: a unit with only a draft has started.
+
+# Each issue with the open pull requests that close it, on one line, and each pull request
+# that closes no issue.
+[view.work]
+filter = "is:unit"
+columns = ["refs", "title", "stage", "next", "updated"]
+drop = ["updated", "next"]
+tiles = "stage"
 
 # What changed since you last read it.
 [view.inbox]
@@ -15,16 +23,19 @@ sort = "-changed"
 tiles = "status"
 badge = "is:unread"
 
-# The open pull requests.
-[view.list]
-filter = "is:pr"
-columns = [
-  "number", "plugin.*", "title", "status", "notes", "author", "base", "reviewed_by",
-  "requested", "assignees", "updated",
-]
-drop = ["assignees", "requested", "reviewed_by", "author", "base", "notes"]
-sort = "number"
-tiles = "status"
+# The units whose next move is yours, whether you implement or review.
+[view.my_move]
+filter = "is:unit next:@me"
+columns = ["refs", "title", "stage", "next", "updated"]
+drop = ["updated", "next"]
+tiles = "stage"
+
+# The units with a pull request you are asked to review, or have reviewed.
+[view.reviewing]
+filter = "is:unit role:reviewer"
+columns = ["refs", "title", "stage", "next", "updated"]
+drop = ["updated", "next"]
+tiles = "stage"
 
 # What is yours, in this repository.
 [view.mine]
@@ -106,18 +117,19 @@ rules = [
   { when = "is:issue",                                       then = "new" },
 ]
 
-# Where a unit of work is in the workflow.
+# Where a unit of work is in the workflow. A stage borrows the color of the status that
+# means the same move.
 [field.stage]
 on = "unit"
 options = [
-  { id = "new",       name = "New" },
-  { id = "assigned",  name = "Assigned" },
-  { id = "started",   name = "Started" },
-  { id = "pr_open",   name = "PR open" },
-  { id = "reviewed",  name = "Reviewed" },
-  { id = "addressed", name = "Addressed" },
-  { id = "approved",  name = "Approved" },
-  { id = "done",      name = "Done" },
+  { id = "new",       name = "New",       color = "overlay2" },
+  { id = "assigned",  name = "Assigned",  color = "blue" },
+  { id = "started",   name = "Started",   color = "blue" },
+  { id = "pr_open",   name = "PR open",   color = "blue" },
+  { id = "reviewed",  name = "Reviewed",  color = "peach" },
+  { id = "addressed", name = "Addressed", color = "mauve" },
+  { id = "approved",  name = "Approved",  color = "green" },
+  { id = "done",      name = "Done",      color = "overlay1" },
 ]
 rules = [
   { when = "has:merged no:pr no:issue",                             then = "done" },

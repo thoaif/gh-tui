@@ -111,12 +111,28 @@ pub fn units(
     linked: &[IssueRef],
     join_stacks: bool,
 ) -> Vec<Unit> {
+    let prs: Vec<&Pr> = prs.iter().collect();
+    let issues: Vec<&Issue> = issues.iter().collect();
+    let merged: Vec<&MergedPr> = merged.iter().collect();
+    group(&prs, &issues, &merged, links, linked, join_stacks)
+}
+
+/// [`units`] of borrowed parts, as the TUI groups the pull requests and issues of its rows.
+pub fn group(
+    prs: &[&Pr],
+    issues: &[&Issue],
+    merged: &[&MergedPr],
+    links: &BTreeMap<u64, BTreeSet<u64>>,
+    linked: &[IssueRef],
+    join_stacks: bool,
+) -> Vec<Unit> {
     let open: HashSet<u64> = prs.iter().map(|pr| pr.number).collect();
     let open_issues: HashSet<u64> = issues.iter().map(|issue| issue.number).collect();
     // A pull request merged between two reads can be in both. The open one counts until
     // the next read.
     let merged: Vec<&MergedPr> = merged
         .iter()
+        .copied()
         .filter(|pr| !open.contains(&pr.number))
         .collect();
     let pr_part = |number: u64| {
@@ -240,7 +256,12 @@ pub fn links_to_read(
 /// them out: a pull request is stacked on the open one whose head branch is its base. A
 /// merged pull request can be stacked on another, but nothing is stacked on it, because its
 /// work is in its base branch now.
-fn join_stacked(groups: &mut Groups, with_issue: &HashSet<Part>, prs: &[Pr], merged: &[&MergedPr]) {
+fn join_stacked(
+    groups: &mut Groups,
+    with_issue: &HashSet<Part>,
+    prs: &[&Pr],
+    merged: &[&MergedPr],
+) {
     // A fork's branch is left out, because it can share a name with a branch here.
     let owner: HashMap<&str, u64> = prs
         .iter()

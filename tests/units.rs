@@ -39,15 +39,8 @@ impl Fixtures {
     /// `closed` closed.
     fn with(links: &[(u64, u64)], merged: &[MergedPr], closed: &[u64]) -> Self {
         let pages = include_str!("fixtures/rocket.json");
-        let mut snapshot = github::parse("acme/rocket", pages, now()).unwrap();
-        // The draft #111 has the number of an issue in issues.json, which GitHub never
-        // gives two items. Here it is #117, and it closes #97.
-        let draft = snapshot.prs.iter_mut().find(|pr| pr.number == 111).unwrap();
-        draft.number = 117;
-        draft.closes = vec![IssueRef {
-            number: 97,
-            title: String::new(),
-        }];
+        // The draft #117 closes #97.
+        let snapshot = github::parse("acme/rocket", pages, now()).unwrap();
         let pages = include_str!("fixtures/issues.json");
         let mut issues = github::parse_issues("acme/rocket", pages, now()).unwrap();
         issues

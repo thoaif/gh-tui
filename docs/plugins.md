@@ -5,7 +5,7 @@ A plugin is a program that gh-tui runs. It can:
 - add keys that act on the selected pull request,
 - ask which of a list of items to use, in a searchable popup gh-tui draws, which can open
   at once and fill in as slower sources answer,
-- draw one character in each pull request's row of the list, and in Stacks,
+- draw one character in each pull request's row of a table, and in Stacks,
 - draw one row in each pull request's details,
 - keep a little JSON about each pull request, which gh-tui stores and hands back.
 
@@ -50,11 +50,13 @@ A plugin that cannot be loaded is left out, and why is shown in red under the ta
 
 A key that gh-tui uses in a view of pull requests, or that an earlier plugin has, is left
 out, with a message. A later gh-tui can take a key for itself, as it took `u` to mark a pull
-request read or unread, and `v` and `s` for views and sorting: a plugin that had the key
-loses it in the same way. Plugins act on pull requests, so their keys and columns are not in
-a view of issues only. A view shows the plugins' columns where its `columns` has
-`"plugin.*"`, as List does. Unknown fields are an error, so that a misspelt one is not
-quietly ignored.
+request read or unread, `v` and `s` for views and sorting, and `[` and `]` for the parts of a
+unit of work: a plugin that had the key loses it in the same way. Plugins act on pull
+requests, so their keys and columns are not in a view of issues only. In a view of units of
+work, their keys act on the pull request in focus, and a unit has no mark of theirs. A view
+shows the plugins' columns where its `columns` has `"plugin.*"`, as Waiting does in
+[`docs/examples/config.toml`](examples/config.toml). Unknown fields are an error, so that a
+misspelt one is not quietly ignored.
 
 The config file can turn a plugin off or move its keys:
 

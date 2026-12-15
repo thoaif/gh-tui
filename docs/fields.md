@@ -68,8 +68,9 @@ issue (see the [README](../README.md#units-of-work)). It has a few fields of its
 | `kind` | select | `unit`. |
 | `title` | text | The title of that issue, open or closed, or of its pull request. |
 | `updated` | time | The latest change to one of its parts. A merged pull request changed when it merged. |
+| `refs` | refs | The numbers of its parts: its issues, open then closed, then its pull requests, open then merged. Work's Issue ← PR column draws the first of each: `#93 ←#114 +1`. |
 | `role` | tags | What you do in it: `implementer` when you are assigned to one of its issues or wrote one of its pull requests, `reviewer` when a review is asked of you on one of its pull requests or you have a review there that stands, and `reporter` when you opened one of its issues. |
-| `stage` | select | Where it is in the workflow: `new`, `assigned`, `started`, `pr_open`, `reviewed`, `addressed`, `approved` or `done`. Rules work it out: see below. |
+| `stage` | select | Where it is in the workflow: `new`, `assigned`, `started`, `pr_open`, `reviewed`, `addressed`, `approved` or `done`. Rules work it out: see below. A column of it draws a pip for each stage up to this one: `▮▮▮▮▮▯▯▯ Reviewed`. |
 | `next` | people | Whose move it is, from the stage: see below. |
 
 Every other field is on its parts, and has no value on the unit itself. A field of your own

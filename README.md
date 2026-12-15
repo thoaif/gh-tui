@@ -2,9 +2,10 @@
 
 Review status of a GitHub repository's open pull requests, in the terminal: which have no
 review, which are waiting on a reviewer or on the author, and which are stacked on which.
-And for its open issues, whose move each one waits for. A preview renders a pull request or
-an issue as GitHub shows it, pictures and Mermaid diagrams included, and a pull request's
-reviews and review threads with it.
+And for its open issues, whose move each one waits for. An issue and the pull requests that
+close it show as one line, a unit of work, with where it is in the workflow and whose move
+it is. A preview renders a pull request or an issue as GitHub shows it, pictures and
+Mermaid diagrams included, and a pull request's reviews and review threads with it.
 
 It is a [ratatui](https://ratatui.rs) app in [Catppuccin](https://catppuccin.com) colors:
 Mocha in the dark theme, Latte in the light one.
@@ -50,20 +51,24 @@ with `q`.
 
 `gh-tui list` prints the same pull requests as text or JSON, and `gh-tui list --issues`
 the issues. `gh-tui list --filter QUERY` prints those that pass a [filter](#filters), and
-`gh-tui list --view NAME` those a [view](#views) shows, in its order.
+`gh-tui list --view NAME` those a [view](#views) shows, in its order: the units of work, for
+a view of units such as `work`.
 `gh-tui explain NUMBER` says why a pull request or an issue has its status.
 
 ## What it shows
 
-Each tab is a [view](#views). gh-tui opens on the first: **Inbox**, what changed since you
-last read it. **Mine** is what is yours in this repository. The other three are below.
+Each tab is a [view](#views). gh-tui opens on the first: **Work**, each issue with the pull
+requests that close it on one line, and each pull request that closes no issue. Its stage
+in the workflow is drawn as a strip, `▮▮▮▮▮▯▯▯ Reviewed`, and Next says whose move it is,
+you as `you`. Above the table, a strip splits the units by stage, and the tiles count each
+stage and filter the table. On a narrow terminal the tiles fold into one line, and the table
+drops Updated, then Next. **My move** is the units whose next move is yours, and
+**Reviewing** those with a pull request you review. See [Units of work](#units-of-work).
 
-**List** is a table of the open pull requests that are not drafts. Above it, a strip splits
-them by status, and the tiles count each status and filter the table. On a narrow terminal
-the tiles fold into one line, and the table drops the columns about people first.
-**Stacks** draws, for each base branch, the chains of pull requests based on each other as a
-tree, then the ones with nothing stacked on them. A pull request the filters leave out is
-drawn faint there, so a chain stays whole.
+**Inbox** is what changed since you last read it. **Mine** is what is yours in this
+repository, pull requests and issues. **Stacks** draws, for each base branch, the chains of
+pull requests based on each other as a tree, then the ones with nothing stacked on them. A
+pull request the filters leave out is drawn faint there, so a chain stays whole.
 
 Selecting a pull request opens a panel with its status, the rule that gave it and what the
 fields that rule reads hold, its reviews, review threads, checks and place in its stack, and
@@ -75,7 +80,8 @@ panel sits beside the list; on a narrower terminal it covers the list.
 **Issues** is a table of the open issues, with its own tiles: whose move each issue waits
 for, the pull request that will close it (its number in the color of that pull request's
 status), its labels and your note. The issues are read the first time a view that can show
-them opens, then with every read. The Inbox can, so gh-tui reads them at start. The details
+them opens, then with every read. Units are made of issues, so gh-tui reads them at start.
+The details
 give the rule that gave the status, the latest comment and who wrote it, and how many
 comments came from the team and how many from others.
 
@@ -143,8 +149,8 @@ with headings, tables, task lists, alerts, colored code, and its pictures and Me
 diagrams drawn as pictures. It opens in Catppuccin Mocha; `t` switches to Latte and back for
 the session, and `preview_theme` sets where it starts.
 
-`p` on a pull request, in List or Stacks, opens it the same way: its description, its
-branches and size, then its conversation in GitHub's order.
+`p` on a pull request, or on the pull request in focus in a unit, opens it the same way:
+its description, its branches and size, then its conversation in GitHub's order.
 
 - A review shows whether it approved, asked for changes or commented, its text, and under
   it each thread it started: the file and line, the last lines of the diff the thread is
@@ -206,8 +212,8 @@ gh-tui note 123 --clear
 and the latest review or comment that were read. When the pull request moves on, the note
 is shown as stale. A note is never dropped by itself.
 
-On an issue, `n` works on the Issues tab or in the preview, and a new comment makes the
-note stale. `list --issues --json` gives each issue's basis:
+On an issue, `n` works where the issue is selected or in focus, or in the preview, and a new
+comment makes the note stale. `list --issues --json` gives each issue's basis:
 
 ```
 gh-tui list --issues --json
@@ -310,14 +316,34 @@ A pull request or an issue that closes leaves the map.
 
 ## Units of work
 
-gh-tui is starting to treat an issue and the open pull requests that will close it as one
-unit of work. No view shows units yet. A pull request joins an issue through GitHub's
-closing references: `Closes #95` in its description, or the link in GitHub's sidebar. An
-issue with two pull requests is one unit, and so is a pull request with the two issues it
-closes, under the first of them. Drafts count, and so do pull requests into the branches
-`skip_bases` leaves out. When one pull request merges and GitHub closes the issue, the
-unit keeps the issue while another of its pull requests is open, or for `keep_done` after
-the merge.
+An issue and the open pull requests that will close it are one unit of work, and Work, My
+move and Reviewing list units, one line each:
+
+```
+  Issue ← PR  Title                                Stage               Next
+  #81         Star tracker loses lock near the moon ▮▮▯▯▯▯▯▯ Assigned   you
+  #93  ←#114  Gimbal overshoots on cold starts      ▮▮▮▮▮▯▯▯ Reviewed   cy
+        #101  Parse launch windows from the sch…    ▮▮▮▮▯▯▯▯ PR open    you
+```
+
+A pull request joins an issue through GitHub's closing references: `Closes #95` in its
+description, or the link in GitHub's sidebar. An issue with two pull requests is one unit,
+`+1` in its Issue ← PR column, and so is a pull request with the two issues it closes, under
+the first of them. Drafts count, and so do pull requests into the branches `skip_bases`
+leaves out. When one pull request merges and GitHub closes the issue, the unit keeps the
+issue while another of its pull requests is open, at the stage of the open one, or for
+`keep_done` after the merge, as Done. A Done unit leaves once `keep_done` has passed.
+
+The details of a unit show the stages of the workflow with the one it is at marked, and the
+rule that gave it; then whose move it is and the rule that says so; then a section for each
+of its parts, as the details of an issue or a pull request alone show it. The keys that act
+on one item, `n`, `a`, `o`, `y`, `p` and a plugin's, act on the part in focus, which is
+marked. The focus starts on the part where the next move is, and `[` and `]` move it. `u`,
+and opening the details, read or mark the whole unit. In a view of units, `m` keeps the
+units you have a part in.
+
+When a view lists units, gh-tui reads the issues at start, and after them the pull requests
+merged within `keep_done`, which costs about one more API point a read.
 
 A pull request that only mentions an issue can be linked to it by hand:
 
@@ -337,12 +363,13 @@ In a stack of pull requests, often only one of them says `Closes`. With
 that closes issues of more than one unit stays as it is.
 
 `gh-tui list --units` prints each unit with its stage, whose move it is and its parts, and
-`--filter` picks units:
+`--filter` picks units. `--view` with a view of units does the same:
 
 ```
 gh-tui list --units
 gh-tui list --units --filter "role:reviewer pr.requested:@me"
 gh-tui list --units --filter "has:merged no:pr no:issue"
+gh-tui list --view my_move
 ```
 
 A filter reaches the parts of a unit through `issue.`, `pr.` and `merged.` in front of a
@@ -361,7 +388,7 @@ assignees.
 
 A unit has a few fields of its own: `number` is its key, `title` the title of the issue
 it is saved under (or of its pull request), `updated` the latest change to one of its
-parts, and `role` what you do in it:
+parts, `refs` the numbers of its parts, and `role` what you do in it:
 
 | Role | You are |
 |---|---|
@@ -446,16 +473,18 @@ Error: status has no option reviewd. Its options are not_reviewed, review_reques
 
 ## Views
 
-A view is what a tab shows: which pull requests and issues, which columns, in which order,
-and what the tiles count. Five ship with gh-tui, in
+A view is what a tab shows: which pull requests and issues, or which units of work, which
+columns, in which order, and what the tiles count. Seven ship with gh-tui, in
 [`src/defaults.toml`](src/defaults.toml), and your config can change them, hide them and
 add more. The tabs are the views, in order, and gh-tui opens on the first. When they do not
 all fit, the tab bar ends with how many are left out, and `v` picks any view.
 
 | View | Filter | What it shows |
 |---|---|---|
+| Work | `is:unit` | Each issue with the pull requests that close it, and each pull request that closes none |
 | Inbox | `is:unread` | What changed since you read it, the latest change first, with the status it had. Its tab says how many are unread. |
-| List | `is:pr` | The open pull requests |
+| My move | `is:unit next:@me` | The units whose next move is yours, whether you implement or review |
+| Reviewing | `is:unit role:reviewer` | The units with a pull request you are asked to review, or have reviewed |
 | Mine | `involves:@me` | What is yours in this repository, the latest update first |
 | Stacks | `is:pr` | The pull requests based on each other's branches, as trees |
 | Issues | `is:issue` | The open issues |
@@ -488,7 +517,10 @@ hidden = false
   the order above, then yours, in the order the file writes them.
 - gh-tui adds to the filter of each default view that can show pull requests: `-is:draft`,
   unless `include_drafts` is true, and `-base:"NAME"` for each branch in `skip_bases`. It
-  adds nothing to a view you wrote.
+  adds nothing to a view you wrote, so yours shows drafts unless its filter says
+  `-is:draft`, and nothing to a view of units.
+- A view lists units when its filter passes nothing else, as `is:unit` does. A filter that
+  names no kind lists pull requests and issues.
 - A field that does not exist, in `filter`, `columns`, `sort`, `tiles` or `badge`, stops
   gh-tui with the list of the fields, and a filter that does not parse with a pointer to
   the problem. A plugin's field, `plugin.NAME`, is not checked, because plugins load after
@@ -542,14 +574,15 @@ A plugin runs as you. Read one before you install it.
 | `Enter` | Open or close the detail panel |
 | `PgUp` `PgDn` | Scroll the detail panel |
 | `Esc` | Close what is open, then clear the search, then the filters |
+| `[` `]` | Move the focus to the previous or next part of a unit, in its details |
 | `o` | Open the pull request or issue in the browser |
 | `y` | Copy its link, with OSC 52 |
 | `n` | Write a note (`Ctrl+S` saves it, `Esc` drops it) |
 | `a` | Assign yourself on GitHub, after you say yes (`y` or `Enter` assigns, `n` or `Esc` does not) |
 | `u` | Mark the pull request or issue read, or unread again |
-| `1` to `9` | Show one tile: a status, or Quiet in Issues |
+| `1` to `9` | Show one tile: a status, a stage in a view of units, or Quiet in Issues |
 | `0` | Show all |
-| `m` | Only the pull requests or issues that involve you |
+| `m` | Only the pull requests or issues that involve you, or the units you have a part in |
 | `t` | Next target branch (views with pull requests) |
 | `l` | Next label, most used first (views with issues) |
 | `/` | Search as you type: plain words look in the title, author, number and labels, and a filter such as `label:bug -status:new` works too (`Enter` keeps it, `Esc` clears it) |
@@ -563,10 +596,14 @@ A plugin runs as you. Read one before you install it.
 | `?` | The list of keys |
 | `q` or `Ctrl+C` | Quit |
 
+In a view of units, `n`, `a`, `o`, `y` and `p` act on the part of the selected unit in
+focus, and `t`, `l`, `i` and `f` do nothing.
+
 A plugin's keys come after `n` in the key bar, under the plugin's name, and in the `?`
 list. A plugin cannot take one of the keys above that works on pull requests. Plugins act on
 pull requests, so their keys do nothing in a view of issues only, where `f` and `l` are
-gh-tui's, or while an issue is selected.
+gh-tui's, or while an issue is selected or in focus. In a unit, they act on the pull
+request in focus.
 
 `Ctrl+Enter` saves a note too in terminals with the kitty keyboard protocol, such as kitty,
 WezTerm, foot and Ghostty. Elsewhere a terminal sends it as a plain `Enter`.
@@ -589,9 +626,9 @@ preview_theme = "dark"
 quiet_days = 30
 
 [repo."OWNER/NAME"]
-# Pull requests into these branches are left out.
+# Pull requests into these branches are left out of the default views of pull requests.
 skip_bases = ["release/1.x"]
-# List drafts too.
+# Show drafts in the default views of pull requests too. Units always have them.
 include_drafts = false
 # Reviews by these logins do not count.
 ignore_reviewers = ["some-review-bot"]
@@ -663,7 +700,9 @@ then   = "changes_requested"
 
 One read of a repository with 60 open pull requests costs about 60 of GitHub's 5,000 API
 points an hour. Once a view that can show issues has opened, each read costs about 3 more
-per 50 open issues, and opening a preview about 1. The Inbox and Mine can show issues.
+per 50 open issues, and opening a preview about 1. Work shows units, which are made of
+issues, so gh-tui reads them from the start, and the pull requests merged within
+`keep_done`, for about 1 point more.
 
 ## Limitations
 
@@ -702,18 +741,18 @@ status and one stack, `tests/fixtures/issues.json` one with an issue for every i
 `tests/ui.rs` drives the TUI with keys and clicks through ratatui's `TestBackend` and reads
 the screen it draws. The `render` example draws it the same way and prints the frame, as
 text or, with `--ansi`, in color for a terminal. Its records file has notes, and an inbox
-from which #105, #113 and issue #97 come out unread. It opens on the Inbox, and `v` with
+from which #105, #113 and issue #97 come out unread. It opens on Work, and `v` with
 `text:NAME` and `Enter` picks another view. `--config FILE` reads a config file, for its
 views:
 
 ```
 cargo run --example render -- --keys "Enter"
-cargo run --example render -- --keys "v text:list Enter g j j Enter"
+cargo run --example render -- --size 132x60 --keys "j j j j j j j Enter ]"
 cargo run --example render -- --size 80x24 --ansi --keys "v text:stacks Enter"
-cargo run --example render -- --light --ansi --keys "Tab n text:Fixed. Ctrl+s"
-cargo run --example render -- --plugins tests/fixtures/plugins --keys "Tab Enter"
+cargo run --example render -- --light --ansi --keys "v text:mine Enter n text:Fixed. Ctrl+s"
+cargo run --example render -- --plugins tests/fixtures/plugins --keys "v text:mine Enter Enter"
 cargo run --example render -- --size 132x50 --keys "v text:issues Enter j j j j j p"
-cargo run --example render -- --size 132x50 --keys "Tab g j j j p z"
+cargo run --example render -- --size 132x50 --keys "v text:stacks Enter / text:frames Enter p z"
 ```
 
 The README's screenshots are such frames printed with `--ansi` in kitty, JetBrains Mono at

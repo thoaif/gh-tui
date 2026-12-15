@@ -374,7 +374,7 @@ fn check_def(def: &Def, stored: &[StoredField], computed: &Computed) -> Result<(
             );
         }
     }
-    if def.layout == Layout::Stacks && filter.can_match(Kind::Issue) {
+    if def.layout == Layout::Stacks && (filter.can_match(Kind::Issue) || filter.only_units()) {
         bail!("layout = \"stacks\" draws only pull requests, so its filter needs is:pr.");
     }
     Ok(())
@@ -469,7 +469,23 @@ mod tests {
         let config = Config::default();
         check(&config).unwrap();
         let views = views(&config, "acme/rocket");
-        assert_eq!(names(&views), ["inbox", "list", "mine", "stacks", "issues"]);
+        assert_eq!(
+            names(&views),
+            [
+                "work",
+                "inbox",
+                "my_move",
+                "reviewing",
+                "mine",
+                "stacks",
+                "issues"
+            ]
+        );
+        let work = view(&views, "work");
+        assert_eq!(work.filter, "is:unit");
+        assert_eq!(work.tiles, ["stage"]);
+        assert_eq!(view(&views, "my_move").filter, "is:unit next:@me");
+        assert_eq!(view(&views, "reviewing").filter, "is:unit role:reviewer");
         let inbox = view(&views, "inbox");
         assert_eq!(inbox.badge.as_deref(), Some("is:unread"));
         let changed = Sort {
@@ -482,29 +498,23 @@ mod tests {
         assert_eq!(view(&views, "mine").tiles, ["status"]);
     }
 
-    /// The columns of today's tabs, in `columns()` of `src/ui/list.rs` and
-    /// `src/ui/issues.rs`: in the order they show, and the order they join while the title
-    /// keeps its room, which is the reverse of the order they drop.
+    /// The columns of the Issues tab as `columns()` of `src/ui/issues.rs` had them, and those
+    /// of the views of units: in the order they show, and the order they join while the
+    /// title keeps its room, which is the reverse of the order they drop.
     #[test]
-    fn list_and_issues_have_the_columns_of_todays_tabs() {
+    fn issues_and_the_views_of_units_have_their_columns() {
         let views = views(&Config::default(), "acme/rocket");
         let columns = |name: &str| -> Vec<(String, Option<usize>)> {
             let view = view(&views, name);
             let columns = view.columns.iter();
             columns.map(|c| (c.field.clone(), c.drop)).collect()
         };
-        let list = [
-            ("number", None),
-            ("plugin.*", None),
+        let units = [
+            ("refs", None),
             ("title", None),
-            ("status", None),
-            ("notes", Some(5)),
-            ("author", Some(3)),
-            ("base", Some(4)),
-            ("reviewed_by", Some(2)),
-            ("requested", Some(1)),
-            ("assignees", Some(0)),
-            ("updated", None),
+            ("stage", None),
+            ("next", Some(1)),
+            ("updated", Some(0)),
         ];
         let issues = [
             ("number", None),
@@ -521,7 +531,9 @@ mod tests {
         let owned = |columns: &[(&str, Option<usize>)]| -> Vec<(String, Option<usize>)> {
             columns.iter().map(|&(f, d)| (f.to_owned(), d)).collect()
         };
-        assert_eq!(columns("list"), owned(&list));
+        for name in ["work", "my_move", "reviewing"] {
+            assert_eq!(columns(name), owned(&units), "{name}");
+        }
         assert_eq!(columns("issues"), owned(&issues));
     }
 
@@ -565,12 +577,12 @@ mod tests {
     }
 
     #[test]
-    fn list_and_stacks_show_the_pull_requests_listed_today_and_issues_every_issue() {
+    fn stacks_shows_the_pull_requests_listed_today_issues_every_issue_and_work_neither() {
         let config = Config::default();
         let listed = listed(&config);
-        assert!(!listed.contains(&111), "#111 is a draft");
-        assert_eq!(shown(&config, "list"), listed);
+        assert!(!listed.contains(&117), "#117 is a draft");
         assert_eq!(shown(&config, "stacks"), listed);
+        assert_eq!(shown(&config, "work"), [0; 0], "units only");
         let now = "2026-12-08T09:00:00Z".parse().unwrap();
         let pages = include_str!("../tests/fixtures/issues.json");
         let issues = github::parse_issues("acme/rocket", pages, now).unwrap();
@@ -589,9 +601,8 @@ mod tests {
         );
         check(&config).unwrap();
         let listed = listed(&config);
-        assert!(listed.contains(&111), "#111 is a draft");
+        assert!(listed.contains(&117), "#117 is a draft");
         assert!(!listed.contains(&112), "#112 is into release/1.x");
-        assert_eq!(shown(&config, "list"), listed);
         assert_eq!(shown(&config, "stacks"), listed);
         let views = views(&config, "acme/rocket");
         assert_eq!(
@@ -603,8 +614,13 @@ mod tests {
             "is:issue",
             "no pull requests there"
         );
+        assert_eq!(
+            view(&views, "work").filter,
+            "is:unit",
+            "a unit keeps its drafts and pull requests into any branch"
+        );
         let other = super::views(&config, "acme/other");
-        assert_eq!(view(&other, "list").filter, "is:pr -is:draft");
+        assert_eq!(view(&other, "stacks").filter, "is:pr -is:draft");
     }
 
     #[test]
@@ -626,7 +642,15 @@ mod tests {
         let views = views(&config, "acme/rocket");
         assert_eq!(
             names(&views),
-            ["inbox", "list", "mine", "issues", "waiting"]
+            [
+                "work",
+                "inbox",
+                "my_move",
+                "reviewing",
+                "mine",
+                "issues",
+                "waiting"
+            ]
         );
         let mine = view(&views, "mine");
         assert_eq!(mine.filter, "author:@me", "as written: no -is:draft");
@@ -663,7 +687,17 @@ mod tests {
         check(&config).unwrap();
         assert_eq!(
             names(&views(&config, "acme/rocket")),
-            ["issues", "alpha", "inbox", "list", "mine", "stacks", "zeta"],
+            [
+                "issues",
+                "alpha",
+                "inbox",
+                "work",
+                "my_move",
+                "reviewing",
+                "mine",
+                "stacks",
+                "zeta"
+            ],
             "the rest as the defaults and the config write them"
         );
     }
@@ -686,11 +720,19 @@ mod tests {
         let rocket = views(&config, "acme/rocket");
         assert_eq!(
             names(&rocket),
-            ["list", "mine", "stacks", "issues", "release"]
+            [
+                "work",
+                "my_move",
+                "reviewing",
+                "mine",
+                "stacks",
+                "issues",
+                "release"
+            ]
         );
         assert_eq!(view(&rocket, "release").filter, "is:pr base:release/1.x");
         let other = super::views(&config, "acme/other");
-        assert_eq!(names(&other)[0], "inbox");
+        assert_eq!(names(&other)[1], "inbox");
         assert_eq!(view(&other, "release").filter, "is:pr base:main");
     }
 
@@ -750,17 +792,25 @@ mod tests {
             "in [view.x] / tiles: author is a people field. Tiles count the options of a \
              select field, or the yes of a yes/no one."
         );
+        let stacks = |filter: &str| {
+            error(&config(&format!(
+                "[view.x]\nfilter = \"{filter}\"\nlayout = \"stacks\""
+            )))
+        };
         assert_eq!(
-            error(&config(
-                "[view.x]\nfilter = \"label:bug\"\nlayout = \"stacks\""
-            )),
+            stacks("label:bug"),
             "in [view.x] / layout = \"stacks\" draws only pull requests, so its filter needs \
              is:pr."
         );
+        assert!(
+            stacks("is:unit").ends_with("needs is:pr."),
+            "{}",
+            stacks("is:unit")
+        );
         assert_eq!(
             error(&config("[views]\norder = [\"inbox\", \"lsit\"]")),
-            "[views] order names lsit, which is not a view. The views are inbox, list, mine, \
-             stacks, issues."
+            "[views] order names lsit, which is not a view. The views are work, inbox, \
+             my_move, reviewing, mine, stacks, issues."
         );
         let skip = config("[repo.\"acme/rocket\"]\nskip_bases = ['say\"hi']");
         assert!(
@@ -768,9 +818,17 @@ mod tests {
             "{}",
             error(&skip)
         );
-        let hidden = ["inbox", "list", "mine", "stacks", "issues"]
-            .map(|name| format!("[view.{name}]\nhidden = true\n"))
-            .concat();
+        let hidden = [
+            "work",
+            "inbox",
+            "my_move",
+            "reviewing",
+            "mine",
+            "stacks",
+            "issues",
+        ]
+        .map(|name| format!("[view.{name}]\nhidden = true\n"))
+        .concat();
         assert_eq!(
             error(&config(&hidden)),
             "Every view is hidden. Leave one, for gh-tui to open on."

@@ -1,6 +1,13 @@
 # Changes you might make to the defaults, for ~/.config/gh-tui/config.toml. A test loads
 # this file, so every example here works as written.
 
+# Units I implement, as Reviewing shows the ones I review.
+[view.doing]
+filter = "is:unit role:implementer"
+columns = ["refs", "title", "stage", "next", "updated"]
+drop = ["updated", "next"]
+tiles = "stage"
+
 # A view of your own: the pull requests waiting for your review, the oldest first. Its tab
 # says how many of them changed since you read them.
 [view.waiting]
@@ -82,6 +89,10 @@ hidden = true
 filter = "is:pr base:release/1.x"
 columns = ["number", "title", "status", "author", "updated"]
 
+# Keep merged work for a week.
+[units]
+keep_done = "7d"
+
 # The order of the tabs. Views left out come after.
 [views]
-order = ["inbox", "waiting", "mine", "list"]
+order = ["work", "inbox", "my_move", "doing", "reviewing", "waiting", "mine"]

@@ -643,6 +643,13 @@ impl Query {
         self.root.kind_decides(kind) == Some(true)
     }
 
+    /// The query passes no pull request or issue, but can pass a unit, as `is:unit` does.
+    /// A view lists units only then: one that says nothing of the kind lists pull requests
+    /// and issues.
+    pub fn only_units(&self) -> bool {
+        self.can_match(Kind::Unit) && !self.can_match(Kind::Pr) && !self.can_match(Kind::Issue)
+    }
+
     pub fn names_me(&self) -> bool {
         self.root.names_me()
     }

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use gh_tui::config::Config;
@@ -8,7 +9,7 @@ use gh_tui::model::{Issues, Snapshot};
 use gh_tui::records::Records;
 use gh_tui::rules::{self, IssueRow, Row};
 use gh_tui::ui::App;
-use gh_tui::views;
+use gh_tui::{units, views};
 use jiff::Timestamp;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -26,6 +27,21 @@ fn issues() -> Issues {
     github::parse_issues("acme/rocket", include_str!("fixtures/issues.json"), now()).unwrap()
 }
 
+/// The default views, and after them the List tab that Work took the place of, as a view of
+/// the config: a table of the pull requests that are not drafts.
+fn config() -> Config {
+    toml::from_str(
+        r#"
+        [view.list]
+        filter = "is:pr -is:draft"
+        columns = ["number", "title", "status", "updated"]
+        sort = "number"
+        tiles = "status"
+        "#,
+    )
+    .unwrap()
+}
+
 struct Screen {
     app: App,
     terminal: Terminal<TestBackend>,
@@ -38,8 +54,7 @@ impl Screen {
         let records =
             std::env::temp_dir().join(format!("gh-tui-filter-{name}-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&records);
-        let config = Config::default();
-        let mut app = App::new("acme/rocket".to_owned(), &config, records.clone()).unwrap();
+        let mut app = App::new("acme/rocket".to_owned(), &config(), records.clone()).unwrap();
         app.set_headless(now());
         app.load(pulls());
         app.load_issues(issues());
@@ -105,6 +120,21 @@ impl Screen {
             })
             .collect()
     }
+
+    /// The keys of the units a table of units shows: each row's first number.
+    fn units(&self) -> Vec<u64> {
+        let buffer = self.terminal.backend().buffer();
+        (0..buffer.area.height)
+            .filter_map(|y| {
+                let line: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                let row = line.strip_prefix('│')?;
+                let first = row.split_whitespace().find(|word| word.starts_with('#'))?;
+                first.trim_start_matches('#').parse().ok()
+            })
+            .collect()
+    }
 }
 
 impl Drop for Screen {
@@ -147,8 +177,37 @@ fn listed_by(
 }
 
 fn view(name: &str) -> views::View {
-    let views = views::views(&Config::default(), "acme/rocket");
+    let views = views::views(&config(), "acme/rocket");
     views.into_iter().find(|view| view.name == name).unwrap()
+}
+
+/// The units `gh-tui list --view` prints from the fixtures for the view's `query`, with no
+/// pull request merged lately.
+fn listed_units(query: &str, records: &Records, snapshot: &Snapshot) -> Vec<u64> {
+    let read = issues();
+    let grouped = units::units(
+        &snapshot.prs,
+        &read.issues,
+        &[],
+        &BTreeMap::new(),
+        &[],
+        false,
+    );
+    let prs = units::rows(snapshot, &Config::default().rules("acme/rocket"));
+    let issues = rules::issue_rows(&read, now(), 30);
+    let registry = Registry::new([]);
+    let query = Query::new(query, &registry).unwrap_or_else(|e| panic!("{e}"));
+    let cx = Context {
+        viewer: &snapshot.viewer,
+        now: now(),
+        records,
+        marks: Vec::new(),
+    };
+    let parts = units::parts(&grouped, &prs, &issues, &[]);
+    let passing = parts
+        .iter()
+        .filter(|unit| query.matches(Item::Unit(unit), &cx));
+    passing.map(|unit| unit.unit.key()).collect()
 }
 
 fn targets() -> Vec<String> {
@@ -324,11 +383,18 @@ fn every_default_table_view_lists_what_list_view_prints() {
     }
     screen.read(changed.clone());
     let records = Records::load(&screen.records).unwrap();
-    for name in ["inbox", "list", "mine", "issues"] {
+    for name in ["inbox", "mine", "issues", "list"] {
         screen.open(name);
         let view = view(name);
         let expected = listed_by(&view.filter, view.sort.as_ref(), &records, &changed);
         assert!(!expected.is_empty(), "{name}");
         assert_eq!(screen.rows(), expected, "{name}");
+    }
+    for name in ["work", "my move", "reviewing"] {
+        screen.open(name);
+        let view = view(&name.replace(' ', "_"));
+        let expected = listed_units(&view.filter, &records, &changed);
+        assert!(!expected.is_empty(), "{name}");
+        assert_eq!(screen.units(), expected, "{name}");
     }
 }

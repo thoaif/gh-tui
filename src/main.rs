@@ -57,7 +57,7 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["json", "issues", "unread", "view"])]
         units: bool,
         /// Only those the view NAME shows, in its order. With --filter, those that pass
-        /// both.
+        /// both. A view of units, such as work, lists units as --units does.
         #[arg(long, value_name = "NAME")]
         view: Option<String>,
     },
@@ -383,7 +383,11 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
         .map(|name| find_view(config, repo, name))
         .transpose()?;
     let query = query(view.as_ref(), listed.filter, &registry)?;
-    if listed.units {
+    let only_units = query.as_ref().is_some_and(Query::only_units);
+    if listed.units || only_units {
+        if listed.json || listed.issues || listed.unread {
+            bail!("units have no --json, --issues or --unread yet: list them without");
+        }
         return list_units(repo, config, query.as_ref());
     }
     let Reads {
@@ -1102,8 +1106,14 @@ mod tests {
         let error = find_view(&config, "acme/rocket", "mien").unwrap_err();
         assert_eq!(
             error.to_string(),
-            "mien is not a view. The views are inbox, list, mine, stacks, issues."
+            "mien is not a view. The views are work, inbox, my_move, reviewing, mine, stacks, \
+             issues."
         );
+        let work = find_view(&config, "acme/rocket", "work").unwrap();
+        let units = query(Some(&work), Some("role:reviewer"), &registry)
+            .unwrap()
+            .unwrap();
+        assert!(units.only_units(), "listed as list --units does");
         let both = query(Some(&mine), Some("is:pr"), &registry)
             .unwrap()
             .unwrap();

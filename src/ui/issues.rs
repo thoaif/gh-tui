@@ -1,13 +1,10 @@
-//! The details of the selected issue.
+//! The section of the details that shows an issue, alone or as a part of a unit of work.
 
-use ratatui::Frame;
-use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::detail::PanelAction;
 use super::text::{fit, wrap};
-use super::{Action, App, ago, theme};
+use super::{App, ago, theme};
 use crate::fields::Item;
 use crate::rules::IssueRow;
 
@@ -18,7 +15,7 @@ const LATEST_ROWS: usize = 6;
 
 impl App {
     /// The color of a login: lavender for the viewer.
-    fn login_color(&self, login: &str) -> ratatui::style::Color {
+    pub(super) fn login_color(&self, login: &str) -> ratatui::style::Color {
         if login == self.viewer {
             self.palette.lavender
         } else {
@@ -26,32 +23,9 @@ impl App {
         }
     }
 
-    /// Draws the details of the selected issue. `over` is true when they cover the list
-    /// on a narrow screen.
-    pub(super) fn issue_detail(&mut self, frame: &mut Frame, area: Rect, over: bool) {
-        let Some(row) = self.selected_issue_row().cloned() else {
-            return;
-        };
-        let edit = if self.records.records.contains_key(&row.issue.number) {
-            "edit note"
-        } else {
-            "write note"
-        };
-        let mut actions: Vec<PanelAction> = vec![
-            ("p".into(), "preview".into(), Action::Preview),
-            ("n".into(), edit.into(), Action::Note),
-        ];
-        if !row.issue.fixes.is_empty() {
-            actions.push(("f".into(), "fix".into(), Action::GoToFix));
-        }
-        actions.push(("o".into(), "open".into(), Action::Open));
-        actions.push(("a".into(), "assign".into(), Action::Assign));
-        self.detail_panel(frame, area, over, actions, |app, width| {
-            app.issue_detail_lines(&row, width)
-        });
-    }
-
-    fn issue_detail_lines(&self, row: &IssueRow, width: usize) -> Vec<Line<'static>> {
+    /// The section of an issue: its title, status and the rule behind it, the pull requests
+    /// that fix it, its facts, its latest comment and your note.
+    pub(super) fn issue_section(&self, row: &IssueRow, width: usize) -> Vec<Line<'static>> {
         let p = self.palette;
         let issue = &row.issue;
         let now = self.now();

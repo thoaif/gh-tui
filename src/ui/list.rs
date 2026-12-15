@@ -1,5 +1,5 @@
-//! A view's table: the pull requests and issues that pass its filter and the conditions on
-//! top, in its columns.
+//! A view's table: the pull requests and issues, or the units of work, that pass its filter
+//! and the conditions on top, in its columns.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -13,9 +13,11 @@ impl App {
     pub(super) fn table_view(&mut self, frame: &mut Frame, area: Rect, focus: bool) {
         let p = self.palette;
         let tab = self.here();
-        let visible = self.passing(self.tab, true);
-        let in_scope = self.passing(self.tab, false).len();
+        let parts = self.parts();
+        let visible = self.passing(self.tab, true, &parts);
+        let in_scope = self.passing(self.tab, false, &parts).len();
         let (title, one, open) = match (tab.prs, tab.issues) {
+            _ if tab.units => ("Units of work", "unit", "units of work"),
             (true, false) => ("Pull requests", "pull request", "open pull requests"),
             (false, true) => ("Issues", "issue", "open issues"),
             _ => (
@@ -40,7 +42,7 @@ impl App {
             frame.render_widget(block, area);
             let message = if !tab.temps.is_empty() {
                 format!("No {one} matches. Esc clears the filters.")
-            } else if self.items_of(tab).is_empty() {
+            } else if self.items_of(tab, &parts).is_empty() {
                 format!("No {open}.")
             } else {
                 format!("No {one} passes this view's filter.")

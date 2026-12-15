@@ -647,18 +647,27 @@ fn signals() -> Vec<Field> {
 }
 
 fn on_units() -> Vec<Field> {
-    vec![field(
-        "role",
-        "Role",
-        Type::Tags,
-        Some(Kind::Unit),
-        |item, cx| {
+    vec![
+        field("role", "Role", Type::Tags, Some(Kind::Unit), |item, cx| {
             let Item::Unit(unit) = item else {
                 return None;
             };
             Some(Value::Tags(roles(unit, cx.viewer)))
-        },
-    )]
+        }),
+        // The numbers of its parts, which the Issue ← PR column of Work draws.
+        field(
+            "refs",
+            "Issue ← PR",
+            Type::Refs,
+            Some(Kind::Unit),
+            |item, _| {
+                let Item::Unit(unit) = item else {
+                    return None;
+                };
+                Some(Value::Refs(unit.unit.numbers().collect()))
+            },
+        ),
+    ]
 }
 
 fn roles(unit: &Parts, viewer: &str) -> Vec<String> {
