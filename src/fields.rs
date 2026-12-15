@@ -12,12 +12,14 @@ use jiff::Timestamp;
 use crate::computed;
 use crate::model::{Checks, Decision, MergedPr, ReviewState};
 use crate::plugins::Shown;
-use crate::records::{Records, Standing};
+use crate::records::{self, Records, Standing};
 use crate::rules::{ChangesAsked, IssueRow, IssueStatus, Row, Status};
 use crate::stored::{self, StoredField};
 use crate::units::Parts;
 
 const PLUGIN: &str = "plugin.";
+
+const MANUAL: &str = "manual";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -96,6 +98,16 @@ impl<'a> Item<'a> {
             Part::Issue => unit.issues.iter().map(|row| Self::Issue(row)).collect(),
             Part::Pr => unit.prs.iter().map(|row| Self::Pr(row)).collect(),
             Part::Merged => unit.merged.iter().map(|pr| Self::Merged(pr)).collect(),
+        }
+    }
+
+    /// The basis of an open pull request or issue as it is now, which a value kept on it was
+    /// set against. `None` for a unit or a merged pull request.
+    pub fn basis(self) -> Option<String> {
+        match self {
+            Self::Pr(row) => Some(records::basis(&row.pr)),
+            Self::Issue(row) => Some(records::issue_basis(&row.issue)),
+            Self::Unit(_) | Self::Merged(_) => None,
         }
     }
 }
@@ -202,6 +214,8 @@ enum Source {
     Mark(String),
     Stored,
     Computed(Arc<computed::Field>),
+    /// The fields worked out by rules that take a value set by hand.
+    Manual(Vec<Arc<computed::Field>>),
 }
 
 impl Field {
@@ -212,7 +226,8 @@ impl Field {
             Source::Builtin(get) => get(item, cx),
             Source::Mark(plugin) => mark(plugin, item, cx),
             Source::Stored => self.stored(item, cx),
-            Source::Computed(field) => Some(Value::Select(field.value(item, cx)?.to_owned())),
+            Source::Computed(field) => field.read(item, cx),
+            Source::Manual(fields) => manual(fields, item, cx),
         }?;
         (!value.is_empty()).then_some(value)
     }
@@ -220,7 +235,7 @@ impl Field {
     pub fn plugin(&self) -> Option<&str> {
         match &self.source {
             Source::Mark(plugin) => Some(plugin),
-            Source::Builtin(_) | Source::Stored | Source::Computed(_) => None,
+            Source::Builtin(_) | Source::Stored | Source::Computed(_) | Source::Manual(_) => None,
         }
     }
 
@@ -233,6 +248,9 @@ impl Field {
             return None;
         }
         let kept = cx.records.field(own(item)?, &self.key)?;
+        if stored::ended(kept, item, cx.now, None) {
+            return None;
+        }
         stored::value(&self.ty, &kept.v)
     }
 
@@ -262,6 +280,7 @@ impl Registry {
         let mut fields = builtin();
         fields.extend(signals());
         fields.extend(on_units());
+        fields.push(by_hand());
         fields.extend(plugins.into_iter().map(|(name, heading)| Field {
             key: format!("{PLUGIN}{name}"),
             aliases: &[],
@@ -290,12 +309,21 @@ impl Registry {
         computed: impl IntoIterator<Item = &'c Arc<computed::Field>>,
     ) -> Self {
         for field in computed {
+            if field.manual.is_some()
+                && let Some(Source::Manual(fields)) = self
+                    .fields
+                    .iter_mut()
+                    .find(|field| field.key == MANUAL)
+                    .map(|field| &mut field.source)
+            {
+                fields.push(Arc::clone(field));
+            }
             if self.get(&field.key).is_none() {
                 self.fields.push(Field {
                     key: field.key.clone(),
                     aliases: &[],
                     name: field.name.clone(),
-                    ty: Type::Select(field.choices.clone()),
+                    ty: field.ty(),
                     only: field.only,
                     source: Source::Computed(Arc::clone(field)),
                 });
@@ -605,6 +633,38 @@ fn roles(unit: &Parts, viewer: &str) -> Vec<String> {
     .filter(|(is, _)| *is)
     .map(|(_, role)| role.to_owned())
     .collect()
+}
+
+/// `manual`: whether a value set by hand is in force on one of an item's fields worked out by
+/// rules, or has ended. [`Registry::with_computed`] gives it the fields that take one.
+fn by_hand() -> Field {
+    Field {
+        key: MANUAL.to_owned(),
+        aliases: &[],
+        name: "By hand".to_owned(),
+        ty: Type::Select(
+            [("yes", "yes"), ("stale", "stale")]
+                .into_iter()
+                .map(choice)
+                .collect(),
+        ),
+        only: None,
+        source: Source::Manual(Vec::new()),
+    }
+}
+
+/// `yes` when a value set by hand on one of `fields` is in force on `item`, or else `stale`
+/// when one has ended.
+fn manual(fields: &[Arc<computed::Field>], item: Item, cx: &Context) -> Option<Value> {
+    let mut stale = false;
+    for hand in fields.iter().filter_map(|field| field.hand(item, cx)) {
+        match hand.state {
+            computed::HandState::Live => return Some(Value::Select("yes".to_owned())),
+            computed::HandState::Ended => stale = true,
+            computed::HandState::Retired => {}
+        }
+    }
+    stale.then(|| Value::Select("stale".to_owned()))
 }
 
 fn standing<'c>(item: Item, cx: &Context<'c>) -> Option<Standing<'c>> {
@@ -1131,8 +1191,10 @@ mod tests {
             by: "me".into(),
             at: at(4),
             basis: String::new(),
-            until: "change".into(),
+            until: "never".into(),
             why: None,
+            rules_said: None,
+            seen: BTreeMap::new(),
         };
         let mut records = Records::default();
         records.set_field(7, "addressed", Some(kept("partly".into())));
@@ -1161,6 +1223,69 @@ mod tests {
             keys.ends_with(&["plugin.ci", "addressed", "effort", "started"]),
             "after the plugins' fields, with the one gh-tui ships: {keys:?}"
         );
+    }
+
+    #[test]
+    fn a_value_of_your_own_ends_when_its_until_passes() {
+        use crate::config::Config;
+        use crate::model::{Comment, IssueComment};
+        use crate::records::FieldValue;
+        let config: Config = toml::from_str("[field.area]\noptions = [\"ui\", \"core\"]").unwrap();
+        let stored = stored::fields(&config, "acme/rocket").unwrap();
+        let registry = Registry::new([]).with_stored(&stored);
+        let area = registry.get("area").unwrap();
+        let (row, issue) = (pr_row(), issue_row());
+        let mut commented = row.clone();
+        commented.pr.comments.push(Comment {
+            author: "bob".into(),
+            is_bot: false,
+            at: at(5),
+        });
+        let mut pushed = row.clone();
+        pushed.pr.head_oid = "fedcba9876543210".into();
+        let mut answered = issue.clone();
+        answered.issue.comments.push(IssueComment {
+            author: "bob".into(),
+            on_team: true,
+            is_bot: false,
+            at: at(5),
+        });
+        let cases = [
+            ("change", Item::Pr(&row), at(10), true),
+            ("change", Item::Pr(&commented), at(10), false),
+            ("push", Item::Pr(&commented), at(10), true),
+            ("push", Item::Pr(&pushed), at(10), false),
+            ("change", Item::Issue(&issue), at(10), true),
+            ("change", Item::Issue(&answered), at(10), false),
+            ("2026-12-12", Item::Pr(&pushed), at(10), true),
+            ("2026-12-12", Item::Pr(&row), at(14), false),
+            ("never", Item::Pr(&pushed), at(14), true),
+        ];
+        for (until, item, now, reads) in cases {
+            let basis = match item {
+                Item::Issue(_) => issue_basis(&issue.issue),
+                _ => basis(&row.pr),
+            };
+            let value = FieldValue {
+                v: "ui".into(),
+                by: "me".into(),
+                at: at(4),
+                basis,
+                until: until.into(),
+                why: None,
+                rules_said: None,
+                seen: BTreeMap::new(),
+            };
+            let mut records = Records::default();
+            records.set_field(item.number(), "area", Some(value));
+            let marks = BTreeMap::new();
+            let cx = Context {
+                now,
+                ..context(&records, &marks)
+            };
+            let case = format!("until {until} on #{} at {now}", item.number());
+            assert_eq!(area.value(item, &cx).is_some(), reads, "{case}");
+        }
     }
 
     #[test]

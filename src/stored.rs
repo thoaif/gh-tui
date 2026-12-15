@@ -12,16 +12,15 @@ use std::str::FromStr;
 use anyhow::{Result, anyhow, bail};
 use jiff::Timestamp;
 use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use crate::computed::{self, Extra, Rule};
+use crate::computed::{self, Computed, Extra, Step};
 use crate::config::Config;
-use crate::fields::{Choice, Kind, Registry, Type, Value};
+use crate::fields::{Choice, Item, Kind, Registry, Type, Value};
 use crate::records::{FieldValue, is_issue_basis};
-
-const COMPUTED: [&str; 1] = ["status"];
 
 const RESERVED: [&str; 4] = ["pr", "issue", "merged", "all"];
 
@@ -38,8 +37,18 @@ pub struct FieldConfig {
     pub min: Option<i64>,
     pub max: Option<i64>,
     pub until: Option<Until>,
-    pub rules: Option<Vec<Rule>>,
+    /// A field worked out by rules takes a value set by hand over them.
+    pub manual: Option<ManualConfig>,
+    pub rules: Option<Vec<Step>>,
     pub extra: Vec<Extra>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ManualConfig {
+    /// How long a value set by hand lasts, unless `gh-tui set --until` says otherwise. The
+    /// default is `change`.
+    pub until: Option<Until>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -47,6 +56,7 @@ pub struct FieldConfig {
 pub enum On {
     Pr,
     Issue,
+    Unit,
 }
 
 impl On {
@@ -54,6 +64,7 @@ impl On {
         match self {
             Self::Pr => Kind::Pr,
             Self::Issue => Kind::Issue,
+            Self::Unit => Kind::Unit,
         }
     }
 }
@@ -111,6 +122,8 @@ pub struct StoredField {
     /// The kind of item it is on, or `None` for pull requests and issues.
     pub only: Option<Kind>,
     pub until: Until,
+    /// Worked out by rules, and set by hand over them.
+    pub by_hand: bool,
 }
 
 impl<'de> Deserialize<'de> for OptionConfig {
@@ -206,9 +219,9 @@ impl fmt::Display for Until {
 }
 
 impl Until {
-    fn check(self, on: Option<Kind>) -> Result<(), String> {
+    pub(crate) fn check(self, on: Option<Kind>, by_hand: bool) -> Result<(), String> {
         match self {
-            Self::Rules => Err("`rules` needs a field worked out by rules".to_owned()),
+            Self::Rules if !by_hand => Err("`rules` needs a field worked out by rules".to_owned()),
             Self::Push if on != Some(Kind::Pr) => {
                 Err("an issue has no commits, so `push` cannot end a value on one".to_owned())
             }
@@ -242,6 +255,9 @@ impl FieldConfig {
         if (self.min.is_some() || self.max.is_some()) && ty != TypeName::Scale {
             return Err("only a scale has `min` and `max`".to_owned());
         }
+        if self.manual.is_some() {
+            return Err("`manual` is for a field worked out by rules".to_owned());
+        }
         let ty = match ty {
             TypeName::Select if options.is_empty() => {
                 return Err("a select field needs `options`".to_owned());
@@ -263,8 +279,16 @@ impl FieldConfig {
             }
         };
         let only = self.on.map(On::kind);
+        if only == Some(Kind::Unit) {
+            return Err(
+                "a unit keeps no values of its own: put the field on its issue or pull request"
+                    .to_owned(),
+            );
+        }
         let until = self.until.unwrap_or(Until::Change);
-        until.check(only).map_err(|e| format!("`until`: {e}"))?;
+        until
+            .check(only, false)
+            .map_err(|e| format!("`until`: {e}"))?;
         Ok(StoredField {
             key: key.to_owned(),
             name: self.name.clone().unwrap_or_else(|| words(key, true)),
@@ -273,6 +297,7 @@ impl FieldConfig {
             options,
             only,
             until,
+            by_hand: false,
         })
     }
 }
@@ -506,25 +531,53 @@ pub struct Setting<'a> {
     pub at: Timestamp,
 }
 
+/// The key and the value of `KEY=VALUE`, as `gh-tui set` takes them. The value is empty
+/// to clear one.
+pub fn split(assignment: &str) -> Result<(&str, &str)> {
+    let Some((key, text)) = assignment.split_once('=') else {
+        bail!("`{assignment}` is not KEY=VALUE: give a value, or KEY= to clear one");
+    };
+    Ok((key.trim(), text.trim()))
+}
+
+/// The field `key` names among those you can set: `fields`, the fields of your own in the
+/// repository, and the fields of `computed` that take a value set by hand.
+pub fn settable(fields: &[StoredField], computed: &Computed, key: &str) -> Result<StoredField> {
+    let by_hand = computed.fields().iter().filter_map(|field| by_hand(field));
+    let mut all = fields.iter().cloned().chain(by_hand);
+    let found = all.find(|field| field.key.eq_ignore_ascii_case(key));
+    found.ok_or_else(|| anyhow!("{}", unknown(fields, computed, key)))
+}
+
+/// A field worked out by rules, as a field you set, when it takes a value set by hand.
+fn by_hand(field: &computed::Field) -> Option<StoredField> {
+    let manual = field.manual.as_ref()?;
+    Some(StoredField {
+        key: field.key.clone(),
+        name: field.name.clone(),
+        description: None,
+        ty: Type::Select(field.choices.clone()),
+        options: field.choices.clone(),
+        only: field.only,
+        until: manual.until,
+        by_hand: true,
+    })
+}
+
 /// What `gh-tui set` keeps on item `number`: the key of the field, and its value, or `None`
-/// to clear it. `fields` are the fields of your own in the repository.
+/// to clear it. `fields` are the fields of your own in the repository, and `computed` its
+/// fields worked out by rules. A value set by hand on one of those also needs what the
+/// rules say: see [`computed::Field::set_by_hand`].
 pub fn assign(
     fields: &[StoredField],
+    computed: &Computed,
     number: u64,
     setting: Setting,
 ) -> Result<(String, Option<FieldValue>)> {
-    let Some((key, text)) = setting.assignment.split_once('=') else {
-        bail!(
-            "`{}` is not KEY=VALUE: give a value, or KEY= to clear one",
-            setting.assignment
-        );
-    };
-    let key = key.trim();
-    let Some(field) = fields.iter().find(|f| f.key.eq_ignore_ascii_case(key)) else {
-        bail!("{}", unknown(fields, key));
-    };
-    if text.trim().is_empty() {
-        return Ok((field.key.clone(), None));
+    let (key, text) = split(setting.assignment)?;
+    let field = settable(fields, computed, key)?;
+    if text.is_empty() {
+        return Ok((field.key, None));
     }
     let v = field.parse(text).map_err(|e| anyhow!(e))?;
     let Some(basis) = setting.basis else {
@@ -553,7 +606,7 @@ pub fn assign(
         None => field.until,
     };
     until
-        .check(Some(kind))
+        .check(Some(kind), field.by_hand)
         .map_err(|e| anyhow!("--until: {e}"))?;
     let value = FieldValue {
         v,
@@ -562,13 +615,18 @@ pub fn assign(
         basis,
         until: until.to_string(),
         why: setting.why.filter(|why| !why.trim().is_empty()),
+        rules_said: None,
+        seen: BTreeMap::new(),
     };
-    Ok((field.key.clone(), Some(value)))
+    Ok((field.key, Some(value)))
 }
 
-fn unknown(fields: &[StoredField], key: &str) -> String {
-    let why = if COMPUTED.iter().any(|c| c.eq_ignore_ascii_case(key)) {
-        format!("`{key}` is worked out by rules, and gh-tui cannot set it by hand yet")
+fn unknown(fields: &[StoredField], computed: &Computed, key: &str) -> String {
+    let why = if let Some(field) = computed.get(key) {
+        format!(
+            "`{}` is worked out by rules, and has no `manual` setting to set it by hand",
+            field.key
+        )
     } else if let Some(field) = Registry::new([]).get(key) {
         format!(
             "`{}` comes from GitHub, or is worked out from it, so it cannot be set",
@@ -577,16 +635,33 @@ fn unknown(fields: &[StoredField], key: &str) -> String {
     } else {
         format!("there is no field `{key}`")
     };
-    if fields.is_empty() {
-        return format!(
-            "{why}. The config defines no field to set: see [field.KEY] in docs/fields.md"
-        );
-    }
+    let by_hand = computed.fields().iter().filter_map(|field| by_hand(field));
     let list: Vec<String> = fields
         .iter()
+        .cloned()
+        .chain(by_hand)
         .map(|field| format!("  {}", field.summary()))
         .collect();
     format!("{why}. The fields you can set:\n{}", list.join("\n"))
+}
+
+/// Whether `kept`, a value kept on `item`, has ended because its `until` has passed. `rules`
+/// is what the rules give the item now, which ends a value set by hand with
+/// `until = "rules"` when it differs from what they gave then. On an item gh-tui knows no
+/// basis of, a merged pull request, `change` and `push` cannot tell, and the value lasts.
+pub fn ended(kept: &FieldValue, item: Item, now: Timestamp, rules: Option<&str>) -> bool {
+    fn commit(basis: &str) -> &str {
+        basis.split_once('.').map_or(basis, |(commit, _)| commit)
+    }
+    match kept.until.parse().unwrap_or(Until::Change) {
+        Until::Never => false,
+        Until::Date(date) => now.to_zoned(TimeZone::system()).date() > date,
+        Until::Change => item.basis().is_some_and(|basis| basis != kept.basis),
+        Until::Push => item
+            .basis()
+            .is_some_and(|basis| commit(&basis) != commit(&kept.basis)),
+        Until::Rules => rules != kept.rules_said.as_deref(),
+    }
 }
 
 #[cfg(test)]
@@ -657,7 +732,9 @@ mod tests {
     }
 
     fn error(fields: &[StoredField], number: u64, setting: Setting) -> String {
-        assign(fields, number, setting).unwrap_err().to_string()
+        assign(fields, &Computed::default(), number, setting)
+            .unwrap_err()
+            .to_string()
     }
 
     #[test]
@@ -798,11 +875,11 @@ mod tests {
             ),
             (
                 "[field.x]\ntype = \"text\"\non = \"unit\"",
-                "unknown variant `unit`",
+                "a unit keeps no values of its own",
             ),
             (
                 "[field.x]\ntype = \"text\"\nrules = []",
-                "`type` is for a field you set, and rules work out this one",
+                "rules give one of the field's `options`, or people with `type = \"people\"`",
             ),
             (
                 "[field.x]\nrules = [{ when = \"is:pr\" }]",
@@ -829,7 +906,7 @@ mod tests {
         let fields = fields("other/repo");
         let mut setting = setting("addressed=Partly");
         setting.why = Some("The deadline point has no reply".into());
-        let (key, value) = assign(&fields, 114, setting).unwrap();
+        let (key, value) = assign(&fields, &Computed::default(), 114, setting).unwrap();
         let value = value.unwrap();
         assert_eq!((key.as_str(), &value.v), ("addressed", &"partly".into()));
         assert_eq!(
@@ -845,14 +922,14 @@ mod tests {
 
         let mut setting = on_issue("started=yes");
         setting.why = Some(" ".into());
-        let (_, value) = assign(&fields, 81, setting).unwrap();
+        let (_, value) = assign(&fields, &Computed::default(), 81, setting).unwrap();
         let value = value.unwrap();
         assert_eq!((value.v, value.until.as_str()), (true.into(), "never"));
         assert_eq!(value.why, None, "no reason given");
 
         let mut setting = on_issue("effort=3");
         setting.until = Some("2027-01-15");
-        let (_, value) = assign(&fields, 81, setting).unwrap();
+        let (_, value) = assign(&fields, &Computed::default(), 81, setting).unwrap();
         assert_eq!(value.unwrap().until, "2027-01-15", "as given");
     }
 
@@ -872,7 +949,8 @@ mod tests {
         let mut fields = super::fields(&config, "a/b").unwrap();
         fields.extend(self::fields("a/b"));
         let v = |assignment: &str| {
-            let (_, value) = assign(&fields, 81, on_issue(assignment)).unwrap();
+            let (_, value) =
+                assign(&fields, &Computed::default(), 81, on_issue(assignment)).unwrap();
             value.unwrap().v
         };
         assert_eq!(v("points=-3"), json!(-3));
@@ -906,7 +984,7 @@ mod tests {
             basis: None,
             ..setting("addressed=")
         };
-        let (key, value) = assign(&fields, 114, setting).unwrap();
+        let (key, value) = assign(&fields, &Computed::default(), 114, setting).unwrap();
         assert_eq!((key.as_str(), value), ("addressed", None));
     }
 
@@ -917,16 +995,20 @@ mod tests {
             addressed (yes, partly, no), on pull requests\n  \
             area (tags: ui, cli, release_notes), on pull requests and issues\n  \
             effort (1 to 5), on issues\n  \
-            started (yes or no), on issues";
+            started (yes or no), on issues\n  \
+            status (not_reviewed, review_requested, changes_requested, author_responded, \
+            reviewed, new, assigned, answered, needs_reply, fix_open), on pull requests and \
+            issues";
         let wrong = |assignment: &str| error(&fields, 114, setting(assignment));
         assert_eq!(
             wrong("adressed=yes"),
             format!("there is no field `adressed`. {list}")
         );
         assert_eq!(
-            wrong("status=reviewed"),
+            wrong("stage=done"),
             format!(
-                "`status` is worked out by rules, and gh-tui cannot set it by hand yet. {list}"
+                "`stage` is worked out by rules, and has no `manual` setting to set it by hand. \
+                 {list}"
             )
         );
         assert!(wrong("Label=bug").starts_with("`labels` comes from GitHub"));
@@ -938,10 +1020,10 @@ mod tests {
             wrong("addressed"),
             "`addressed` is not KEY=VALUE: give a value, or KEY= to clear one"
         );
-        assert_eq!(
-            error(&[], 114, setting("effort=3")),
-            "there is no field `effort`. The config defines no field to set: see [field.KEY] \
-             in docs/fields.md"
+        assert!(
+            error(&[], 114, setting("effort=3"))
+                .starts_with("there is no field `effort`. The fields you can set:\n  status ("),
+            "status, set by hand"
         );
     }
 
@@ -987,6 +1069,7 @@ mod tests {
         );
         let (_, value) = assign(
             &fields,
+            &Computed::default(),
             114,
             Setting {
                 until: Some("push"),

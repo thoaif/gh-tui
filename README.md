@@ -120,6 +120,11 @@ them or replace them: see
 `gh-tui explain NUMBER` prints each rule in order, whether it matches, and the condition
 that fails.
 
+When the rules get a status wrong, set it by hand: `gh-tui set 105 status=reviewed`. It
+wins over the rules until the item changes, or as `--until` says, and `gh-tui explain`
+shows it. The table and the details do not show it yet. See
+[Values set by hand](docs/fields.md#values-set-by-hand).
+
 ## Preview
 
 `p` on an issue opens it at full height: its text, then every comment, as rendered Markdown,
@@ -219,8 +224,10 @@ gh-tui set 114 addressed=
 `KEY=` clears the value. A value that is not one of the field's options is an error that
 lists them, and a key that names no field of yours lists the fields you can set. `--until`
 says how long the value lasts: `change` (the default), `push`, `never` or a date such as
-`2027-01-15`. It is kept with the value, and nothing ends a value yet. `set` does not use the
-network.
+`2027-01-15`. Once it has passed, the value reads as no value and stays in the file. `set`
+does not use the network for a field of your own. `--filter QUERY` in place of the number
+sets or clears the value on each item that `gh-tui list --filter QUERY` lists, which it reads
+from GitHub.
 
 gh-tui ships one such field, `started`: a yes/no on issues, for work that has started,
 which lasts until you clear it. A `[field.started]` of yours replaces it.
@@ -312,7 +319,8 @@ In a stack of pull requests, often only one of them says `Closes`. With
 `join_stacks = true` in `[units]`, the rest of the stack joins that one's unit. A stack
 that closes issues of more than one unit stays as it is.
 
-`gh-tui list --units` prints each unit with its parts, and `--filter` picks units:
+`gh-tui list --units` prints each unit with its stage, whose move it is and its parts, and
+`--filter` picks units:
 
 ```
 gh-tui list --units
@@ -343,6 +351,12 @@ parts, and `role` what you do in it:
 | `implementer` | Assigned to one of its issues, or the author of one of its pull requests |
 | `reviewer` | Asked for a review on one of its pull requests, or with a review there that stands |
 | `reporter` | The author of one of its issues |
+
+`stage` says where a unit is in the workflow: `new`, `assigned`, `started`, `pr_open`,
+`reviewed`, `approved` or `done`. `next` says whose move it is: those asked to review, the
+author, or whoever asked for changes. Rules in [`src/defaults.toml`](src/defaults.toml) work
+both out: see [Stage and next](docs/fields.md#stage-and-next). `next:@me` lists the units
+where the move is yours.
 
 Mark that work on an issue has started with `gh-tui set 81 started=yes --basis TOKEN`, and
 find it with `issue.started:yes`. `started` ships with gh-tui as a field of your own on

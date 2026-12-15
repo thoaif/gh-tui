@@ -7,7 +7,7 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use gh_tui::config::{self, Config};
-use gh_tui::fields::{self, Context, Item, Registry};
+use gh_tui::fields::{self, Context, Item, Registry, Value};
 use gh_tui::filter::{self, Query};
 use gh_tui::github;
 use gh_tui::records::{self, FieldValue, Kind, Record, Records, Standing, basis, issue_basis};
@@ -76,28 +76,37 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["basis", "text", "by"])]
         clear: bool,
     },
-    /// Set a field of your own on a pull request or an issue, or clear it. `[field.KEY]` in
-    /// the config defines the fields. Replaces the value it had. Does not use the network.
+    /// Set a value on a pull request or an issue, or clear it: a field of your own, or by
+    /// hand a field worked out by rules, such as `status`. `[field.KEY]` in the config
+    /// defines the fields. Replaces the value it had. Reads from GitHub only to set a field
+    /// worked out by rules, and with --filter.
+    #[command(allow_missing_positional = true)]
     Set {
-        /// The pull request's or the issue's number.
-        number: u64,
+        /// The pull request's or the issue's number. Leave it out with --filter.
+        #[arg(required_unless_present = "filter")]
+        number: Option<u64>,
         /// The field and its value, such as `effort=3`. `effort=` clears it.
         #[arg(value_name = "KEY=VALUE")]
         value: String,
         /// The basis `list --json` or `list --issues --json` gave when you read it. Needed
-        /// to set a value, not to clear one.
-        #[arg(long, value_name = "TOKEN")]
+        /// to set a field of your own, not to clear one. On a field worked out by rules,
+        /// gh-tui reads the item, and stops if it has changed since this basis.
+        #[arg(long, value_name = "TOKEN", conflicts_with = "filter")]
         basis: Option<String>,
         /// Who set it. The default is $USER.
         #[arg(long, value_name = "NAME")]
         by: Option<String>,
-        /// How long it lasts: change, push, never, or a date such as 2027-01-15. The
-        /// default is the field's own `until`, or change.
+        /// How long it lasts: change, push, never, a date such as 2027-01-15, or rules on a
+        /// field worked out by rules. The default is the field's own `until`, or change.
         #[arg(long, value_name = "MODE")]
         until: Option<String>,
         /// Why, in a sentence.
         #[arg(long, value_name = "TEXT")]
         why: Option<String>,
+        /// Set or clear it on each pull request and issue that `list --filter QUERY` lists,
+        /// such as "is:pr label:bug", at the basis each has now.
+        #[arg(long, value_name = "QUERY", conflicts_with = "number")]
+        filter: Option<String>,
     },
     /// Print, set or clear what a plugin keeps about a pull request. Does not use the
     /// network.
@@ -209,9 +218,9 @@ fn main() -> Result<()> {
             by,
             until,
             why,
+            filter,
         }) => {
             let config = Config::load(cli.config.as_deref())?;
-            let fields = stored::fields(&config, &repo)?;
             let setting = Setting {
                 assignment: &value,
                 basis,
@@ -220,11 +229,11 @@ fn main() -> Result<()> {
                 why,
                 at: Timestamp::now(),
             };
-            let (key, value) = stored::assign(&fields, number, setting)?;
-            Records::update(&records::path(&repo)?, |records| {
-                records.set_field(number, &key, value);
-            })?;
-            Ok(())
+            match (number, filter) {
+                (_, Some(filter)) => set_all(&repo, &config, &filter, setting),
+                (Some(number), None) => set(&repo, &config, number, setting),
+                (None, None) => unreachable!("clap asks for a number without --filter"),
+            }
         }
         Some(Cmd::Data {
             pr,
@@ -514,10 +523,17 @@ fn explain(repo: &str, config: &Config, number: u64, key: &str) -> Result<()> {
         ..rules.clone()
     };
     let rows = rules::rows(&snapshot, &every);
+    let records = Records::load(&records::path(repo)?)?;
+    let cx = |now| Context {
+        viewer: &snapshot.viewer,
+        now,
+        records: &records,
+        marks: Vec::new(),
+    };
     let explained = match rows.iter().find(|row| row.pr.number == number) {
         Some(row) => rules
             .computed
-            .explain(key, Item::Pr(row), snapshot.fetched_at),
+            .explain(key, Item::Pr(row), &cx(snapshot.fetched_at)),
         None => {
             let issues = github::fetch_issues(repo)?;
             let now = Timestamp::now();
@@ -525,11 +541,164 @@ fn explain(repo: &str, config: &Config, number: u64, key: &str) -> Result<()> {
             let Some(row) = rows.iter().find(|row| row.issue.number == number) else {
                 bail!("#{number} is not an open pull request or issue in {repo}");
             };
-            rules.computed.explain(key, Item::Issue(row), now)
+            rules.computed.explain(key, Item::Issue(row), &cx(now))
         }
     };
     print!("{}", explained.unwrap_or_default());
     Ok(())
+}
+
+/// `gh-tui set NUMBER`. A field of your own, or clearing a value, needs no network. A value
+/// set by hand on a field worked out by rules does: it keeps the item's basis now, what the
+/// rules give it and the values they read.
+fn set(repo: &str, config: &Config, number: u64, setting: Setting) -> Result<()> {
+    let rules = config.rules(repo);
+    let fields = stored::fields(config, repo)?;
+    let (key, text) = stored::split(setting.assignment)?;
+    let field = stored::settable(&fields, &rules.computed, key)?;
+    let path = records::path(repo)?;
+    if !field.by_hand || text.is_empty() {
+        let (key, value) = stored::assign(&fields, &rules.computed, number, setting)?;
+        Records::update(&path, |records| records.set_field(number, &key, value))?;
+        return Ok(());
+    }
+    field.parse(text).map_err(|e| anyhow!(e))?;
+    let snapshot = github::fetch(repo)?;
+    let every = RepoRules {
+        include_drafts: true,
+        skip_bases: Vec::new(),
+        ..rules.clone()
+    };
+    let prs = rules::rows(&snapshot, &every);
+    let issues;
+    let item = match prs.iter().find(|row| row.pr.number == number) {
+        Some(row) => Item::Pr(row),
+        None => {
+            let read = github::fetch_issues(repo)?;
+            issues = rules::issue_rows(&read, &rules, Timestamp::now(), config.quiet_days);
+            match issues.iter().find(|row| row.issue.number == number) {
+                Some(row) => Item::Issue(row),
+                None => bail!("#{number} is not an open pull request or issue in {repo}"),
+            }
+        }
+    };
+    let records = Records::load(&path)?;
+    let cx = Context {
+        viewer: &snapshot.viewer,
+        now: Timestamp::now(),
+        records: &records,
+        marks: Vec::new(),
+    };
+    let (key, value) = kept(&fields, &rules, item, &cx, setting)?;
+    Records::update(&path, |records| records.set_field(number, &key, value))?;
+    Ok(())
+}
+
+/// `gh-tui set --filter QUERY`: the value on each item that `list --filter QUERY` lists, at
+/// the basis it has now. Nothing is set when one of them cannot take it.
+fn set_all(repo: &str, config: &Config, filter: &str, setting: Setting) -> Result<()> {
+    let rules = config.rules(repo);
+    let fields = stored::fields(config, repo)?;
+    let (key, text) = stored::split(setting.assignment)?;
+    let field = stored::settable(&fields, &rules.computed, key)?;
+    if !text.is_empty() {
+        field.parse(text).map_err(|e| anyhow!(e))?;
+    }
+    let registry = registry(config, &rules, repo)?;
+    let query = query(None, Some(filter), &registry)?.expect("a filter gives a query");
+    let Reads {
+        prs: on_prs,
+        issues: on_issues,
+        viewer: needs_viewer,
+    } = reads(false, Some(&query));
+    let on_prs = on_prs && field.only.is_none_or(|only| only == fields::Kind::Pr);
+    let on_issues = on_issues && field.only.is_none_or(|only| only == fields::Kind::Issue);
+    let mut viewer = String::new();
+    let mut prs = Vec::new();
+    if on_prs || needs_viewer {
+        let snapshot = github::fetch(repo)?;
+        if on_prs {
+            prs = rules::rows(&snapshot, &rules);
+        }
+        viewer = snapshot.viewer;
+    }
+    let mut issues = Vec::new();
+    if on_issues {
+        let read = github::fetch_issues(repo)?;
+        issues = rules::issue_rows(&read, &rules, Timestamp::now(), config.quiet_days);
+    }
+    let path = records::path(repo)?;
+    let records = Records::load(&path)?;
+    let cx = Context {
+        viewer: &viewer,
+        now: Timestamp::now(),
+        records: &records,
+        marks: Vec::new(),
+    };
+    let items = prs
+        .iter()
+        .map(Item::Pr)
+        .chain(issues.iter().map(Item::Issue));
+    let mut values = Vec::new();
+    for item in items.filter(|&item| query.matches(item, &cx)) {
+        let number = item.number();
+        let (key, value) = kept(&fields, &rules, item, &cx, setting.clone())
+            .map_err(|e| anyhow!("#{number}: {e}"))?;
+        values.push((number, key, value));
+    }
+    if values.is_empty() {
+        eprintln!("No open pull request or issue in {repo} passes the filter.");
+        return Ok(());
+    }
+    let numbers: Vec<String> = values.iter().map(|(n, _, _)| format!("#{n}")).collect();
+    let did = if text.is_empty() { "Cleared" } else { "Set" };
+    Records::update(&path, |records| {
+        for (number, key, value) in values {
+            records.set_field(number, &key, value);
+        }
+    })?;
+    eprintln!("{did} {} on {}.", field.key, numbers.join(", "));
+    Ok(())
+}
+
+/// What `set` keeps on `item`, which it has read, at the basis the item has now. A value
+/// set by hand on a field worked out by rules also keeps what the rules give the item and
+/// the values they read.
+fn kept(
+    fields: &[stored::StoredField],
+    rules: &RepoRules,
+    item: Item,
+    cx: &Context,
+    setting: Setting,
+) -> Result<(String, Option<FieldValue>)> {
+    let number = item.number();
+    let basis = item
+        .basis()
+        .expect("an open pull request or issue has a basis");
+    if let Some(given) = &setting.basis
+        && *given != basis
+    {
+        bail!(
+            "#{number} has changed since you read it: its basis is {basis} now, not {given}. \
+             Read it again before you set it"
+        );
+    }
+    let setting = Setting {
+        basis: Some(basis),
+        ..setting
+    };
+    let (key, value) = stored::assign(fields, &rules.computed, number, setting)?;
+    let by_hand = rules
+        .computed
+        .get(&key)
+        .filter(|field| field.manual.is_some());
+    let value = match (value, by_hand) {
+        (Some(value), Some(field)) => {
+            Some(field.set_by_hand(item, cx, value).map_err(|e| anyhow!(e))?)
+        }
+        (value, _) => value,
+    };
+    Ok((key, value))
 }
 
 fn list_units(repo: &str, config: &Config, query: Option<&Query>) -> Result<()> {
@@ -568,10 +737,23 @@ fn list_units(repo: &str, config: &Config, query: Option<&Query>) -> Result<()> 
         }
         shown += 1;
         let unread = unit.unit.numbers().any(|number| records.is_unread(number));
+        let read = |key: &str| {
+            let field = rules.computed.get(key)?;
+            match field.read(Item::Unit(&unit), &cx)? {
+                Value::Select(id) => {
+                    let choice = field.choices.iter().find(|choice| choice.id == id);
+                    Some(choice.map_or(id, |choice| choice.name.clone()))
+                }
+                Value::People(logins) => Some(logins.join(", ")),
+                _ => None,
+            }
+        };
         println!(
-            "{} #{:<5} {:<32} {}",
+            "{} #{:<5} {:<9} {:<16} {:<32} {}",
             if unread { "●" } else { " " },
             unit.unit.key(),
+            read("stage").unwrap_or_default(),
+            printable(&read("next").unwrap_or_default()),
             parts(&unit),
             printable(unit.title())
         );
@@ -889,8 +1071,10 @@ mod tests {
                 by: "me".into(),
                 at: now,
                 basis: String::new(),
-                until: "change".into(),
+                until: "never".into(),
                 why: None,
+                rules_said: None,
+                seen: BTreeMap::new(),
             };
             records.set_field(number, "effort", Some(value));
         }
@@ -959,6 +1143,8 @@ mod tests {
             basis,
             until: "change".into(),
             why: Some("Two points have no reply".into()),
+            rules_said: None,
+            seen: BTreeMap::new(),
         };
         let (pr, issue) = (&rows[0], &issue_rows[0]);
         records.set_field(
@@ -979,5 +1165,150 @@ mod tests {
         assert_eq!(json["fields"]["effort"]["basis"], issue_basis(&issue.issue));
         let json = serde_json::to_value(entry(&rows[1], &records)).unwrap();
         assert_eq!(json["fields"], serde_json::json!({}), "none set");
+    }
+
+    #[test]
+    fn set_takes_a_number_or_a_filter() {
+        let parse = |args: &[&str]| {
+            let args = ["gh-tui", "set"].iter().chain(args);
+            match Cli::try_parse_from(args).map(|cli| cli.command) {
+                Ok(Some(Cmd::Set { number, filter, .. })) => Ok((number, filter)),
+                Ok(_) => panic!("not set"),
+                Err(e) => Err(e.kind()),
+            }
+        };
+        assert_eq!(parse(&["104", "status=reviewed"]), Ok((Some(104), None)));
+        assert_eq!(
+            parse(&["--filter", "is:pr label:bug", "status="]),
+            Ok((None, Some("is:pr label:bug".to_owned())))
+        );
+        use clap::error::ErrorKind;
+        assert_eq!(
+            parse(&["status=reviewed"]),
+            Err(ErrorKind::MissingRequiredArgument)
+        );
+        assert_eq!(
+            parse(&["104", "status=x", "--filter", "is:pr"]),
+            Err(ErrorKind::ArgumentConflict)
+        );
+        assert_eq!(
+            parse(&["--filter", "is:pr", "status=x", "--basis", "a.0"]),
+            Err(ErrorKind::ArgumentConflict)
+        );
+    }
+
+    #[test]
+    fn set_keeps_a_value_set_by_hand_with_what_the_rules_say_and_stops_on_a_change() {
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let config = Config::default();
+        let rules = config.rules("acme/rocket");
+        let fields = stored::fields(&config, "acme/rocket").unwrap();
+        let pages = include_str!("../tests/fixtures/rocket.json");
+        let snapshot = github::parse("acme/rocket", pages, now).unwrap();
+        let rows = rules::rows(&snapshot, &rules);
+        let row = rows.iter().find(|row| row.pr.number == 105).unwrap();
+        let records = Records::default();
+        let cx = Context {
+            viewer: &snapshot.viewer,
+            now,
+            records: &records,
+            marks: Vec::new(),
+        };
+        let setting = |assignment, basis: Option<&str>| Setting {
+            assignment,
+            basis: basis.map(str::to_owned),
+            by: "me".into(),
+            until: None,
+            why: None,
+            at: now,
+        };
+        let item = Item::Pr(row);
+        let (key, value) =
+            kept(&fields, &rules, item, &cx, setting("Status=Reviewed", None)).unwrap();
+        let value = value.unwrap();
+        assert_eq!((key.as_str(), &value.v), ("status", &"reviewed".into()));
+        assert_eq!(value.basis, basis(&row.pr), "the basis it has now");
+        assert_eq!(value.until, "change", "the status's own");
+        assert_eq!(value.rules_said.as_deref(), Some("changes_requested"));
+        assert_eq!(value.seen["decision"], "changes_requested");
+
+        let wrong = |assignment, basis| {
+            kept(&fields, &rules, item, &cx, setting(assignment, basis))
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            wrong("status=reviewed", Some("aaaaaaa.0")),
+            format!(
+                "#105 has changed since you read it: its basis is {} now, not aaaaaaa.0. Read \
+                 it again before you set it",
+                basis(&row.pr)
+            )
+        );
+        assert_eq!(
+            wrong("status=needs_reply", None),
+            "`needs_reply` is not an option of `status` on a pull request: not_reviewed, \
+             review_requested, changes_requested, author_responded, reviewed"
+        );
+        assert!(
+            wrong("status=maybe", None).starts_with(
+                "`maybe` is not an option of `status`: not_reviewed, review_requested,"
+            )
+        );
+        assert!(wrong("stage=done", None).starts_with(
+            "`stage` is worked out by rules, and has no `manual` setting to set it by hand. \
+                 The fields you can set:\n  started (yes or no), on issues\n  status ("
+        ));
+        let (_, cleared) = kept(&fields, &rules, item, &cx, setting("status=", None)).unwrap();
+        assert_eq!(cleared, None);
+    }
+
+    #[test]
+    fn list_finds_what_is_set_by_hand_and_what_has_ended() {
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let config = Config::default();
+        let rules = config.rules("acme/rocket");
+        let pages = include_str!("../tests/fixtures/rocket.json");
+        let snapshot = github::parse("acme/rocket", pages, now).unwrap();
+        let rows = rules::rows(&snapshot, &rules);
+        let mut records = Records::default();
+        for (number, kept) in [(103, "current"), (105, "old"), (106, "agrees")] {
+            let row = rows.iter().find(|row| row.pr.number == number).unwrap();
+            let (v, basis) = match kept {
+                "current" => ("reviewed", basis(&row.pr)),
+                "old" => ("reviewed", "aaaaaaa.0".to_owned()),
+                _ => ("reviewed", basis(&row.pr)),
+            };
+            let value = FieldValue {
+                v: v.into(),
+                by: "me".into(),
+                at: now,
+                basis,
+                until: "change".into(),
+                why: None,
+                rules_said: None,
+                seen: BTreeMap::new(),
+            };
+            records.set_field(number, "status", Some(value));
+        }
+        let cx = Context {
+            viewer: &snapshot.viewer,
+            now,
+            records: &records,
+            marks: Vec::new(),
+        };
+        let registry = registry(&config, &rules, "acme/rocket").unwrap();
+        let passing = |text: &str| -> Vec<u64> {
+            let query = Query::new(text, &registry).unwrap();
+            let rows = rows.iter().filter(|row| query.matches(Item::Pr(row), &cx));
+            rows.map(|row| row.pr.number).collect()
+        };
+        assert_eq!(passing("manual:yes"), [103]);
+        assert_eq!(passing("manual:stale"), [105], "#105 changed since");
+        assert_eq!(
+            passing("has:manual"),
+            [103, 105],
+            "#106 is Reviewed by the rules too"
+        );
     }
 }

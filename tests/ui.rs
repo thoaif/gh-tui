@@ -1418,8 +1418,10 @@ fn a_view_can_show_a_field_of_your_own() {
         by: "ann".into(),
         at: "2026-12-08T09:00:00Z".parse().unwrap(),
         basis: String::new(),
-        until: "change".into(),
+        until: "never".into(),
         why: None,
+        rules_said: None,
+        seen: Default::default(),
     };
     records.set_field(104, "effort", Some(value));
     let config = config(
@@ -1683,8 +1685,10 @@ fn every_view_of_the_examples_draws() {
             by: "ann".into(),
             at: "2026-12-08T09:00:00Z".parse().unwrap(),
             basis: String::new(),
-            until: "change".into(),
+            until: "never".into(),
             why: None,
+            rules_said: None,
+            seen: Default::default(),
         };
         records.set_field(number, "area", Some(value));
     }
