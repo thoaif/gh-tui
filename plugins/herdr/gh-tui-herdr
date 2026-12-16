@@ -404,8 +404,6 @@ show() {
   wanted=$(jq -c --argjson state "$state" "$ITEMS$NEEDS"'
     [items | select(needs_tab($state)) | .number]' <<<"$input")
   named=$(named_tabs "$(jq -r '.repo' <<<"$input")" "$wanted" "$state")
-  # An agent is marked as herdr marks it, in the style its config asks for: dots, or symbols
-  # when [ui] has status_indicators = "symbols". herdr --help names the config it reads.
   style=dots
   config=$(herdr --help 2>/dev/null | sed -n 's/^Config: //p' || true)
   if [[ -n $config ]] && grep -qE \

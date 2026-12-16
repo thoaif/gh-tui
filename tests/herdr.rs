@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 /// Answers as herdr 0.9.5 does, from the JSON files beside it, and writes each call to
 /// `calls`. With no `tabs.json`, it prints nothing, as when herdr is not running. With
 /// `--machine ID`, it answers from the folder `ID`, and hangs when that folder has a file
-/// `hang`. `--help` names `config.toml` beside it as its config.
+/// `hang`.
 const HERDR: &str = r#"#!/usr/bin/env bash
 dir=$(dirname "$0")
 echo "$*" >>"$dir/calls"
