@@ -2,21 +2,29 @@
 # gh-tui plugin for herdr: links a pull request or an issue to a herdr tab, on this machine
 # or on a machine saved in herdr.
 #
+# A tab named after an item, such as "#12" or "#12 parser", with a pane in a checkout of the
+# repository, is linked to the item when the item has no open tab. On a saved machine, the
+# checkout is found with git over ssh.
+#
 # gh-tui runs it with an action, and the item as JSON on stdin:
-#   go          the h key: go to the item's tab, or ask which workspace to make it in, with
-#               this machine's workspaces at once and each saved machine's as it answers.
-#               When an issue and a pull request that closes it are one piece of work and
-#               one of them has a tab, the question offers that tab first.
+#   go          the h key: go to the item's tab, or to the one tab on this machine named
+#               after it, or ask
+#               which workspace to make it in, with this machine's workspaces at once and
+#               each saved machine's as it answers. The question offers the tabs named
+#               after the item first. Then, when an issue and a pull request that closes
+#               it are one piece of work and one of them has a tab, it offers that tab.
 #   workspaces  read one saved machine's workspaces, for that question
 #   create      make the tab in the workspace picked, or link the tab picked
-#   show        mark each item with what the agent in its tab is doing
+#   show        mark each item with what the agent in its tab is doing, and link each item
+#               with no open tab to the one tab named after it
 #
 # You run it from inside the herdr tab you want to link:
 #   gh-tui-herdr link NUMBER [-R OWNER/NAME]
 #   gh-tui-herdr unlink NUMBER [-R OWNER/NAME]
 #
-# It needs bash, jq, timeout and herdr, and gh-tui on PATH for link, unlink and the offer
-# of another item's tab.
+# It needs bash, jq, timeout and herdr, git to find the tabs named after an item, ssh for
+# those on saved machines, and gh-tui on PATH for link, unlink and the offer of another
+# item's tab.
 set -euo pipefail
 
 # Seconds herdr has to answer, on this machine or a saved one. gh-tui stops this script,
@@ -55,8 +63,123 @@ ITEM='def item($machine; $where):
            machine: (if $machine == "" then null else $machine end),
            machine_label: (if $machine == "" then null else $where end)}};'
 
+# Each item a request is about, as {number, data}.
+ITEMS='def items: (.prs[] | {number: .pr.number, data}),
+                  ((.issues // [])[] | {number: .issue.number, data});'
+
+# Whether an item from `items` needs a tab: it has none, or its tab's machine answered in
+# $state, as show reads it, and the tab is not there, so it was closed.
+NEEDS='def needs_tab($state):
+  (.data // {}) as $data
+  | $data.tab == null
+    or ($state[$data.machine // ""].tabs as $tabs
+        | $tabs != null and all($tabs[]; .tab_id != $data.tab));'
+
+# Where the remotes of folders on saved machines are kept, and for how many minutes.
+KEPT=${XDG_CACHE_HOME:-$HOME/.cache}/gh-tui/herdr
+KEEP=10
+
+# The remotes of the git checkout at $2, as `git remote -v` prints them: on this machine
+# when $1 is "", else over SSH on the saved machine whose SSH target $1 is. A saved
+# machine's answer is kept for $KEEP minutes, so that a tab named after an item in a
+# checkout of another repository does not cost an SSH connection on every show.
+remotes_of() {
+  local target=$1 folder=$2 kept
+  if [[ -z $target ]]; then
+    git -C "$folder" remote -v 2>/dev/null || true
+    return
+  fi
+  kept=$KEPT/$(jq -rn --arg key "$target $folder" '$key | @uri')
+  if [[ -n $(find "$kept" -mmin "-$KEEP" 2>/dev/null) ]]; then
+    cat "$kept"
+    return
+  fi
+  # `; true`: the answer for a folder that is not a checkout is kept too. Only a machine
+  # that does not answer is asked again.
+  mkdir -p "$KEPT"
+  if timeout -k 1 "$WAIT" ssh -n -o BatchMode=yes -o ConnectTimeout="$WAIT" "$target" \
+    "git -C $(printf '%q' "$folder") remote -v 2>/dev/null; true" >"$kept.$$" 2>/dev/null; then
+    mv "$kept.$$" "$kept"
+    cat "$kept"
+  else
+    rm -f "$kept.$$"
+  fi
+}
+
+# Whether the git checkout at $2, on the machine $1 names as remotes_of does, has a remote
+# for $3, OWNER/NAME, on any host, in any case, with or without .git.
+in_repo() {
+  local target=$1 folder=$2 repo=${3,,} url
+  while read -r _ url _; do
+    url=${url%/}
+    url=${url%.git}
+    url=${url//:/\/}
+    [[ ${url,,} == */"$repo" ]] && return 0
+  done < <(remotes_of "$target" "$folder")
+  return 1
+}
+
+# What is known of machine $1, "" for this one, from the lists read into $scratch: its tabs,
+# or null when it did not answer, its panes, its workspaces' labels by ID, and its SSH
+# target and label from $2, the saved machines.
+machine_state() {
+  local id=$1 saved=$2 suffix=${1:+-$1}
+  jq -nc --arg id "$id" --argjson saved "$saved" --rawfile tabs "$scratch/tabs$suffix" \
+    --rawfile panes "$scratch/panes$suffix" --rawfile workspaces "$scratch/workspaces$suffix" '
+    def parsed($text): try ($text | fromjson) catch null;
+    first(($saved[]? | select(.id == $id)), null) as $machine
+    | {tabs: (parsed($tabs) | .result.tabs? // null),
+       panes: (parsed($panes) | .result.panes? // []),
+       workspaces: (parsed($workspaces) | .result.workspaces? // []
+                    | map({key: .workspace_id, value: .label}) | from_entries),
+       target: (if $id == "" then "" else $machine.target end),
+       label: $machine.label}'
+}
+
+# The tabs named after an item in $2, a JSON array of numbers, with a pane in a checkout of
+# $1, on the machines in $3, by ID, as machine_state gives them. The result is
+# {"12": [{tab, label, workspace, machine, machine_label}]}, with machine "" for this one.
+# A tab is named after #12 when its label is "#12" or starts with "#12" and white space. A
+# pane is in the checkout when its cwd or the cwd of the program in front is. The folders
+# are checked all at the same time.
+named_tabs() {
+  local repo=$1 wanted=$2 state=$3 candidates machine target folder i=0
+  # -n: the request on stdin was read already.
+  candidates=$(jq -nc --argjson wanted "$wanted" --argjson state "$state" '
+    [$state | to_entries[]
+     # A saved machine that herdr no longer lists has no target to reach it by.
+     | select(.key == "" or (.value.target // "") != "")
+     | .key as $machine | .value as $here
+     | $here.tabs // [] | .[]
+     | (.label | capture("^#(?<n>[0-9]+)(\\s|$)")? | .n | tonumber) as $number
+     | select(any($wanted[]; . == $number))
+     | .tab_id as $id
+     | {number: $number, tab: $id, label, workspace: .workspace_id,
+        machine: $machine, machine_label: $here.label, target: $here.target,
+        folders: ([$here.panes[] | select(.tab_id == $id) | .cwd, .foreground_cwd
+                   | select(. != null)] | unique)}]')
+  while IFS=$'\x1f' read -r machine target folder; do
+    {
+      if in_repo "$target" "$folder" "$repo"; then
+        jq -nc --arg machine "$machine" --arg folder "$folder" '{$machine, $folder}'
+      fi
+    } >"$scratch/inside-$i" &
+    i=$((i + 1))
+  done < <(jq -r '[.[] | . as $tab | .folders[] | [$tab.machine, $tab.target, .]] | unique
+                  | .[] | join("\u001f")' <<<"$candidates")
+  wait
+  cat "$scratch"/inside-* >"$scratch/inside" 2>/dev/null || true
+  jq -c --slurpfile inside "$scratch/inside" '
+    map(. as $tab
+        | select(any(.folders[]; {machine: $tab.machine, folder: .} | IN($inside[])))
+        | del(.folders, .target))
+    | group_by(.number)
+    | map({key: (.[0].number | tostring), value: map(del(.number))})
+    | from_entries' <<<"$candidates"
+}
+
 go_to_tab() {
-  local input tab machine where info label
+  local input tab machine where info label number named
   input=$(cat)
   tab=$(jq -r "$ONE"'one | .data.tab // empty' <<<"$input")
   machine=$(jq -r "$ONE"'one | .data.machine // empty' <<<"$input")
@@ -75,7 +198,26 @@ go_to_tab() {
     # An error means the tab is gone, so a new one is made. No answer means no herdr.
     jq -e '.error' >/dev/null 2>&1 <<<"$info" || fail "herdr${where:+ on $where} did not answer"
   fi
-  pick_workspace "$input"
+
+  # A tab on this machine named after the item since the last show is linked at once. Saved
+  # machines are left to show, so that one that is slow to answer does not hold up h.
+  number=$(jq -r "$ONE"'one | .item.number' <<<"$input")
+  on "" tab list >"$scratch/tabs" &
+  on "" pane list >"$scratch/panes" &
+  on "" workspace list >"$scratch/workspaces" &
+  wait
+  named=$(named_tabs "$(jq -r '.repo' <<<"$input")" "[$number]" \
+    "{\"\": $(machine_state "" '[]')}" | jq -c --arg number "$number" '.[$number] // []')
+  if [[ $(jq 'length' <<<"$named") == 1 ]]; then
+    tab=$(jq -r '.[0].tab' <<<"$named")
+    label=$(jq -r '.[0].label' <<<"$named")
+    on "" tab focus "$tab" >/dev/null
+    jq -n --arg item "$number" --arg tab "$tab" \
+      --arg message "Linked #$number to herdr tab $label" \
+      '{message: $message, tone: "good", data: {($item): {tab: $tab}}}'
+    return
+  fi
+  pick_workspace "$input" "$named"
 }
 
 # Writes to $scratch/others the live tabs of the items in the same piece of work as the item
@@ -105,11 +247,11 @@ other_tabs() {
   done
 }
 
-# Asks which workspace to make the tab in. The tabs of the other items in the same piece of
-# work come first, then this machine's workspaces. gh-tui loads each enabled saved
-# machine's with `workspaces`, all at the same time.
+# Asks which workspace to make the tab in. The tabs in $2, from named_tabs, come first, then
+# the tabs of the other items in the same piece of work, then this machine's workspaces.
+# gh-tui loads each enabled saved machine's with `workspaces`, all at the same time.
 pick_workspace() {
-  local input=$1 number here machines
+  local input=$1 named=${2:-[]} number here machines
   number=$(jq -r "$ONE"'one | .item.number' <<<"$input")
   other_tabs "$input" &
   on "" workspace list >"$scratch/here" &
@@ -119,15 +261,19 @@ pick_workspace() {
   here=$(cat "$scratch/here")
   machines=$(cat "$scratch/machines")
   jq -n --arg number "$number" --arg here "$here" --argjson machines "$machines" \
-    --slurpfile others "$scratch/others" "$ITEM"'
+    --argjson named "$named" --slurpfile others "$scratch/others" "$ITEM"'
     (try ($here | fromjson | .result.workspaces) catch null) as $workspaces
+    | (($workspaces // []) | map({key: .workspace_id, value: .label}) | from_entries)
+      as $labels
+    | [$named[] | {label: "Use tab \(.label)", detail: ($labels[.workspace // ""] // ""),
+                   value: {tab, label}}] as $named
     | [$machines[]? | select(.enabled)
        | {label: .label, action: "workspaces", value: {machine: .id, label: .label}}]
       as $loads
-    | if $workspaces == null and $loads == [] and $others == [] then
+    | if $workspaces == null and $loads == [] and $others == [] and $named == [] then
         {message: "herdr is not running", tone: "bad"}
       else {pick: {title: "Workspace for #\($number)", action: "create",
-                   items: ($others + [($workspaces // [])[] | item(""; "local")]),
+                   items: ($named + $others + [($workspaces // [])[] | item(""; "local")]),
                    load: $loads}}
         + (if $workspaces == null
            then {message: "herdr is not running on this machine", tone: "info"}
@@ -170,17 +316,24 @@ context() {
 
 create_tab() {
   local input number kind repo url workspace workspace_label machine where created tab from
+  local message
   input=$(cat)
   number=$(jq -r "$ONE"'one | .item.number' <<<"$input")
   machine=$(jq -r '.picked.machine // empty' <<<"$input")
   where=$(jq -r '.picked.machine_label // empty' <<<"$input")
   tab=$(jq -r '.picked.tab // empty' <<<"$input")
   if [[ -n $tab ]]; then
-    # The tab of another item in the same piece of work was picked: link this one to it.
-    from=$(jq -r '.picked.from' <<<"$input")
+    # A tab named after the item was picked, or the tab of another item in the same piece
+    # of work: link this one to it.
+    from=$(jq -r '.picked.from // empty' <<<"$input")
+    if [[ -n $from ]]; then
+      message="Linked #$number to the tab of #$from"
+    else
+      message="Linked #$number to herdr tab $(jq -r '.picked.label' <<<"$input")"
+    fi
     on "$machine" tab focus "$tab" >/dev/null
     jq -n --arg item "$number" --arg tab "$tab" --arg machine "$machine" --arg where "$where" \
-      --arg message "Linked #$number to the tab of #$from" '
+      --arg message "$message" '
       {message: $message, tone: "good",
        data: {($item): ({tab: $tab}
          + (if $machine == "" then {} else {machine: $machine, machine_label: $where} end))}}'
@@ -210,42 +363,68 @@ create_tab() {
 }
 
 show() {
-  local input machines id suffix state='{}'
+  local input saved machines id wait suffix state='{}' wanted named
   input=$(cat)
-  machines=$(jq -r '[(.prs + (.issues // []))[].data.machine? // empty] | unique | .[]' \
-    <<<"$input")
-  on "" tab list >"$scratch/tabs" &
-  on "" workspace list >"$scratch/workspaces" &
-  for id in $machines; do
-    on "$id" tab list >"$scratch/tabs-$id" &
-    on "$id" workspace list >"$scratch/workspaces-$id" &
-  done
-  wait
-  for id in "" $machines; do
+  saved=$(timeout -k 1 "$WAIT" herdr machine list --json 2>/dev/null || true)
+  jq -e 'type == "array"' >/dev/null 2>&1 <<<"$saved" || saved='[]'
+  # Each machine to read, with the seconds it has: this one and each machine an item has a
+  # tab on get $WAIT, and every other enabled saved machine 1. Those are read only for the
+  # tabs named after an item. gh-tui makes this plugin's calls one at a time, so a machine
+  # that is asleep would hold up h for as long as show waits for it. One of those that did
+  # not answer is left alone for a minute.
+  machines=$(jq -r --argjson saved "$saved" --arg wait "$WAIT" '
+    [(.prs + (.issues // []))[].data.machine? // empty] as $linked
+    | (([""] + $linked | unique | map([., $wait]))
+       + [$saved[] | select(.enabled) | .id | select(IN($linked[]) | not) | [., "1"]])
+    | .[] | join("\u001f")' <<<"$input")
+  while IFS=$'\x1f' read -r id wait; do
     suffix=${id:+-$id}
+    if [[ $wait == 1 && -n $(find "$KEPT/quiet-$id" -mmin -1 2>/dev/null) ]]; then
+      for list in tabs panes workspaces; do
+        : >"$scratch/$list$suffix"
+      done
+      continue
+    fi
+    {
+      WAIT=$wait on "$id" tab list >"$scratch/tabs$suffix"
+      if [[ $wait == 1 ]] && ! jq -e '.result.tabs' "$scratch/tabs$suffix" >/dev/null 2>&1; then
+        mkdir -p "$KEPT" && touch "$KEPT/quiet-$id"
+      fi
+    } &
+    WAIT=$wait on "$id" pane list >"$scratch/panes$suffix" &
+    WAIT=$wait on "$id" workspace list >"$scratch/workspaces$suffix" &
+  done <<<"$machines"
+  wait
+  while IFS=$'\x1f' read -r id _; do
     state=$(jq -cn --argjson state "$state" --arg id "$id" \
-      --rawfile tabs "$scratch/tabs$suffix" --rawfile workspaces "$scratch/workspaces$suffix" '
-      def parsed($text): try ($text | fromjson) catch null;
-      $state + {($id): {
-        tabs: (parsed($tabs) | .result.tabs? // null),
-        workspaces: (parsed($workspaces) | .result.workspaces? // []
-                     | map({key: .workspace_id, value: .label}) | from_entries)}}')
-  done
-  jq -n --argjson input "$input" --argjson state "$state" '
+      --argjson machine "$(machine_state "$id" "$saved")" '$state + {($id): $machine}')
+  done <<<"$machines"
+  # The items with no open tab, and the tabs named after them. An item with one is linked to
+  # it, and drawn with it at once.
+  wanted=$(jq -c --argjson state "$state" "$ITEMS$NEEDS"'
+    [items | select(needs_tab($state)) | .number]' <<<"$input")
+  named=$(named_tabs "$(jq -r '.repo' <<<"$input")" "$wanted" "$state")
+  jq -n --argjson input "$input" --argjson state "$state" --argjson named "$named" "$ITEMS"'
     def agent($status):
       if $status == "working" then {mark: "»", color: "yellow", says: "agent working"}
       elif $status == "blocked" then {mark: "!", color: "red", says: "agent waiting on you"}
       elif $status == "done" then {mark: "·", color: "green", says: "agent done"}
       elif $status == "idle" then {mark: "·", color: "subtext", says: "agent idle"}
       else {mark: "·", color: "overlay", says: "no agent"} end;
-    {show: ([($input.prs[] | {number: .pr.number, data}),
-             (($input.issues // [])[] | {number: .issue.number, data})] | map(
-      (.data // {}) as $data
+    ($named | with_entries(select(.value | length == 1) | .value |= (.[0]
+      | {tab} + (if .machine == "" then {} else {machine, machine_label} end))))
+      as $linked
+    | {data: $linked, show: ([$input | items] | map(
+      (.number | tostring) as $key
+      | ($linked[$key] // .data // {}) as $data
+      | ($named[$key] // [] | length) as $count
       | ($data.machine // "") as $machine
       | ($data.machine_label // $machine) as $where
       | $state[$machine] as $here
-      | {key: (.number | tostring), value: (
-          if $data.tab == null then {line: "No tab. Press h to make one."}
+      | {key: $key, value: (
+          if $count > 1 then
+            {line: "\($count) tabs are named #\(.number). Rename all but one to link it."}
+          elif $data.tab == null then {line: "No tab. Press h to make one."}
           elif $here.tabs == null then
             {line: (if $machine == "" then "herdr is not running" else "\($where) did not answer" end)}
           elif ([$here.tabs[] | select(.tab_id == $data.tab)] | length) == 0 then
@@ -285,5 +464,5 @@ case "${1:-}" in
   show) show ;;
   link) shift; link_tab "$@" ;;
   unlink) shift; unlink_tab "$@" ;;
-  *) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  *) awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0" >&2; exit 2 ;;
 esac

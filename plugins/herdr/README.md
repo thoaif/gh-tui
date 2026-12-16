@@ -2,8 +2,9 @@
 
 Links a pull request or an issue to a [herdr](https://herdr.dev) tab, on this machine or on
 a machine saved in herdr. `h` goes to the item's tab. When it has none, `h` asks which
-workspace to make it in, on any machine, and makes a tab named `#123` there. The `⌂` column
-shows what the agent in the tab is doing.
+workspace to make it in, on any machine, and makes a tab named `#123` there. A tab you name
+`#123` yourself, in a checkout of the repository, is linked too. The `⌂` column shows what
+the agent in the tab is doing.
 
 | Mark | Meaning |
 |---|---|
@@ -21,7 +22,9 @@ work, on the part in focus.
 
 ## Install
 
-It needs bash, [jq](https://jqlang.org), `timeout` and herdr.
+It needs bash, [jq](https://jqlang.org), `timeout` and herdr, and git to link the tabs you
+name. For tabs you name on a saved machine, `ssh TARGET` must reach the machine without a
+prompt, where `TARGET` is the machine's SSH target in herdr.
 
 ```
 mkdir -p ~/.config/gh-tui/plugins
@@ -30,8 +33,29 @@ ln -s "$PWD/plugins/herdr" ~/.config/gh-tui/plugins/herdr
 
 ## Link a tab you already have
 
-Run this inside the tab, with `gh-tui` on your `PATH`. `-R` is needed only outside a
-checkout of the repository. It links tabs on this machine only.
+Rename it to `#123`, or to `#123` and anything after a space, such as `#123 parser`.
+Within 5 seconds, gh-tui links it to #123 and shows it in the details. This works when:
+
+- one of the tab's panes is in a checkout of the repository gh-tui shows, or in a folder
+  inside one. A checkout is of `acme/rocket` when one of its remotes ends in `acme/rocket`,
+  with or without `.git`, on any host, in any case;
+- the tab is on this machine, or on an enabled machine saved in herdr. For a saved
+  machine, the plugin runs `git remote -v` there over `ssh`;
+- #123 has no open tab yet. A linked tab that is still open stays linked;
+- only one such tab is named `#123`. With two, the details say so, and `h` offers each of
+  those on this machine.
+
+`h` right after a rename links a tab on this machine at once. A tab on a saved machine is
+linked by the next refresh, within 5 seconds, so that a slow machine never holds up `h`.
+
+The link stays when you rename the tab again. An agent in the tab can name it too:
+
+```
+herdr tab rename "$HERDR_TAB_ID" "#123"
+```
+
+For a tab outside a checkout, run this inside the tab, with `gh-tui` on your `PATH`. `-R`
+is needed only outside a checkout of the repository. It links tabs on this machine only.
 
 ```
 plugins/herdr/gh-tui-herdr link 123 [-R OWNER/NAME]
@@ -96,14 +120,23 @@ Another way is a wrapper that passes the text as a flag:
 ## What it does in herdr
 
 - `h` focuses the linked tab, on the machine it is on. When there is none, or it was
-  closed, it opens a picker with this machine's workspaces at once. The workspaces of every
-  enabled machine in `herdr machine list` join as each machine answers; until then, the
-  picker shows the machine with a spinner. Type to search, as in fzf. The tab is made in
-  the workspace picked, in that workspace's folder.
+  closed, it links and focuses the one tab on this machine named after the item, as
+  above. Otherwise it opens a picker, with the tabs on this machine named after the item
+  first and this machine's workspaces at once. The workspaces of every enabled machine in
+  `herdr machine list` join as each machine answers; until then, the picker shows the
+  machine with a spinner. Type to search, as in fzf. The tab is made in the workspace
+  picked, in that workspace's folder.
 - Each machine has 2 seconds to answer. One that does not shows as `✗ farm did not
   answer` at the bottom of the picker.
-- Every 5 seconds it reads the tabs and workspaces of this machine and of each machine an
-  item has a tab on. It changes nothing.
+- Every 5 seconds it reads the tabs, panes and workspaces of this machine and of every
+  enabled saved machine. It changes nothing in herdr.
+  - A saved machine that no item has a tab on is read only to find tabs named after an
+    item. It has 1 second to answer, not 2. One that does not answer is left alone for a
+    minute. gh-tui runs a plugin's calls one at a time, so this keeps a machine that is
+    asleep from holding up `h`.
+  - For a tab named after an item with no open tab, it runs `git remote -v` in the folders
+    of the tab's panes, over `ssh` on a saved machine. All folders are checked at the same
+    time. What a saved machine answers is kept in `~/.cache/gh-tui/herdr` for 10 minutes.
 - A tab is matched by its ID only. After herdr restarts, an ID can name another tab; the
   details show the tab's name, so a wrong match is easy to see.
 - Focusing a tab on another machine focuses it in that machine's herdr. Whether your herdr

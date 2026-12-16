@@ -1,0 +1,570 @@
+//! Runs `plugins/herdr` with a fake `herdr` and a fake `ssh` first on `PATH`. The fake herdr
+//! prints the tabs, panes and workspaces each test gives it, and the fake ssh runs the
+//! command it is given here. With git checkouts made for the test, it reads the plugin's
+//! replies as gh-tui does. The plugin needs bash, jq, git and timeout. Where they are
+//! missing, or the plugin is, as in the Nix build, which copies only what Cargo reads, the
+//! tests say so and pass.
+
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use gh_tui::plugins::{Reply, Tone};
+use serde_json::{Value, json};
+
+/// Answers as herdr 0.9.5 does, from the JSON files beside it, and writes each call to
+/// `calls`. With no `tabs.json`, it prints nothing, as when herdr is not running. With
+/// `--machine ID`, it answers from the folder `ID`, and hangs when that folder has a file
+/// `hang`.
+const HERDR: &str = r#"#!/usr/bin/env bash
+dir=$(dirname "$0")
+echo "$*" >>"$dir/calls"
+if [[ $1 == --machine ]]; then
+  dir=$dir/$2
+  shift 2
+  [[ -e $dir/hang ]] && exec sleep 30
+fi
+case "$1 $2" in
+  "tab list") cat "$dir/tabs.json" 2>/dev/null ;;
+  "pane list") cat "$dir/panes.json" 2>/dev/null ;;
+  "workspace list") cat "$dir/workspaces.json" 2>/dev/null ;;
+  "machine list") cat "$dir/machines.json" 2>/dev/null || echo '[]' ;;
+  "tab get")
+    jq --arg id "$3" '[.result.tabs[] | select(.tab_id == $id)] | first
+      | if . == null then {error: {code: "not_found", message: "no such tab"}}
+        else {result: {tab: .}} end' "$dir/tabs.json" 2>/dev/null ;;
+  "tab focus") echo '{"result": {}}' ;;
+  *) echo '{"error": {"message": "the fake herdr does not know this"}}' ;;
+esac
+"#;
+
+/// Runs its last argument, the remote command, on this machine, and writes each call to
+/// `ssh-calls`.
+const SSH: &str = r#"#!/usr/bin/env bash
+echo "$*" >>"$(dirname "$0")/ssh-calls"
+exec bash -c "${@: -1}"
+"#;
+
+/// A folder for one test, with the fake herdr in `bin` and the checkouts the test makes.
+struct Herdr {
+    root: PathBuf,
+    script: PathBuf,
+}
+
+impl Herdr {
+    fn new(name: &str) -> Option<Self> {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/herdr/gh-tui-herdr");
+        let works = |program: &str| {
+            Command::new(program)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        if !script.exists() || !works("jq") || !works("git") {
+            eprintln!("skipped: plugins/herdr, jq or git is not here");
+            return None;
+        }
+        let root = std::env::temp_dir().join(format!("gh-tui-herdr-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, text) in [("herdr", HERDR), ("ssh", SSH)] {
+            std::fs::write(bin.join(name), text).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let herdr = Self { root, script };
+        herdr.write(
+            "workspaces.json",
+            json!({"result": {"workspaces": [{"workspace_id": "w1", "label": "rocket"}]}}),
+        );
+        Some(herdr)
+    }
+
+    /// A folder in no checkout.
+    fn folder(&self, name: &str) -> PathBuf {
+        let folder = self.root.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    /// A git checkout whose `origin` is `remote`.
+    fn checkout(&self, name: &str, remote: &str) -> PathBuf {
+        let folder = self.folder(name);
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", remote]] {
+            let status = git().arg("-C").arg(&folder).args(args).status().unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        folder
+    }
+
+    /// Writes `file` beside the fake herdr, or for a saved machine in `ID/file`.
+    fn write(&self, file: &str, json: Value) {
+        let path = self.root.join("bin").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, json.to_string()).unwrap();
+    }
+
+    fn tabs(&self, tabs: Value) {
+        self.write("tabs.json", json!({"result": {"tabs": tabs}}));
+    }
+
+    fn panes(&self, panes: Value) {
+        self.write("panes.json", json!({"result": {"panes": panes}}));
+    }
+
+    /// What the fake herdr was asked, one call to a line.
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.root.join("bin/calls")).unwrap_or_default()
+    }
+
+    /// What the fake ssh was asked to run, one call to a line.
+    fn ssh_calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.join("bin/ssh-calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The plugin's reply to `action` about `request`.
+    fn run(&self, action: &str, request: Value) -> Reply {
+        let path = std::env::join_paths(
+            std::iter::once(self.root.join("bin"))
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let mut child = git_env(Command::new(&self.script))
+            .arg(action)
+            .env("PATH", path)
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stdout)))
+    }
+}
+
+impl Drop for Herdr {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Git without the user's config, which could rewrite remote URLs.
+fn git_env(command: Command) -> Command {
+    let mut command = command;
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
+}
+
+fn git() -> Command {
+    git_env(Command::new("git"))
+}
+
+fn tab(id: &str, label: &str) -> Value {
+    json!({"tab_id": id, "label": label, "workspace_id": "w1", "agent_status": "working"})
+}
+
+fn pane(tab: &str, cwd: &Path) -> Value {
+    json!({"tab_id": tab, "cwd": cwd, "foreground_cwd": cwd})
+}
+
+/// A request about issues of acme/rocket, each with the data the plugin keeps about it.
+fn request(action: &str, issues: &[(u64, Value)]) -> Value {
+    let issues: Vec<Value> = issues
+        .iter()
+        .map(|(number, data)| {
+            json!({"issue": {"number": number,
+                             "url": format!("https://github.com/acme/rocket/issues/{number}")},
+                   "data": data})
+        })
+        .collect();
+    json!({"protocol": 1, "repo": "acme/rocket", "action": action, "prs": [], "issues": issues})
+}
+
+fn linked(reply: &Reply) -> Vec<u64> {
+    reply.data.keys().copied().collect()
+}
+
+#[test]
+fn show_links_an_item_to_the_tab_named_after_it_in_a_checkout() {
+    let Some(herdr) = Herdr::new("show-one") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    herdr.tabs(json!([tab("w1:t3", "#896")]));
+    herdr.panes(json!([pane("w1:t3", &rocket)]));
+    let mut request = request("show", &[(896, Value::Null)]);
+    request["prs"] = json!([{"pr": {"number": 897}, "data": null}]);
+    let reply = herdr.run("show", request);
+    assert_eq!(reply.data[&896], json!({"tab": "w1:t3"}));
+    let shown = &reply.show[&896];
+    assert_eq!(shown.mark, Some('»'));
+    assert_eq!(
+        shown.line, "agent working · rocket › #896",
+        "drawn in the same reply"
+    );
+    assert_eq!(reply.show[&897].line, "No tab. Press h to make one.");
+}
+
+#[test]
+fn a_name_is_the_number_alone_or_followed_by_a_space() {
+    let Some(herdr) = Herdr::new("names") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    herdr.tabs(json!([
+        tab("w1:t1", "#896 parser"),
+        tab("w1:t2", "#8970"),
+        tab("w1:t3", "898"),
+        tab("w1:t4", "#899x"),
+    ]));
+    herdr.panes(json!(
+        ["w1:t1", "w1:t2", "w1:t3", "w1:t4"].map(|id| pane(id, &rocket))
+    ));
+    let none = Value::Null;
+    let reply = herdr.run(
+        "show",
+        request(
+            "show",
+            &[
+                (896, none.clone()),
+                (897, none.clone()),
+                (898, none.clone()),
+                (899, none),
+            ],
+        ),
+    );
+    assert_eq!(linked(&reply), [896]);
+    assert_eq!(reply.data[&896], json!({"tab": "w1:t1"}));
+}
+
+#[test]
+fn a_remote_matches_on_any_host_in_any_case_with_or_without_git() {
+    let Some(herdr) = Herdr::new("remotes") else {
+        return;
+    };
+    let remotes = [
+        "git@github.com:acme/rocket.git",
+        "https://github.com/Acme/Rocket",
+        "ssh://git@github.example.com/acme/rocket.git/",
+        "https://github.com/notacme/rocket",
+        "git@github.com:acme/rocket-old.git",
+    ];
+    let mut tabs = Vec::new();
+    let mut panes = Vec::new();
+    let mut items = Vec::new();
+    for (number, remote) in (1u64..).zip(remotes) {
+        let checkout = herdr.checkout(&format!("c{number}"), remote);
+        let id = format!("w1:t{number}");
+        tabs.push(tab(&id, &format!("#{number}")));
+        panes.push(pane(&id, &checkout));
+        items.push((number, Value::Null));
+    }
+    herdr.tabs(Value::from(tabs));
+    herdr.panes(Value::from(panes));
+    let reply = herdr.run("show", request("show", &items));
+    assert_eq!(linked(&reply), [1, 2, 3]);
+}
+
+#[test]
+fn a_tab_is_in_the_checkout_when_one_of_its_panes_is() {
+    let Some(herdr) = Herdr::new("folders") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    let inside = rocket.join("src");
+    std::fs::create_dir_all(&inside).unwrap();
+    let other = herdr.checkout("other", "git@github.com:acme/other.git");
+    let outside = herdr.folder("outside");
+    herdr.tabs(json!([
+        tab("w1:t1", "#1"),
+        tab("w1:t2", "#2"),
+        tab("w1:t3", "#3"),
+        tab("w1:t4", "#4"),
+        tab("w1:t5", "#5"),
+    ]));
+    herdr.panes(json!([
+        {"tab_id": "w1:t1", "cwd": outside, "foreground_cwd": inside},
+        pane("w1:t2", &outside),
+        pane("w1:t3", &other),
+        pane("w1:t4", &outside),
+        pane("w1:t4", &inside),
+    ]));
+    let items: Vec<(u64, Value)> = (1..=5).map(|number| (number, Value::Null)).collect();
+    let reply = herdr.run("show", request("show", &items));
+    assert_eq!(
+        linked(&reply),
+        [1, 4],
+        "#2 is outside any checkout, #3 is in acme/other, #5 has no pane"
+    );
+}
+
+#[test]
+fn an_item_keeps_an_open_tab_and_trades_a_closed_one_for_its_named_tab() {
+    let Some(herdr) = Herdr::new("kept") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    herdr.tabs(json!([
+        tab("w1:t1", "work"),
+        tab("w1:t2", "#896"),
+        tab("w1:t3", "#897"),
+        tab("w1:t4", "#898"),
+    ]));
+    herdr.panes(json!(
+        ["w1:t2", "w1:t3", "w1:t4"].map(|id| pane(id, &rocket))
+    ));
+    let reply = herdr.run(
+        "show",
+        request(
+            "show",
+            &[
+                (896, json!({"tab": "w1:t1"})),
+                (897, json!({"tab": "w1:t9"})),
+                (
+                    898,
+                    json!({"tab": "m1:t1", "machine": "m1", "machine_label": "farm"}),
+                ),
+            ],
+        ),
+    );
+    assert_eq!(
+        linked(&reply),
+        [897],
+        "#896's tab is open, and #898's machine did not answer"
+    );
+    assert_eq!(reply.data[&897], json!({"tab": "w1:t3"}));
+    assert_eq!(reply.show[&896].line, "agent working · rocket › work");
+    assert_eq!(reply.show[&897].line, "agent working · rocket › #897");
+    assert_eq!(reply.show[&898].line, "farm did not answer");
+}
+
+#[test]
+fn show_links_nothing_when_herdr_is_not_running() {
+    let Some(herdr) = Herdr::new("not-running") else {
+        return;
+    };
+    herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    let reply = herdr.run(
+        "show",
+        request(
+            "show",
+            &[(896, Value::Null), (897, json!({"tab": "w1:t9"}))],
+        ),
+    );
+    assert!(reply.data.is_empty());
+    assert_eq!(reply.show[&896].line, "No tab. Press h to make one.");
+    assert_eq!(reply.show[&897].line, "herdr is not running");
+}
+
+#[test]
+fn two_named_tabs_link_nothing_and_say_so() {
+    let Some(herdr) = Herdr::new("two") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    herdr.tabs(json!([tab("w1:t1", "#896"), tab("w1:t2", "#896 parser")]));
+    herdr.panes(json!([pane("w1:t1", &rocket), pane("w1:t2", &rocket)]));
+    let reply = herdr.run("show", request("show", &[(896, Value::Null)]));
+    assert!(reply.data.is_empty());
+    let shown = &reply.show[&896];
+    assert_eq!(shown.mark, None);
+    assert_eq!(
+        shown.line,
+        "2 tabs are named #896. Rename all but one to link it."
+    );
+}
+
+#[test]
+fn go_links_and_focuses_the_one_named_tab() {
+    let Some(herdr) = Herdr::new("go-one") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    herdr.tabs(json!([tab("w1:t3", "#896 parser")]));
+    herdr.panes(json!([pane("w1:t3", &rocket)]));
+    for data in [Value::Null, json!({"tab": "w1:t9"})] {
+        let reply = herdr.run("go", request("go", &[(896, data)]));
+        assert_eq!(reply.data[&896], json!({"tab": "w1:t3"}));
+        assert_eq!(
+            reply.message.as_deref(),
+            Some("Linked #896 to herdr tab #896 parser")
+        );
+        assert_eq!(reply.tone, Tone::Good);
+        assert_eq!(reply.pick, None);
+    }
+    assert!(
+        herdr.calls().contains("tab focus w1:t3\n"),
+        "{}",
+        herdr.calls()
+    );
+}
+
+#[test]
+fn go_offers_each_named_tab_first_when_there_are_two() {
+    let Some(herdr) = Herdr::new("go-two") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    herdr.tabs(json!([tab("w1:t1", "#896"), tab("w1:t2", "#896 parser")]));
+    herdr.panes(json!([pane("w1:t1", &rocket), pane("w1:t2", &rocket)]));
+    let reply = herdr.run("go", request("go", &[(896, Value::Null)]));
+    assert!(reply.data.is_empty());
+    let pick = reply.pick.expect("a pick");
+    let items: Vec<(&str, &str)> = pick
+        .items
+        .iter()
+        .map(|item| (item.label.as_str(), item.detail.as_str()))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("Use tab #896", "rocket"),
+            ("Use tab #896 parser", "rocket"),
+            ("rocket", "local"),
+        ]
+    );
+    assert_eq!(
+        pick.items[1].value,
+        json!({"tab": "w1:t2", "label": "#896 parser"})
+    );
+}
+
+#[test]
+fn create_with_a_picked_tab_says_which_tab_it_linked() {
+    let Some(herdr) = Herdr::new("create") else {
+        return;
+    };
+    herdr.tabs(json!([tab("w1:t2", "#896 parser")]));
+    let mut picked = request("create", &[(896, Value::Null)]);
+    picked["picked"] = json!({"tab": "w1:t2", "label": "#896 parser"});
+    let reply = herdr.run("create", picked);
+    assert_eq!(reply.data[&896], json!({"tab": "w1:t2"}));
+    assert_eq!(
+        reply.message.as_deref(),
+        Some("Linked #896 to herdr tab #896 parser")
+    );
+
+    let mut unit = request("create", &[(130, Value::Null)]);
+    unit["picked"] = json!({"tab": "w1:t2", "from": 12});
+    let reply = herdr.run("create", unit);
+    assert_eq!(
+        reply.message.as_deref(),
+        Some("Linked #130 to the tab of #12")
+    );
+}
+
+/// Saves machine `m1`, labelled `mac`, which herdr reaches with `ssh mac`, and `m2`, which is
+/// turned off.
+fn saved_machines(herdr: &Herdr) {
+    herdr.write(
+        "machines.json",
+        json!([
+            {"id": "m1", "label": "mac", "enabled": true, "target": "mac"},
+            {"id": "m2", "label": "off", "enabled": false, "target": "off"},
+        ]),
+    );
+    herdr.write(
+        "m1/workspaces.json",
+        json!({"result": {"workspaces": [{"workspace_id": "w1", "label": "engine"}]}}),
+    );
+}
+
+#[test]
+fn show_links_a_tab_on_a_saved_machine_and_asks_its_git_once() {
+    let Some(herdr) = Herdr::new("saved") else {
+        return;
+    };
+    // The fake ssh runs here, so the folders on "mac" are folders here.
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    let other = herdr.checkout("other", "git@github.com:acme/other.git");
+    saved_machines(&herdr);
+    herdr.write(
+        "m1/tabs.json",
+        json!({"result": {"tabs": [tab("w1:t21", "#909"), tab("w1:t22", "#910")]}}),
+    );
+    herdr.write(
+        "m1/panes.json",
+        json!({"result": {"panes": [pane("w1:t21", &rocket), pane("w1:t22", &other)]}}),
+    );
+    let request = request("show", &[(909, Value::Null), (910, Value::Null)]);
+    let reply = herdr.run("show", request.clone());
+    assert_eq!(
+        reply.data[&909],
+        json!({"tab": "w1:t21", "machine": "m1", "machine_label": "mac"})
+    );
+    assert_eq!(linked(&reply), [909], "#910's tab is in acme/other");
+    assert_eq!(reply.show[&909].line, "agent working · mac: engine › #909");
+    let ssh = herdr.ssh_calls();
+    assert_eq!(ssh.len(), 2, "one for each folder: {ssh:?}");
+    assert!(
+        ssh.iter().all(|call| call.contains(" mac git -C ")),
+        "{ssh:?}"
+    );
+    assert!(!herdr.calls().contains("--machine m2"), "m2 is turned off");
+
+    herdr.run("show", request);
+    assert_eq!(herdr.ssh_calls().len(), 2, "both answers were kept");
+}
+
+#[test]
+fn a_saved_machine_that_hangs_holds_show_up_for_a_second_then_is_left_alone() {
+    let Some(herdr) = Herdr::new("hang") else {
+        return;
+    };
+    saved_machines(&herdr);
+    herdr.write("m1/hang", json!(true));
+    let request = request("show", &[(909, Value::Null)]);
+    let started = Instant::now();
+    let reply = herdr.run("show", request.clone());
+    assert!(
+        started.elapsed() < Duration::from_millis(1900),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(reply.show[&909].line, "No tab. Press h to make one.");
+
+    let started = Instant::now();
+    herdr.run("show", request);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        herdr.calls().matches("--machine m1 tab list").count(),
+        1,
+        "not asked again within a minute"
+    );
+}
+
+#[test]
+fn a_saved_machine_an_item_has_a_tab_on_still_gets_two_seconds() {
+    let Some(herdr) = Herdr::new("hang-linked") else {
+        return;
+    };
+    saved_machines(&herdr);
+    herdr.write("m1/hang", json!(true));
+    let started = Instant::now();
+    let data = json!({"tab": "w1:t21", "machine": "m1", "machine_label": "mac"});
+    let reply = herdr.run("show", request("show", &[(909, data)]));
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    assert_eq!(reply.show[&909].line, "mac did not answer");
+    assert!(reply.data.is_empty());
+}
