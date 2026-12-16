@@ -219,7 +219,7 @@ Every field may be left out, and so may the whole reply.
 |---|---|
 | `message` | Shown in the key bar for a few seconds. The message of a `show` reply is not shown. |
 | `tone` | `good`, `info` (the default) or `bad`: the message's color. |
-| `data` | By number of a pull request or an issue: JSON to keep in place of what was kept. `null` removes it. Items it leaves out keep their data. |
+| `data` | By number of a pull request or an issue: JSON to keep in place of what was kept. `null` removes it. Items it leaves out keep their data. A `show` reply can have it too; gh-tui keeps it without asking for another `show`. |
 | `show` | By number: what to draw. A `show` reply replaces everything the plugin drew; another reply changes only the items it names. |
 | `pick` | A list to pick one item from. See [Picks](#picks). A `show` reply cannot have one. |
 | `reader` | Files to read, one to a tab. See [Readers](#readers). A `show` reply cannot have one, nor can a reply with a `pick`. |
