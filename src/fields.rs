@@ -21,6 +21,10 @@ const PLUGIN: &str = "plugin.";
 
 const MANUAL: &str = "manual";
 
+/// The field that gives a unit its stage, whose rule names the part whose plugin marks the
+/// unit shows.
+const STAGE: &str = "stage";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Pr,
@@ -222,7 +226,11 @@ pub struct Field {
 #[derive(Clone, Debug)]
 enum Source {
     Builtin(fn(Item, &Context) -> Option<Value>),
-    Mark(String),
+    Mark {
+        plugin: String,
+        /// Says which part's mark a unit shows.
+        stage: Option<Arc<computed::Field>>,
+    },
     Stored,
     Computed(Arc<computed::Field>),
     Manual(Vec<Arc<computed::Field>>),
@@ -234,7 +242,7 @@ impl Field {
     pub fn value(&self, item: Item, cx: &Context) -> Option<Value> {
         let value = match &self.source {
             Source::Builtin(get) => get(item, cx),
-            Source::Mark(plugin) => mark(plugin, item, cx),
+            Source::Mark { .. } => Some(Value::Text(self.shown(item, cx)?.1.mark?.to_string())),
             Source::Stored => self.stored(item, cx),
             Source::Computed(field) => field.read(item, cx),
             Source::Manual(fields) => manual(fields, item, cx),
@@ -244,15 +252,48 @@ impl Field {
 
     pub fn plugin(&self) -> Option<&str> {
         match &self.source {
-            Source::Mark(plugin) => Some(plugin),
+            Source::Mark { plugin, .. } => Some(plugin),
             Source::Builtin(_) | Source::Stored | Source::Computed(_) | Source::Manual(_) => None,
         }
+    }
+
+    /// For a plugin's field: what the plugin shows for `item`, with the number of the item
+    /// it shows it for. A unit shows the mark of the pull request that gives it its stage,
+    /// else of its issue, else of another of its pull requests.
+    pub fn shown<'c>(&self, item: Item, cx: &Context<'c>) -> Option<(u64, &'c Shown)> {
+        let Source::Mark { plugin, stage } = &self.source else {
+            return None;
+        };
+        let (_, shown) = cx.marks.iter().find(|(name, _)| name == plugin)?;
+        let Item::Unit(unit) = item else {
+            let number = match item {
+                Item::Pr(row) => row.pr.number,
+                Item::Issue(row) => row.issue.number,
+                Item::Merged(_) | Item::Unit(_) => return None,
+            };
+            return Some((number, shown.get(&number)?));
+        };
+        let staged = stage
+            .as_ref()
+            .and_then(|stage| stage.rule(item, cx))
+            .map(|(_, rule)| rule.picks(item, cx, Part::Pr))
+            .unwrap_or_default();
+        let issues = unit.issues.iter().map(|row| row.issue.number);
+        let prs = unit.prs.iter().map(|row| row.pr.number);
+        staged
+            .into_iter()
+            .chain(issues)
+            .chain(prs)
+            .find_map(|number| {
+                let shown = shown.get(&number)?;
+                shown.mark.map(|_| (number, shown))
+            })
     }
 
     pub fn computed(&self) -> Option<&computed::Field> {
         match &self.source {
             Source::Computed(field) => Some(field),
-            Source::Builtin(_) | Source::Mark(_) | Source::Stored | Source::Manual(_) => None,
+            Source::Builtin(_) | Source::Mark { .. } | Source::Stored | Source::Manual(_) => None,
         }
     }
 
@@ -298,7 +339,8 @@ impl Registry {
     pub fn new<'p>(plugins: impl IntoIterator<Item = (&'p str, char)>) -> Self {
         let shipped = computed::Computed::default();
         let mut registry = Self::builtin([]).with_computed(shipped.fields());
-        registry.fields.extend(marks(plugins));
+        let stage = shipped.fields().iter().find(|field| field.key == STAGE);
+        registry.fields.extend(marks(plugins, stage));
         registry
     }
 
@@ -309,7 +351,7 @@ impl Registry {
         fields.extend(signals());
         fields.extend(on_units());
         fields.push(by_hand());
-        fields.extend(marks(plugins));
+        fields.extend(marks(plugins, None));
         Self { fields }
     }
 
@@ -332,6 +374,13 @@ impl Registry {
         computed: impl IntoIterator<Item = &'c Arc<computed::Field>>,
     ) -> Self {
         for field in computed {
+            if field.key == STAGE {
+                for other in &mut self.fields {
+                    if let Source::Mark { stage, .. } = &mut other.source {
+                        *stage = Some(Arc::clone(field));
+                    }
+                }
+            }
             if let Some(Source::Manual(fields)) = self
                 .fields
                 .iter_mut()
@@ -396,14 +445,20 @@ impl Registry {
     }
 }
 
-fn marks<'p>(plugins: impl IntoIterator<Item = (&'p str, char)>) -> impl Iterator<Item = Field> {
-    plugins.into_iter().map(|(name, heading)| Field {
+fn marks<'p>(
+    plugins: impl IntoIterator<Item = (&'p str, char)>,
+    stage: Option<&Arc<computed::Field>>,
+) -> impl Iterator<Item = Field> {
+    plugins.into_iter().map(move |(name, heading)| Field {
         key: format!("{PLUGIN}{name}"),
         aliases: &[],
         name: heading.to_string(),
         ty: Type::Text,
         only: Some(Kind::Pr),
-        source: Source::Mark(name.to_owned()),
+        source: Source::Mark {
+            plugin: name.to_owned(),
+            stage: stage.cloned(),
+        },
     })
 }
 
@@ -733,17 +788,6 @@ fn standing<'c>(item: Item, cx: &Context<'c>) -> Option<Standing<'c>> {
 /// The number an item's own records are kept under.
 fn own(item: Item) -> Option<u64> {
     (item.kind() != Kind::Unit).then(|| item.number())
-}
-
-fn mark(plugin: &str, item: Item, cx: &Context) -> Option<Value> {
-    let (_, shown) = cx.marks.iter().find(|(name, _)| *name == plugin)?;
-    let number = match item {
-        Item::Pr(row) => row.pr.number,
-        Item::Issue(row) => row.issue.number,
-        Item::Merged(_) | Item::Unit(_) => return None,
-    };
-    let mark = shown.get(&number)?.mark?;
-    Some(Value::Text(mark.to_string()))
 }
 
 fn involved(item: Item) -> Vec<String> {

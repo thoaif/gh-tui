@@ -4,7 +4,7 @@
 # Units I implement, as Reviewing shows the ones I review.
 [view.doing]
 filter = "is:unit role:implementer"
-columns = ["refs", "title", "stage", "next", "updated"]
+columns = ["refs", "plugin.*", "title", "stage", "next", "updated"]
 drop = ["updated", "next"]
 tiles = "stage"
 

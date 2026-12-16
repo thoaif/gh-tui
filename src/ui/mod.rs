@@ -13,6 +13,7 @@ mod issues;
 mod list;
 mod picker;
 mod preview;
+mod reader;
 mod rule;
 mod stacks;
 mod tab;
@@ -25,7 +26,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -46,7 +46,7 @@ use ratatui::{DefaultTerminal, Frame};
 use crate::config::{Config, ReadWhen};
 use crate::fields::{Item, Kind as ItemKind, Registry};
 use crate::model::{IssueRef, Issues, Merged, MergedPr, Snapshot};
-use crate::plugins::{self, Answer, Host, Plugin, Reply, Shown};
+use crate::plugins::{self, About, Answer, Host, Plugin, Reply, Shown};
 use crate::records::{self, Change, Kind, Record, Records, Seen, basis, issue_basis};
 use crate::rules::{self, IssueRow, RepoRules, Row, Stack};
 use crate::stored::{self, StoredField};
@@ -75,7 +75,7 @@ pub fn run(repo: String, config: &Config, config_path: Option<PathBuf>) -> Resul
     app.pictures.picker = ratatui_gfm::Picker::from_query_stdio().ok();
     let enhanced = setup_input();
     app.start();
-    let result = app.run_loop(&mut terminal);
+    let result = app.run_loop(&mut terminal, enhanced);
     teardown_input(enhanced);
     ratatui::restore();
     result
@@ -85,12 +85,7 @@ pub fn run(repo: String, config: &Config, config_path: Option<PathBuf>) -> Resul
 /// protocol, which tells Ctrl+Enter from Enter. A panic turns them off again.
 fn setup_input() -> bool {
     let enhanced = matches!(terminal::supports_keyboard_enhancement(), Ok(true));
-    let mut out = std::io::stdout();
-    let _ = execute!(out, EnableMouseCapture, EnableBracketedPaste);
-    if enhanced {
-        let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
-        let _ = execute!(out, PushKeyboardEnhancementFlags(flags));
-    }
+    enable_input(enhanced);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // The preview catches a panic in what it renders and shows it as an error.
@@ -101,6 +96,15 @@ fn setup_input() -> bool {
         previous(info);
     }));
     enhanced
+}
+
+fn enable_input(enhanced: bool) {
+    let mut out = std::io::stdout();
+    let _ = execute!(out, EnableMouseCapture, EnableBracketedPaste);
+    if enhanced {
+        let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+        let _ = execute!(out, PushKeyboardEnhancementFlags(flags));
+    }
 }
 
 fn teardown_input(enhanced: bool) {
@@ -156,11 +160,14 @@ enum Action {
     Assign,
     /// Opens the selected pull request or issue, rendered.
     Preview,
-    /// Switches the preview between Mocha and Latte.
+    /// Switches the preview, or the reader, between Mocha and Latte.
     PreviewTheme,
     /// Unfolds a pull request's resolved threads and what bots wrote, or folds them.
     Unfold,
     ClosePreview,
+    /// Shows a file of the reader, by its place.
+    ReadTab(usize),
+    CloseReader,
     /// Goes from an issue to the pull request that will close it.
     GoToFix,
     /// Goes from a pull request to the issue it will close.
@@ -297,6 +304,14 @@ pub struct App {
     preview: Option<preview::Preview>,
     /// The preview shows Latte, for the rest of the session.
     preview_light: bool,
+    /// Files a plugin asked to show, in tabs.
+    reader: Option<reader::Reader>,
+    /// A file to hand the terminal to the editor for, before the next frame.
+    editing: Option<PathBuf>,
+    /// The editor `e` runs in the reader, in place of `$VISUAL` or `$EDITOR`.
+    editor_command: Option<String>,
+    /// The part of a unit in focus that the open pick's plugin was sent with the unit.
+    pick_focus: Option<u64>,
     /// What the previews fetch and draw in the background, kept for the session.
     pictures: preview::Pictures,
     /// The terminal shows 24-bit color.
@@ -391,6 +406,10 @@ impl App {
             rule: None,
             preview: None,
             preview_light: config.preview_theme == crate::config::Theme::Light,
+            reader: None,
+            editing: None,
+            editor_command: None,
+            pick_focus: None,
             pictures: preview::Pictures::new(),
             truecolor: theme::truecolor(),
             last_tag: 0,
@@ -413,6 +432,11 @@ impl App {
 
     pub fn set_config_path(&mut self, path: Option<PathBuf>) {
         self.config_path = path;
+    }
+
+    /// Runs `command` to edit a file in the reader, in place of `$VISUAL` or `$EDITOR`.
+    pub fn set_editor(&mut self, command: &str) {
+        self.editor_command = Some(command.to_owned());
     }
 
     /// For drawing without a terminal: measures ages from `now` and draws in 24-bit color,
@@ -778,7 +802,7 @@ impl App {
         }
     }
 
-    fn run_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+    fn run_loop(&mut self, terminal: &mut DefaultTerminal, enhanced: bool) -> Result<()> {
         loop {
             self.take_events();
             terminal.draw(|frame| self.render(frame))?;
@@ -788,11 +812,22 @@ impl App {
             if self.quit {
                 return Ok(());
             }
+            if let Some(path) = self.editing.take() {
+                teardown_input(enhanced);
+                ratatui::restore();
+                let edited = self.run_editor(&path);
+                terminal::enable_raw_mode()?;
+                execute!(std::io::stdout(), terminal::EnterAlternateScreen)?;
+                enable_input(enhanced);
+                terminal.clear()?;
+                self.edited(&path, edited);
+                continue;
+            }
             // Often enough for the spinner and for "read 3 min ago", and to take a
             // plugin's answer soon after it comes.
             let plugins_busy = self.host.as_ref().is_some_and(Host::busy);
             let busy = self.fetching || self.toast.is_some() || plugins_busy;
-            let wait = if busy || self.preview_busy() {
+            let wait = if busy || self.preview_busy() || self.reader_busy() {
                 Duration::from_millis(90)
             } else {
                 Duration::from_millis(500)
@@ -1417,18 +1452,9 @@ impl App {
         let Some((number, url)) = self.selected_link() else {
             return;
         };
-        let spawned = Command::new("xdg-open")
-            .arg(&url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match spawned {
-            Ok(mut child) => {
-                std::thread::spawn(move || child.wait());
-                self.toast(format!("Opened #{number} in the browser"), Tone::Info);
-            }
-            Err(e) => self.toast(format!("Could not run xdg-open: {e}"), Tone::Bad),
+        match reader::open_with_system(url.as_ref()) {
+            Ok(()) => self.toast(format!("Opened #{number} in the browser"), Tone::Info),
+            Err(e) => self.toast(e, Tone::Bad),
         }
     }
 
@@ -1511,6 +1537,7 @@ impl App {
         let mut items = plugins::Items {
             prs: Vec::new(),
             issues: plugin.acts_on(Kind::Issue).then(Vec::new),
+            focus: None,
         };
         for &number in numbers {
             if let Some(row) = self.row(number).filter(|_| plugin.acts_on(Kind::Pr)) {
@@ -1522,30 +1549,31 @@ impl App {
         items
     }
 
-    /// Sends plugin `index` the action about items `numbers`, with the value of the item
-    /// `picked` when the action is the one a pick named.
+    /// Sends plugin `index` the action about the items of `about`, with the value of the
+    /// item `picked` when the action is the one a pick named.
     fn call_plugin(
         &mut self,
         index: usize,
         action: &str,
-        numbers: &[u64],
+        about: About,
         picked: Option<&serde_json::Value>,
     ) {
-        let items = self.sent(index, numbers);
+        let mut items = self.sent(index, &about.numbers);
+        items.focus = about.focus;
         let input = plugins::request(&self.repo, action, &items, picked, None);
         if action != plugins::SHOW {
             let asking = asking(&self.plugins[index].plugin.name);
             self.toast(asking, Tone::Info);
         }
         match &self.host {
-            Some(host) => host.call(index, action, numbers.to_vec(), input),
+            Some(host) => host.call(index, action, about, input),
             None => {
                 let reply = plugins::run(&self.plugins[index].plugin, action, &input)
                     .map_err(|e| format!("{e:#}"));
                 self.answer(Answer {
                     plugin: index,
                     action: action.to_owned(),
-                    numbers: numbers.to_vec(),
+                    about,
                     tag: 0,
                     reply,
                 });
@@ -1555,11 +1583,12 @@ impl App {
 
     /// Starts loading the items of a pick's source, at once and beside any other call, so
     /// that the picker can show the items it has meanwhile.
-    fn start_load(&mut self, index: usize, numbers: &[u64], load: &plugins::Load, tag: u64) {
-        let items = self.sent(index, numbers);
+    fn start_load(&mut self, index: usize, about: About, load: &plugins::Load, tag: u64) {
+        let mut items = self.sent(index, &about.numbers);
+        items.focus = about.focus;
         let input = plugins::request(&self.repo, &load.action, &items, None, Some(&load.value));
         match &self.host {
-            Some(host) => host.call_now(index, &load.action, numbers.to_vec(), input, tag),
+            Some(host) => host.call_now(index, &load.action, about, input, tag),
             None => {
                 let reply = plugins::run(&self.plugins[index].plugin, &load.action, &input)
                     .map_err(|e| format!("{e:#}"));
@@ -1596,17 +1625,49 @@ impl App {
             .map(|row| row.pr.number)
             .chain(issues.map(|row| row.issue.number))
             .collect();
-        self.call_plugin(index, plugins::SHOW, &numbers, None);
+        self.call_plugin(index, plugins::SHOW, About::from(numbers), None);
     }
 
-    /// Runs a plugin's key on the item in focus, when the plugin acts on its kind.
+    /// Runs a plugin's key on the item in focus, when the plugin acts on its kind. A
+    /// plugin that asks for whole units is sent every open part of a unit that it acts
+    /// on, with the part in focus.
     fn press_plugin_key(&mut self, key: usize) {
-        let Some(id) = self.target().filter(|&id| self.item(id).is_some()) else {
-            return;
-        };
         let (index, key) = &self.plugin_keys[key];
         let (index, action) = (*index, key.action.clone());
         let plugin = &self.plugins[index].plugin;
+        let unit = self.here().selected.filter(|id| id.kind == ItemKind::Unit);
+        if plugin.whole_units
+            && let Some(unit) = unit
+        {
+            let about = {
+                let all = self.parts();
+                let Some(parts) = all.iter().find(|parts| parts.unit.key() == unit.number) else {
+                    return;
+                };
+                let issues = parts.issues.iter().map(|row| row.issue.number);
+                let prs = parts.prs.iter().map(|row| row.pr.number);
+                let numbers: Vec<u64> = issues
+                    .filter(|_| plugin.acts_on(Kind::Issue))
+                    .chain(prs.filter(|_| plugin.acts_on(Kind::Pr)))
+                    .collect();
+                let focus = self.focus(parts).map(|id| id.number);
+                let focus = focus.filter(|focus| numbers.contains(focus));
+                About {
+                    focus: focus.or(numbers.first().copied()),
+                    numbers,
+                }
+            };
+            if about.numbers.is_empty() {
+                let message = format!("{} acts on no open part of #{}", plugin.name, unit.number);
+                self.toast(message, Tone::Info);
+            } else {
+                self.call_plugin(index, &action, about, None);
+            }
+            return;
+        }
+        let Some(id) = self.target().filter(|&id| self.item(id).is_some()) else {
+            return;
+        };
         let (kind, other) = match id.kind {
             ItemKind::Issue => (Kind::Issue, "pull requests"),
             _ => (Kind::Pr, "issues"),
@@ -1615,7 +1676,11 @@ impl App {
             self.toast(format!("{} acts on {other} only", plugin.name), Tone::Info);
             return;
         }
-        self.call_plugin(index, &action, &[id.number], None);
+        let about = About {
+            numbers: vec![id.number],
+            focus: plugin.whole_units.then_some(id.number),
+        };
+        self.call_plugin(index, &action, about, None);
     }
 
     /// Whether plugin `index`'s keys work in `tab`.
@@ -1663,7 +1728,12 @@ impl App {
             self.toast(format!("#{asked} is no longer open"), Tone::Bad);
             return;
         }
-        self.call_plugin(plugin, &action, &numbers, Some(&value));
+        let focus = self
+            .pick_focus
+            .take()
+            .filter(|focus| numbers.contains(focus));
+        let about = About { numbers, focus };
+        self.call_plugin(plugin, &action, about, Some(&value));
     }
 
     /// Takes a plugin's answer: keeps its data, draws its marks and shows its message.
@@ -1671,7 +1741,7 @@ impl App {
         let Answer {
             plugin: index,
             action,
-            numbers,
+            about,
             tag,
             reply,
         } = answer;
@@ -1694,6 +1764,7 @@ impl App {
             show: shown,
             pick,
             items: _,
+            reader,
         } = match reply {
             Ok(reply) => reply,
             Err(e) => {
@@ -1758,6 +1829,24 @@ impl App {
             };
             self.toast(message, tone);
         }
+        if let Some(reader) = reader {
+            let open = if self.editor.is_some() {
+                Some("a note")
+            } else if self.picker.is_some() {
+                Some("a list to pick from")
+            } else if self.confirm.is_some() || self.rule.is_some() {
+                Some("a question")
+            } else {
+                None
+            };
+            match open {
+                Some(open) => self.toast(
+                    format!("Plugin {name} asked to show files, but {open} is open"),
+                    Tone::Bad,
+                ),
+                None => self.open_reader(index, reader),
+            }
+        }
         if let Some(pick) = pick {
             if self.editor.is_some() {
                 self.toast(
@@ -1777,12 +1866,13 @@ impl App {
                     .collect();
                 let purpose = Purpose::Plugin {
                     plugin: index,
-                    numbers: numbers.clone(),
+                    numbers: about.numbers.clone(),
                     action: pick.action.clone(),
                 };
                 self.picker = Some(Picker::new(purpose, pick, &tags));
+                self.pick_focus = about.focus;
                 for (load, tag) in loads.iter().zip(tags) {
-                    self.start_load(index, &numbers, load, tag);
+                    self.start_load(index, about.clone(), load, tag);
                 }
             }
         }
@@ -1797,10 +1887,9 @@ impl App {
 
     /// What plugin `index` draws for pull request `number`, when it draws anything.
     fn plugin_shown(&self, index: usize, number: u64) -> Option<&Shown> {
-        self.plugins[index]
-            .shown
-            .get(&number)
-            .filter(|shown| shown.mark.is_some() || !shown.line.trim().is_empty())
+        self.plugins[index].shown.get(&number).filter(|shown| {
+            shown.mark.is_some() || !shown.line.trim().is_empty() || !shown.rows.is_empty()
+        })
     }
 
     fn open_editor(&mut self) {
@@ -1903,9 +1992,16 @@ impl App {
             Action::Note => self.open_editor(),
             Action::Assign => self.ask_to_assign(),
             Action::Preview => self.open_preview(),
+            Action::PreviewTheme if self.reader.is_some() => self.toggle_reader_theme(),
             Action::PreviewTheme => self.toggle_preview_theme(),
             Action::Unfold => self.toggle_unfolded(),
             Action::ClosePreview => self.preview = None,
+            Action::ReadTab(at) => {
+                if let Some(reader) = &mut self.reader {
+                    reader.go(at);
+                }
+            }
+            Action::CloseReader => self.reader = None,
             Action::GoToFix => self.go_to_fix(),
             Action::GoToIssue => {
                 if let Some(number) = self.selected_row().map(|row| row.pr.number) {
@@ -2012,6 +2108,12 @@ impl App {
         if self.preview.is_some() {
             if !ctrl && !alt {
                 self.preview_key(key);
+            }
+            return;
+        }
+        if self.reader.is_some() {
+            if !ctrl && !alt {
+                self.reader_key(key);
             }
             return;
         }
@@ -2194,6 +2296,10 @@ impl App {
                     self.scroll_preview(if down { 3 } else { -3 });
                     return;
                 }
+                if let Some(reader) = &mut self.reader {
+                    reader.scroll(if down { 3 } else { -3 });
+                    return;
+                }
                 if self.detail_area.is_some_and(|area| area.contains(at)) {
                     self.act(Action::ScrollDetail(if down { 3 } else { -3 }));
                 } else {
@@ -2290,7 +2396,8 @@ impl App {
             || self.picker.is_some()
             || self.confirm.is_some()
             || self.rule.is_some()
-            || self.preview.is_some();
+            || self.preview.is_some()
+            || self.reader.is_some();
         let focus = !popup && !over && !self.searching;
         let side_width = if side {
             (area.width * 36 / 100).clamp(40, 56)
@@ -2352,6 +2459,9 @@ impl App {
         self.key_bar(frame, keys);
         if self.preview.is_some() {
             self.render_preview(frame, area);
+        }
+        if self.reader.is_some() {
+            self.render_reader(frame, area);
         }
         if self.help_open {
             self.help(frame, area);

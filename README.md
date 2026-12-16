@@ -571,8 +571,9 @@ gh-tui list --view issues --filter "label:bug" --json
 
 A plugin is a program that adds keys, asks you to pick from a list (a popup that you
 search as in fzf, and that fills in as slower sources answer), draws one character in each
-pull request's row and one row in its details, and keeps a little JSON about each pull
-request. A plugin can ask for issues too, and then does the same for them. It is a folder in
+pull request's row and a few rows in its details, opens files in a reader with a tab for
+each, and keeps a little JSON about each pull request. A plugin can ask for issues too, and
+then does the same for them, and for the whole of a unit of work. It is a folder in
 `~/.config/gh-tui/plugins/` with a `plugin.json`, in any language.
 [docs/plugins.md](docs/plugins.md) is the protocol.
 
@@ -587,6 +588,17 @@ told.
 ```
 mkdir -p ~/.config/gh-tui/plugins
 ln -s "$PWD/plugins/herdr" ~/.config/gh-tui/plugins/herdr
+```
+
+[`plugins/notes-dir`](plugins/notes-dir) reads the notes kept for a pull request or an issue
+in `~/notes/projects/OWNER/NAME/PR-NUMBER/` or `Issue-NUMBER/`, such as an agent's reviews,
+patches and logs. Its `≡` column marks the items that have notes, their details list the
+files, and `N` opens them in a reader, one file to a tab: Markdown rendered as the preview
+renders it, and any other text coloured as code. On a unit of work, `N` opens the notes of
+every part, the issue's first.
+
+```
+ln -s "$PWD/plugins/notes-dir" ~/.config/gh-tui/plugins/notes-dir
 ```
 
 A plugin runs as you. Read one before you install it.
@@ -631,8 +643,13 @@ A plugin's keys come after `n` in the key bar, under the plugin's name, and in t
 list. A plugin cannot take a key that gh-tui uses in a view where the plugin's keys work,
 such as `l` or a tile's number. A plugin acts on pull requests, and on issues too when it
 asks for them. Its keys work in each view that shows a kind of item it acts on, and act on
-the selected item, or in a unit on the part in focus. On an item of another kind, the key
-bar says the plugin does not act on it.
+the selected item, or in a unit on the part in focus, or on every part when the plugin asks
+for whole units. On an item of another kind, the key bar says the plugin does not act on it.
+
+In a plugin's reader, `Tab` and `Shift+Tab` go to the next file and the one before, `1` to
+`9` to that file, `j` `k` `Space` `PgUp` `PgDn` `g` `G` scroll, `t` switches light and dark,
+`e` edits the file in `$VISUAL` or `$EDITOR`, `n` writes a note, `y` copies the file's path,
+`o` opens the file, and `Esc` closes it.
 
 `Ctrl+Enter` saves a note too in terminals with the kitty keyboard protocol, such as kitty,
 WezTerm, foot and Ghostty. Elsewhere a terminal sends it as a plain `Enter`.

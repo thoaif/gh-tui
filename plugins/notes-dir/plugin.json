@@ -1,0 +1,10 @@
+{
+  "protocol": 1,
+  "name": "notes-dir",
+  "run": ["./gh-tui-notes-dir"],
+  "heading": "≡",
+  "show_every": 10,
+  "kinds": ["pr", "issue"],
+  "whole_units": true,
+  "keys": [{ "key": "N", "action": "open", "help": "Read the notes folder, in tabs" }]
+}

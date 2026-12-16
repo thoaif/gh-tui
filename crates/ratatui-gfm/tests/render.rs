@@ -242,6 +242,43 @@ fn code_blocks_fill_the_width_with_the_language_at_the_top() {
 }
 
 #[test]
+fn a_whole_file_is_one_code_block_coloured_by_its_extension() {
+    let theme = Theme::mocha();
+    let options = Options {
+        width: 16,
+        theme: &theme,
+        repo: None,
+    };
+    let lines: Vec<Line> = ratatui_gfm::code("-old\n```\n+new\n", "patch", &options)
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Line(line) => Some(line),
+            Item::Picture(_) => None,
+        })
+        .collect();
+    let texts: Vec<String> = lines.iter().map(text).collect();
+    assert_eq!(
+        texts,
+        [
+            "          patch ",
+            " -old           ",
+            " ```            ",
+            " +new           ",
+            "                ",
+        ],
+        "a fence in the file is only text"
+    );
+    let fg = |row: usize, word: &str| {
+        let mut spans = lines[row].spans.iter();
+        spans
+            .find(|span| span.content.contains(word))
+            .and_then(|span| span.style.fg)
+    };
+    assert_eq!(fg(1, "old"), Some(Color::Rgb(0xf3, 0x8b, 0xa8)), "red");
+    assert_eq!(fg(3, "new"), Some(Color::Rgb(0xa6, 0xe3, 0xa1)), "green");
+}
+
+#[test]
 fn long_code_lines_wrap_instead_of_being_cut() {
     let texts: Vec<String> = lines("```\nabcdefghij\n```", 8).iter().map(text).collect();
     assert_eq!(texts[1..3], [" abcdef ", " ghij   "]);

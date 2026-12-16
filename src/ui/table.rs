@@ -548,12 +548,8 @@ impl App {
                 spans
             }
             (Draw::Mark, Value::Text(mark)) => {
-                let shown = cx
-                    .marks
-                    .iter()
-                    .find(|(plugin, _)| Some(*plugin) == field.plugin())
-                    .and_then(|(_, shown)| shown.get(&item.number()));
-                let color = shown.map_or(p.text, |shown| self.mark_color(shown));
+                let shown = field.shown(item, cx);
+                let color = shown.map_or(p.text, |(_, shown)| self.mark_color(shown));
                 vec![Span::styled(mark, color)]
             }
             (_, value) => self.by_type(field, value, cx),
