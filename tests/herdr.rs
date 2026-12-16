@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use gh_tui::plugins::{Reply, Tone};
+use gh_tui::plugins::{Hue, Reply, Tone};
 use serde_json::{Value, json};
 
 /// Answers as herdr 0.9.5 does, from the JSON files beside it, and writes each call to
 /// `calls`. With no `tabs.json`, it prints nothing, as when herdr is not running. With
 /// `--machine ID`, it answers from the folder `ID`, and hangs when that folder has a file
-/// `hang`.
+/// `hang`. `--help` names `config.toml` beside it as its config.
 const HERDR: &str = r#"#!/usr/bin/env bash
 dir=$(dirname "$0")
 echo "$*" >>"$dir/calls"
@@ -27,6 +27,7 @@ if [[ $1 == --machine ]]; then
   [[ -e $dir/hang ]] && exec sleep 30
 fi
 case "$1 $2" in
+  "--help ") echo "Config: $dir/config.toml" ;;
   "tab list") cat "$dir/tabs.json" 2>/dev/null ;;
   "pane list") cat "$dir/panes.json" 2>/dev/null ;;
   "workspace list") cat "$dir/workspaces.json" 2>/dev/null ;;
@@ -214,12 +215,57 @@ fn show_links_an_item_to_the_tab_named_after_it_in_a_checkout() {
     let reply = herdr.run("show", request);
     assert_eq!(reply.data[&896], json!({"tab": "w1:t3"}));
     let shown = &reply.show[&896];
-    assert_eq!(shown.mark, Some('»'));
+    assert_eq!(shown.mark, Some('●'));
     assert_eq!(
         shown.line, "agent working · rocket › #896",
         "drawn in the same reply"
     );
     assert_eq!(reply.show[&897].line, "No tab. Press h to make one.");
+}
+
+#[test]
+fn show_marks_an_agent_as_herdr_does_in_the_style_its_config_asks_for() {
+    let Some(herdr) = Herdr::new("marks") else {
+        return;
+    };
+    let statuses = ["working", "blocked", "done", "idle", "unknown"];
+    let tabs: Vec<Value> = (1..)
+        .zip(statuses)
+        .map(|(n, status)| {
+            json!({"tab_id": format!("w1:t{n}"), "label": status, "workspace_id": "w1",
+                   "agent_status": status})
+        })
+        .collect();
+    herdr.tabs(json!(tabs));
+    let issues: Vec<(u64, Value)> = (1..=5)
+        .map(|n| (n, json!({"tab": format!("w1:t{n}")})))
+        .collect();
+    let marks = || {
+        let reply = herdr.run("show", request("show", &issues));
+        (1..=5)
+            .map(|n| (reply.show[&n].mark.unwrap(), reply.show[&n].color.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let colors = [Hue::Yellow, Hue::Red, Hue::Teal, Hue::Green, Hue::Overlay];
+    assert_eq!(
+        marks(),
+        ['●', '●', '●', '○', '·']
+            .into_iter()
+            .zip(colors)
+            .collect::<Vec<_>>()
+    );
+    std::fs::write(
+        herdr.root.join("bin/config.toml"),
+        "[ui]\nstatus_indicators = \"symbols\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        marks(),
+        ['◐', '×', '✓', '○', '·']
+            .into_iter()
+            .zip(colors)
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

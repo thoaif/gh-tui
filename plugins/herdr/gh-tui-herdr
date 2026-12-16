@@ -363,7 +363,7 @@ create_tab() {
 }
 
 show() {
-  local input saved machines id wait suffix state='{}' wanted named
+  local input saved machines id wait suffix state='{}' wanted named style config
   input=$(cat)
   saved=$(timeout -k 1 "$WAIT" herdr machine list --json 2>/dev/null || true)
   jq -e 'type == "array"' >/dev/null 2>&1 <<<"$saved" || saved='[]'
@@ -404,13 +404,24 @@ show() {
   wanted=$(jq -c --argjson state "$state" "$ITEMS$NEEDS"'
     [items | select(needs_tab($state)) | .number]' <<<"$input")
   named=$(named_tabs "$(jq -r '.repo' <<<"$input")" "$wanted" "$state")
-  jq -n --argjson input "$input" --argjson state "$state" --argjson named "$named" "$ITEMS"'
+  # An agent is marked as herdr marks it, in the style its config asks for: dots, or symbols
+  # when [ui] has status_indicators = "symbols". herdr --help names the config it reads.
+  style=dots
+  config=$(herdr --help 2>/dev/null | sed -n 's/^Config: //p' || true)
+  if [[ -n $config ]] && grep -qE \
+    "^[[:space:]]*status_indicators[[:space:]]*=[[:space:]]*[\"']symbols[\"']" "$config" 2>/dev/null
+  then
+    style=symbols
+  fi
+  jq -n --argjson input "$input" --argjson state "$state" --argjson named "$named" \
+    --arg style "$style" "$ITEMS"'
     def agent($status):
-      if $status == "working" then {mark: "»", color: "yellow", says: "agent working"}
-      elif $status == "blocked" then {mark: "!", color: "red", says: "agent waiting on you"}
-      elif $status == "done" then {mark: "·", color: "green", says: "agent done"}
-      elif $status == "idle" then {mark: "·", color: "subtext", says: "agent idle"}
-      else {mark: "·", color: "overlay", says: "no agent"} end;
+      ({working: {dots: "●", symbols: "◐", color: "yellow", says: "agent working"},
+        blocked: {dots: "●", symbols: "×", color: "red", says: "agent waiting on you"},
+        done: {dots: "●", symbols: "✓", color: "teal", says: "agent done"},
+        idle: {dots: "○", symbols: "○", color: "green", says: "agent idle"}}[$status // ""]
+       // {dots: "·", symbols: "·", color: "overlay", says: "no agent"})
+      | {mark: .[$style], color, says};
     ($named | with_entries(select(.value | length == 1) | .value |= (.[0]
       | {tab} + (if .machine == "" then {} else {machine, machine_label} end))))
       as $linked
