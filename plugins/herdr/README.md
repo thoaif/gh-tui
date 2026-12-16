@@ -6,13 +6,19 @@ workspace to make it in, on any machine, and makes a tab named `#123` there. A t
 `#123` yourself, in a checkout of the repository, is linked too. The `⌂` column shows what
 the agent in the tab is doing.
 
-| Mark | Meaning |
-|---|---|
-| `»` yellow | The agent is working. |
-| `!` red | The agent is waiting on you. |
-| `·` | There is a tab, and nothing in it needs you. |
-| `?` | The tab was closed. `h` makes a new one. |
-| none | No tab is linked, or its machine did not answer. |
+| Mark | Symbols | Meaning |
+|---|---|---|
+| `●` yellow | `◐` | The agent is working. |
+| `●` red | `×` | The agent is waiting on you. |
+| `●` teal | `✓` | The agent is done. |
+| `○` green | `○` | The agent is idle. |
+| `·` | `·` | There is a tab with no agent in it. |
+| `?` | `?` | The tab was closed. `h` makes a new one. |
+| none | none | No tab is linked, or its machine did not answer. |
+
+The marks and colors are herdr's own. herdr draws dots unless its config has
+`status_indicators = "symbols"` under `[ui]`, and then the plugin draws the symbols too. It
+reads the config file that `herdr --help` names.
 
 The details have a row with the agent's state, the machine when it is not this one, the
 workspace and the tab's name.
