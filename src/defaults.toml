@@ -11,7 +11,7 @@
 # that closes no issue.
 [view.work]
 filter = "is:unit"
-columns = ["refs", "title", "stage", "next", "updated"]
+columns = ["refs", "plugin.*", "title", "stage", "next", "updated"]
 drop = ["updated", "next"]
 tiles = "stage"
 
@@ -26,14 +26,14 @@ badge = "is:unread"
 # The units whose next move is yours, whether you implement or review.
 [view.my_move]
 filter = "is:unit next:@me"
-columns = ["refs", "title", "stage", "next", "updated"]
+columns = ["refs", "plugin.*", "title", "stage", "next", "updated"]
 drop = ["updated", "next"]
 tiles = "stage"
 
 # The units with a pull request you are asked to review, or have reviewed.
 [view.reviewing]
 filter = "is:unit role:reviewer"
-columns = ["refs", "title", "stage", "next", "updated"]
+columns = ["refs", "plugin.*", "title", "stage", "next", "updated"]
 drop = ["updated", "next"]
 tiles = "stage"
 

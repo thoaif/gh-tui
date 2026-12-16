@@ -62,6 +62,12 @@ pub fn render(markdown: &str, options: &Options) -> Vec<Item> {
     markdown::render(markdown, options)
 }
 
+/// `text` as one code block coloured as `language`, as a fence with that info string
+/// shows it: a language, such as `rust`, or a file's extension, such as `rs` or `patch`.
+pub fn code(text: &str, language: &str, options: &Options) -> Vec<Item> {
+    markdown::render_code(text, language, options)
+}
+
 /// A PNG, JPEG, GIF (its first frame) or WebP file as an image.
 pub fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
     image::load_from_memory(bytes).map_err(|error| error.to_string())

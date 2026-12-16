@@ -27,6 +27,12 @@ pub(crate) fn render(markdown: &str, options: &Options) -> Vec<Item> {
     writer.finish()
 }
 
+pub(crate) fn render_code(text: &str, language: &str, options: &Options) -> Vec<Item> {
+    let mut writer = Writer::new(options);
+    writer.code_rows(language, text);
+    writer.finish()
+}
+
 /// The titles of GitHub's five alerts, in [`Theme::alerts`] order. The signs are one
 /// column wide, so rows keep their width in every terminal.
 const ALERTS: [&str; 5] = ["ⓘ Note", "✦ Tip", "✱ Important", "⚠ Warning", "⊘ Caution"];

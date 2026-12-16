@@ -30,6 +30,7 @@ use ratatui::widgets::{Block, BorderType, Clear};
 use ratatui_gfm::{DynamicImage, Item, Options, Page, Picker, ProtocolType, Source};
 
 use super::bars::Hint;
+use super::reader::Reader;
 use super::tab::Id;
 use super::text::{fit, truncate, wrap};
 use super::theme::{self, Palette};
@@ -58,7 +59,7 @@ thread_local! {
 /// Runs `work`, which reads what strangers wrote: Markdown, a diagram or a picture. A
 /// panic in it becomes an error, so that a bad issue cannot end the session. The panic
 /// hook keeps quiet meanwhile, so the screen is not torn down for it.
-fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+pub(super) fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
     GUARDED.with(|guarded| guarded.set(true));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
     GUARDED.with(|guarded| guarded.set(false));
@@ -154,17 +155,19 @@ pub(super) enum Loaded {
 }
 
 /// A picture of the session, by key.
-enum Got {
+pub(super) enum Got {
     Loading,
     Image(DynamicImage),
     Failed(String),
 }
 
 /// How one picture of a page is got.
-enum Job {
+pub(super) enum Job {
     /// Fetch the picture at `src`. `written` is the link the Markdown gave, which names it
     /// in the cache, since a signed link changes with every read.
     Fetch { written: String, src: String },
+    /// Read the picture in a file on this machine.
+    File { path: PathBuf, key: String },
     /// Draw a Mermaid diagram as a picture.
     Draw { source: String, dark: bool },
     /// Draw a Mermaid diagram as text, for a terminal that shows no pictures.
@@ -177,7 +180,7 @@ enum Job {
 pub(super) struct Pictures {
     send: Sender<Loaded>,
     receive: Receiver<Loaded>,
-    got: HashMap<String, Got>,
+    pub(super) got: HashMap<String, Got>,
     /// Threads given by `show_thread`, for a headless render, which reads nothing itself.
     given: HashMap<u64, Thread>,
     /// Conversations given by `show_conversation`, likewise.
@@ -317,11 +320,16 @@ impl App {
             Err(why) => Got::Failed(why),
         };
         let picker = self.picker();
-        if let Some(built) = self.preview.as_mut().and_then(|p| p.page.as_mut()) {
-            for (index, _) in built.keys.iter().enumerate().filter(|(_, k)| **k == key) {
+        let preview = self.preview.as_mut().and_then(|p| p.page.as_mut());
+        let pages = preview
+            .map(|built| (&mut built.page, built.keys.as_slice()))
+            .into_iter()
+            .chain(self.reader.as_mut().into_iter().flat_map(Reader::pages));
+        for (page, keys) in pages {
+            for (index, _) in keys.iter().enumerate().filter(|(_, k)| **k == key) {
                 match &got {
-                    Got::Image(image) => built.page.show_image(index, image.clone(), &picker),
-                    Got::Failed(why) => built.page.show_failure(index, why),
+                    Got::Image(image) => page.show_image(index, image.clone(), &picker),
+                    Got::Failed(why) => page.show_failure(index, why),
                     Got::Loading => {}
                 }
             }
@@ -355,7 +363,7 @@ impl App {
             })
     }
 
-    fn picker(&self) -> Picker {
+    pub(super) fn picker(&self) -> Picker {
         self.pictures
             .picker
             .clone()
@@ -586,18 +594,45 @@ impl App {
             _ => return,
         };
         let mut page = Page::new(items, width, &gfm);
+        let keys = self.get_pictures(&mut page, jobs, width, &gfm);
+        if let Some(preview) = &mut self.preview {
+            preview.page = Some(Built {
+                width,
+                light,
+                unfolded,
+                note,
+                status,
+                page,
+                keys,
+            });
+        }
+    }
+}
+
+impl App {
+    /// Shows on `page` each picture of `jobs` that is got already, and starts getting the
+    /// others. Gives the key of each, by which the picture comes back.
+    pub(super) fn get_pictures(
+        &mut self,
+        page: &mut Page,
+        jobs: Vec<Job>,
+        width: u16,
+        gfm: &ratatui_gfm::Theme,
+    ) -> Vec<String> {
+        let picker = self.picker();
         let mut keys = Vec::with_capacity(jobs.len());
         let background = self.worker.is_some();
         for (index, job) in jobs.into_iter().enumerate() {
             let key = match &job {
                 Job::Fetch { written, .. } => image_key(written),
+                Job::File { key, .. } => key.clone(),
                 Job::Draw { source, dark } => diagram_key(source, *dark),
                 Job::Text { .. } | Job::Never(_) => String::new(),
             };
             match (&job, self.pictures.got.get(&key)) {
                 (Job::Never(why), _) => page.show_failure(index, why),
                 (Job::Text { source }, _) => {
-                    match guarded(|| ratatui_gfm::mermaid::text(source, width, &gfm))
+                    match guarded(|| ratatui_gfm::mermaid::text(source, width, gfm))
                         .and_then(|lines| lines)
                     {
                         Ok(lines) => page.show_lines(index, lines),
@@ -607,10 +642,10 @@ impl App {
                 (_, Some(Got::Image(image))) => page.show_image(index, image.clone(), &picker),
                 (_, Some(Got::Failed(why))) => page.show_failure(index, why),
                 (_, Some(Got::Loading)) => {}
-                (Job::Draw { source, dark }, None) if !background => {
-                    // A headless render draws a diagram at once: it needs no network.
-                    let got = guarded(|| ratatui_gfm::mermaid::image(source, *dark))
-                        .and_then(|image| image);
+                (Job::Draw { .. } | Job::File { .. }, None) if !background => {
+                    // A headless render draws a diagram, or reads a picture on this
+                    // machine, at once: neither needs the network.
+                    let got = get(job, &self.repo);
                     match &got {
                         Ok(image) => page.show_image(index, image.clone(), &picker),
                         Err(why) => page.show_failure(index, why),
@@ -631,17 +666,7 @@ impl App {
             }
             keys.push(key);
         }
-        if let Some(preview) = &mut self.preview {
-            preview.page = Some(Built {
-                width,
-                light,
-                unfolded,
-                note,
-                status,
-                page,
-                keys,
-            });
-        }
+        keys
     }
 }
 
@@ -1435,17 +1460,34 @@ fn diagram_key(source: &str, dark: bool) -> String {
 /// Starts getting one picture in the background. Its answer comes back as
 /// [`Loaded::Picture`] with `key`.
 fn start(job: Job, key: String, send: Sender<Loaded>, repo: &str) {
+    if matches!(job, Job::Text { .. } | Job::Never(_)) {
+        return;
+    }
     let repo = repo.to_owned();
     std::thread::spawn(move || {
-        let got = match job {
-            Job::Fetch { written, src } => fetch(&repo, &written, &src),
-            Job::Draw { source, dark } => {
-                guarded(|| ratatui_gfm::mermaid::image(&source, dark)).and_then(|image| image)
-            }
-            Job::Text { .. } | Job::Never(_) => return,
-        };
-        let _ = send.send(Loaded::Picture(key, got));
+        let _ = send.send(Loaded::Picture(key, get(job, &repo)));
     });
+}
+
+fn get(job: Job, repo: &str) -> Result<DynamicImage, String> {
+    match job {
+        Job::Fetch { written, src } => fetch(repo, &written, &src),
+        Job::File { path, .. } => {
+            let file = std::fs::File::open(&path).map_err(|e| format!("could not read it: {e}"))?;
+            let mut bytes = Vec::new();
+            file.take(MOST_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("could not read it: {e}"))?;
+            if bytes.len() as u64 > MOST_BYTES {
+                return Err("larger than 20 MB".to_owned());
+            }
+            guarded(|| ratatui_gfm::decode(&bytes)).and_then(|image| image)
+        }
+        Job::Draw { source, dark } => {
+            guarded(|| ratatui_gfm::mermaid::image(&source, dark)).and_then(|image| image)
+        }
+        Job::Text { .. } | Job::Never(_) => Err("nothing to get".to_owned()),
+    }
 }
 
 /// Fetches the picture at `src`, or takes it from the cache, where it is kept under the
@@ -1507,7 +1549,7 @@ fn cache_file(repo: &str, written: &str) -> Option<PathBuf> {
 }
 
 /// The renderer's colors, from gh-tui's palette of one flavour.
-fn gfm_theme(p: &Palette, dark: bool, truecolor: bool) -> ratatui_gfm::Theme {
+pub(super) fn gfm_theme(p: &Palette, dark: bool, truecolor: bool) -> ratatui_gfm::Theme {
     ratatui_gfm::Theme {
         text: p.text,
         muted: p.subtext0,

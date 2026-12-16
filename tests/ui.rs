@@ -2736,3 +2736,295 @@ fn my_move_and_reviewing_list_the_units_for_you() {
         screen.text()
     );
 }
+
+/// A 4×4 green PNG.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09,
+    0x29, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x58, 0xf6, 0x78, 0x21,
+    0x1c, 0x31, 0x10, 0xc7, 0x01, 0x00, 0x84, 0xf1, 0x22, 0xa1, 0x1c, 0x0d, 0x9f, 0x57, 0x00, 0x00,
+    0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+/// A folder with plugin `notes`, which acts on pull requests and issues and asks for whole
+/// units, as `plugins/notes-dir` does, and the files it shows in `notes/files`. `show`
+/// marks pull request #108 with `P`, and issues #88 and #93 with `I`, each with rows. `N`
+/// keeps the request it was sent under #1 and opens the files of #88 and #108, on the
+/// first of the part in focus. On #101 it says there is no folder.
+fn notes_plugin(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gh-tui-ui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let folder = dir.join("notes");
+    let files = folder.join("files");
+    std::fs::create_dir_all(files.join("Issue-88")).unwrap();
+    std::fs::create_dir_all(files.join("PR-108/shots")).unwrap();
+    std::fs::write(
+        files.join("Issue-88/triage.md"),
+        "# Triage of #88\n\nThe IMU drifts.\n",
+    )
+    .unwrap();
+    let points: String = (1..=40).map(|n| format!("Point {n}.\n\n")).collect();
+    std::fs::write(
+        files.join("PR-108/review.md"),
+        format!(
+            "# Review of #108\n\n![chart](shots/chart.png)\n\n![gone](shots/gone.png)\n\n{points}"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        files.join("PR-108/fixes.patch"),
+        "--- a/imu.rs\n+++ b/imu.rs\n-old line\n+new line\n",
+    )
+    .unwrap();
+    std::fs::write(files.join("PR-108/shot.png"), PNG).unwrap();
+    std::fs::write(files.join("PR-108/shots/chart.png"), PNG).unwrap();
+    std::fs::write(
+        folder.join("plugin.json"),
+        r#"{"protocol": 1, "name": "notes", "heading": "≡", "run": ["sh", "./notes.sh"],
+            "kinds": ["pr", "issue"], "whole_units": true,
+            "keys": [{"key": "N", "action": "open", "help": "Read the notes"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("notes.sh"),
+        r##"case "$1" in
+show)
+  cat >/dev/null
+  printf '%s' '{"show": {
+    "108": {"mark": "P", "color": "subtext", "line": "4 files, newest 2 d ago", "rows": [
+      {"text": "review", "detail": "2 d"},
+      {"text": "fixes.patch", "detail": "3 d", "color": "overlay"},
+      {"text": "1 file that is not text", "color": "overlay"}]},
+    "88": {"mark": "I", "color": "subtext", "line": "1 file, newest 5 h ago",
+           "rows": [{"text": "triage", "detail": "5 h"}]},
+    "93": {"mark": "I", "color": "subtext", "line": "1 file, newest 1 d ago",
+           "rows": [{"text": "plan", "detail": "1 d"}]}}}'
+  ;;
+open)
+  input=$(cat)
+  case "$input" in
+  *'"number":101'*)
+    printf '%s' '{"message": "No notes folder: looked in ~/notes/projects/acme/rocket/PR-101"}'
+    exit 0
+    ;;
+  esac
+  case "$input" in *'"focus":88'*) open=0 ;; *) open=1 ;; esac
+  f="$GH_TUI_PLUGIN_DIR/files"
+  printf '{"data": {"1": %s}, "reader": {"title": "Notes on #88 and #108", "open": %s,
+    "tabs": [{"label": "#88 triage", "path": "%s/Issue-88/triage.md"},
+             {"label": "#108 review", "path": "%s/PR-108/review.md"},
+             {"label": "#108 fixes.patch", "path": "%s/PR-108/fixes.patch"},
+             {"label": "#108 shot.png", "path": "%s/PR-108/shot.png"}]}}' \
+    "$input" "$open" "$f" "$f" "$f" "$f"
+  ;;
+esac"##,
+    )
+    .unwrap();
+    dir
+}
+
+/// The first row of the reader's page: the third inside its border.
+fn page_top(screen: &Screen) -> String {
+    let lines = screen.lines();
+    let top = lines.iter().position(|line| line.contains("╭")).unwrap();
+    lines[top + 3].clone()
+}
+
+#[test]
+fn a_unit_shows_the_mark_of_the_part_that_gives_its_stage_else_its_issues() {
+    let dir = notes_plugin("notes-marks");
+    let config = Config::default();
+    let screen = Screen::opening("notes-marks", 132, 40, Some(&dir), None, &config);
+    assert!(screen.has("Issue ← PR  ≡  Title"), "{}", screen.text());
+    let both = unit_line(&screen, 88);
+    assert!(
+        both.contains("#88  ←#108  P  IMU drift"),
+        "#108 gives #88 its stage: {both}"
+    );
+    let issue = unit_line(&screen, 93);
+    assert!(
+        issue.contains("←#114  I  Gimbal"),
+        "#114 has no mark, so the issue's: {issue}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_plugin_draws_rows_under_its_row_in_each_part_of_a_unit() {
+    let dir = notes_plugin("notes-rows");
+    let config = Config::default();
+    let mut screen = Screen::opening("notes-rows", 132, 100, Some(&dir), None, &config);
+    screen.keys("/#88");
+    screen.press(KeyCode::Enter);
+    screen.press(KeyCode::Enter);
+    let lines = screen.lines();
+    let at = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle}: {}", screen.text()))
+    };
+    let issue = at("Issue #88 ─");
+    let pr = at("Pull request #108 ─");
+    let triage = at("notes       I 1 file, newest 5 h ago");
+    assert!(issue < triage && triage < pr, "{}", screen.text());
+    assert!(lines[triage + 1].contains("            triage"));
+    assert!(
+        lines[triage + 1]
+            .trim_end_matches([' ', '│'])
+            .ends_with("5 h")
+    );
+    let review = at("notes       P 4 files, newest 2 d ago");
+    assert!(pr < review, "{}", screen.text());
+    assert!(lines[review + 1].contains("            review"));
+    assert!(lines[review + 2].contains("            fixes.patch"));
+    assert!(lines[review + 3].contains("            1 file that is not text"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn n_reads_every_part_of_a_unit_in_tabs_each_keeping_its_place() {
+    let dir = notes_plugin("notes-read");
+    let config = Config::default();
+    let mut screen = Screen::opening("notes-read", 132, 40, Some(&dir), None, &config);
+    screen.keys("/#88");
+    screen.press(KeyCode::Enter);
+    screen.keys("N");
+    assert!(screen.has(" Notes on #88 and #108 "), "{}", screen.text());
+    assert!(
+        screen.has("1 #88 triage  2 #108 review  3 #108 fixes.patch  4 #108 shot.png"),
+        "{}",
+        screen.text()
+    );
+    assert_eq!(
+        screen.color("2 #108 review"),
+        Color::Rgb(0xb4, 0xbe, 0xfe),
+        "the part in focus, #108, is open, in lavender"
+    );
+    let records = Records::load(&screen.records).unwrap();
+    let request = records.plugin_data("notes", 1).unwrap();
+    assert_eq!(request["issues"][0]["issue"]["number"], 88, "{request}");
+    assert_eq!(request["prs"][0]["pr"]["number"], 108);
+    assert_eq!(request["focus"], 108);
+
+    assert!(screen.has("Review of #108"), "rendered: {}", screen.text());
+    assert!(!screen.has("# Review"), "{}", screen.text());
+    assert!(
+        !screen.has("[picture: chart]"),
+        "read from beside the file: {}",
+        screen.text()
+    );
+    assert!(screen.has("[picture: gone] could not read it"));
+    assert!(screen.has("tab next file"), "{}", screen.text());
+
+    screen.keys("jjjjjjjjjj");
+    let scrolled = page_top(&screen);
+    assert!(!screen.has("Review of #108"), "{}", screen.text());
+    screen.press(KeyCode::Tab);
+    assert!(screen.has("-old line"), "{}", screen.text());
+    assert_eq!(
+        screen.color("old line"),
+        Color::Rgb(0xf3, 0x8b, 0xa8),
+        "a diff, in red"
+    );
+    assert!(screen.has("patch"));
+    screen.press(KeyCode::BackTab);
+    assert_eq!(page_top(&screen), scrolled, "the review kept its place");
+    screen.keys("1");
+    assert!(screen.has("Triage of #88"), "{}", screen.text());
+    screen.press(KeyCode::BackTab);
+    assert!(
+        screen.has("It is not text, so it has no page here."),
+        "round the start: {}",
+        screen.text()
+    );
+    screen.keys("y");
+    assert!(screen.has("Copied the path of #108 shot.png"));
+    screen.press(KeyCode::Esc);
+    assert!(!screen.has(" Notes on #88 "), "{}", screen.text());
+
+    screen.keys("[");
+    screen.keys("N");
+    assert!(screen.has(" Notes on #88 "), "{}", screen.text());
+    assert!(
+        screen.has("Triage of #88"),
+        "on the issue in focus: {}",
+        screen.text()
+    );
+    screen.keys("N");
+    assert!(!screen.has(" Notes on #88 "), "N closes it too");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn e_edits_the_open_file_and_a_file_that_changes_is_read_again_in_its_place() {
+    let dir = notes_plugin("notes-edit");
+    let config = Config::default();
+    let mut screen = Screen::opening("notes-edit", 132, 40, Some(&dir), None, &config);
+    screen.app.set_editor("printf 'Added by the editor.\\n' >>");
+    screen.keys("/#88");
+    screen.press(KeyCode::Enter);
+    screen.keys("N1");
+    assert!(!screen.has("Added by the editor."));
+    screen.keys("e");
+    assert!(screen.has("Added by the editor."), "{}", screen.text());
+
+    screen.keys("2jjjj");
+    let place = page_top(&screen);
+    assert!(screen.has("Point 9."), "{}", screen.text());
+    let review = dir.join("notes/files/PR-108/review.md");
+    let text = std::fs::read_to_string(&review).unwrap();
+    std::fs::write(
+        &review,
+        text.replace("Point 9.", "Point 9, changed on disk."),
+    )
+    .unwrap();
+    screen.draw();
+    assert!(screen.has("Point 9, changed on disk."), "{}", screen.text());
+    assert_eq!(page_top(&screen), place, "in its place");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn n_on_one_item_sends_it_alone_and_says_when_it_has_no_folder() {
+    let dir = notes_plugin("notes-one");
+    let mut screen = Screen::with_plugins("notes-one", 132, 40, &dir);
+    screen.keys("/#108");
+    screen.press(KeyCode::Enter);
+    screen.keys("N");
+    assert!(screen.has(" Notes on #88 and #108 "), "{}", screen.text());
+    let records = Records::load(&screen.records).unwrap();
+    let request = records.plugin_data("notes", 1).unwrap();
+    assert_eq!(request["prs"].as_array().unwrap().len(), 1, "{request}");
+    assert_eq!(request["prs"][0]["pr"]["number"], 108);
+    assert_eq!(request["issues"], serde_json::json!([]));
+    assert_eq!(request["focus"], 108);
+    screen.keys("q");
+
+    screen.press(KeyCode::Esc);
+    screen.keys("/#101");
+    screen.press(KeyCode::Enter);
+    screen.keys("N");
+    assert!(
+        screen.has("No notes folder: looked in ~/notes/projects/acme/rocket/PR-101"),
+        "{}",
+        screen.text()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_plugin_without_whole_units_is_sent_the_part_in_focus_alone() {
+    let dir = plugin_for_both("units-alone");
+    let config = Config::default();
+    let mut screen = Screen::opening("units-alone", 132, 40, Some(&dir), None, &config);
+    screen.keys("/#88");
+    screen.press(KeyCode::Enter);
+    screen.keys("h");
+    let records = Records::load(&screen.records).unwrap();
+    let request = records.plugin_data("both", 1).unwrap();
+    assert_eq!(request["prs"][0]["pr"]["number"], 108, "{request}");
+    assert_eq!(request["issues"], serde_json::json!([]));
+    assert_eq!(request.get("focus"), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}

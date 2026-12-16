@@ -650,9 +650,48 @@ impl Query {
     pub fn names_me(&self) -> bool {
         self.root.names_me()
     }
+
+    /// The numbers of the parts of kind `part` of `item`, a unit that the query matches,
+    /// that its conditions on such parts pick out: `pr.decision:approved` picks the
+    /// approved pull requests, and `has:pr pr.draft:no` those that are not drafts. Empty
+    /// when no condition that holds names that kind of part.
+    pub fn picks(&self, item: Item, cx: &Context, part: Part) -> Vec<u64> {
+        let Some(picked) = self.root.picks(item, cx, part) else {
+            return Vec::new();
+        };
+        let parts = item.parts(part).into_iter().map(Item::number);
+        parts.filter(|number| picked.contains(number)).collect()
+    }
 }
 
 impl Node {
+    /// `None` when the node says nothing about parts of kind `part`.
+    fn picks(&self, item: Item, cx: &Context, part: Part) -> Option<Vec<u64>> {
+        match self {
+            Self::All(nodes) => nodes
+                .iter()
+                .filter_map(|node| node.picks(item, cx, part))
+                .reduce(|all, picked| all.into_iter().filter(|n| picked.contains(n)).collect()),
+            Self::Any(nodes) => {
+                let mut all = Vec::new();
+                for node in nodes.iter().filter(|node| node.matches(item, cx)) {
+                    all.extend(node.picks(item, cx, part)?);
+                }
+                Some(all)
+            }
+            Self::Parts {
+                part: named, node, ..
+            } if *named == part => Some(
+                item.parts(part)
+                    .into_iter()
+                    .filter(|&one| node.matches(one, cx))
+                    .map(Item::number)
+                    .collect(),
+            ),
+            Self::Not(_) | Self::Check(_) | Self::Parts { .. } => None,
+        }
+    }
+
     fn matches(&self, item: Item, cx: &Context) -> bool {
         match self {
             Self::All(nodes) => nodes.iter().all(|node| node.matches(item, cx)),

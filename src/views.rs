@@ -508,6 +508,7 @@ mod tests {
         };
         let units = [
             ("refs", None),
+            ("plugin.*", None),
             ("title", None),
             ("stage", None),
             ("next", Some(1)),

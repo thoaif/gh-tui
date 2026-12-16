@@ -6,12 +6,13 @@ A plugin is a program that gh-tui runs. It can:
 - ask which of a list of items to use, in a searchable popup gh-tui draws, which can open
   at once and fill in as slower sources answer,
 - draw one character in each pull request's row of a table, and in Stacks,
-- draw one row in each pull request's details,
+- draw one row in each pull request's details, with up to 12 rows under it,
+- open files in a reader over everything, one to a tab,
 - keep a little JSON about each pull request, which gh-tui stores and hands back,
-- do the same for issues, when it asks for them.
+- do the same for issues, when it asks for them, and be sent a whole unit of work.
 
-It can be written in any language. [`plugins/herdr`](../plugins/herdr) is a complete one in
-bash.
+It can be written in any language. [`plugins/herdr`](../plugins/herdr) and
+[`plugins/notes-dir`](../plugins/notes-dir) are complete ones in bash.
 
 ## Install
 
@@ -49,6 +50,7 @@ A plugin that cannot be loaded is left out, and why is shown in red under the ta
 | `heading` | One character over the plugin's column in the list. The default is the first letter of the name. |
 | `show_every` | Seconds between `show` calls, besides the ones gh-tui makes when something changes. Leave it out unless what you show changes without gh-tui knowing. |
 | `kinds` | The kinds of item it acts on: `pr`, `issue` or both. The default is `["pr"]`. See [Issues](#issues). |
+| `whole_units` | `true` sends a key pressed on a unit of work every part of the unit. The default is `false`. See [Units of work](#units-of-work). |
 | `keys` | Each key is one character and runs one action. `help` is its line in the `?` list. |
 
 A key that gh-tui uses in a view where the plugin's keys work, or that an earlier plugin
@@ -60,10 +62,11 @@ and `e` and `R` to set a value by hand and make a rule from it: a plugin that ha
 loses it in the same way.
 
 A plugin's keys work in each view that shows a kind of item it acts on. They act on the
-selected item, and in a view of units of work, on the part in focus. On an item of a kind
-it does not act on, the key bar says so, and the plugin is not called. A unit has no mark
-of its own. A view shows the plugins' columns where its `columns` has `"plugin.*"`, as
-Waiting does in [`docs/examples/config.toml`](examples/config.toml). In a view of units,
+selected item, and in a view of units of work, on the part in focus, or on the whole unit
+for a plugin with `whole_units`. On an item of a kind it does not act on, the key bar says
+so, and the plugin is not called. A view shows the plugins' columns where its `columns` has
+`"plugin.*"`, as Work, My move and Reviewing do, and Waiting in
+[`docs/examples/config.toml`](examples/config.toml). In a view of units,
 `issue.plugin.NAME` and `pr.plugin.NAME` reach the marks of the parts in filters. Unknown
 fields are an error, so that a misspelt one is not quietly ignored.
 
@@ -132,7 +135,8 @@ writes a request as JSON to stdin, closes it, and reads a reply as JSON from std
 its status, such as `Not Reviewed`, or `null` when no rule gives it one. `closes` lists the
 issues of this repository that its closing references name, open or closed. After a pick,
 the request also has `picked`: the `value` of the item picked. For a load, it has `load`:
-the `value` of the source.
+the `value` of the source. For a plugin with `whole_units`, a key's request, and the
+requests of a pick that follows it, have `focus`: the number of the item the key acted on.
 
 ### Issues
 
@@ -173,6 +177,29 @@ GitHub numbers issues and pull requests from one sequence in each repository, so
 names one item. The reply's `data` and `show`, and `gh-tui data`, take an issue's number as
 they take a pull request's.
 
+### Units of work
+
+In Work, My move and Reviewing, an issue and the pull requests that will close it are one
+line, a unit. A key there acts on the part in focus, which `[` and `]` move, and the request
+has that part alone, as on any other line.
+
+A plugin with `"whole_units": true` is sent every open part of the unit instead, of the
+kinds it acts on: its issues in `issues`, then its pull requests in `prs`. `focus` names the
+part in focus. Merged pull requests are never sent, as plugins are sent open items only.
+
+```json
+{ "protocol": 1, "repo": "acme/rocket", "action": "open",
+  "focus": 114,
+  "prs": [{ "pr": { "number": 114, "...": "..." }, "data": null }],
+  "issues": [{ "issue": { "number": 93, "...": "..." }, "data": null }] }
+```
+
+A unit's line shows one mark of each plugin, chosen by gh-tui: the mark of the pull request
+that gives the unit its stage, else of its issue, else of another of its pull requests. The
+pull request that gives the stage is the one the matching rule of `stage` names in its
+conditions on `pr.`, such as `pr.decision:approved`. The unit's details show each part's row
+under that part.
+
 ### The reply
 
 Every field may be left out, and so may the whole reply.
@@ -195,6 +222,7 @@ Every field may be left out, and so may the whole reply.
 | `data` | By number of a pull request or an issue: JSON to keep in place of what was kept. `null` removes it. Items it leaves out keep their data. |
 | `show` | By number: what to draw. A `show` reply replaces everything the plugin drew; another reply changes only the items it names. |
 | `pick` | A list to pick one item from. See [Picks](#picks). A `show` reply cannot have one. |
+| `reader` | Files to read, one to a tab. See [Readers](#readers). A `show` reply cannot have one, nor can a reply with a `pick`. |
 | `items` | Only in the reply to a load. See [Loading more items](#loading-more-items). |
 
 What to draw for one item:
@@ -204,8 +232,17 @@ What to draw for one item:
 | `mark` | One character one cell wide, in the plugin's column. Any character will do: statuses have no glyphs, so a mark is never taken for one. |
 | `color` | The mark's color, by Catppuccin name, so that it suits both themes: `rosewater`, `pink`, `mauve`, `red`, `peach`, `yellow`, `green`, `teal`, `sky`, `blue`, `lavender`, `text`, `subtext` or `overlay`. The default is `text`. |
 | `line` | The plugin's row in the details. It is cut to fit, and line breaks become spaces. |
+| `rows` | Up to 12 rows under that one, each with a `text`, an optional `detail` drawn fainter at the right, and an optional `color`, one of the mark's. Each row is cut to fit. |
 
-An item with neither a mark nor a line has no row in the details. Colors do not
+```json
+{ "show": { "114": {
+  "mark": "≡", "color": "subtext", "line": "4 files, newest 2 d ago",
+  "rows": [
+    { "text": "rust-review-74b430d", "detail": "2 d" },
+    { "text": "fixes.patch", "detail": "3 d", "color": "overlay" } ] } } }
+```
+
+An item with no mark, no line and no rows has no row in the details. Colors do not
 hold up for color-blind readers, so give each meaning its own mark, not only its own color.
 
 A reply that breaks these rules is refused as a whole, and the key bar says why.
@@ -270,6 +307,51 @@ whatever order the sources answer in. The selection stays on the item it was on.
 that fails, takes too long or replies with anything else shows as `✗ label did not answer`.
 Give a load a time limit of its own when it can hang: the herdr plugin gives each machine 2
 seconds.
+
+## Readers
+
+A reply to a key or a pick can ask gh-tui to show files, one to a tab, in a reader over
+everything, as the preview shows an issue.
+
+```json
+{ "reader": {
+  "title": "Notes on #93 and #114",
+  "open": 1,
+  "tabs": [
+    { "label": "#93 triage", "path": "/home/you/notes/projects/acme/rocket/Issue-93/triage.md" },
+    { "label": "#114 rust-review-74b430d",
+      "path": "/home/you/notes/projects/acme/rocket/PR-114/rust-review-74b430d.md" } ] } }
+```
+
+| Field | Meaning |
+|---|---|
+| `title` | The reader's title. |
+| `tabs` | Up to 50 files, each with a `label` for its tab and an absolute `path`. |
+| `open` | The place of the tab it opens on, from 0. The default is the first. |
+
+gh-tui reads a file when its tab first shows, and again when its modified time or size
+changes, keeping its place. A path ending in `.md` is rendered as Markdown, as the preview
+renders it, with a picture it links to by a path read from beside the file. Any other text
+shows as a code block coloured by its extension, or by its name when it has none, as a
+`Makefile`. A file over 256 KB is shown without colours, and one over 1 MB shows its first
+1 MB and says where it was cut. A file is text when its first 8 KB has no NUL byte and reads
+as UTF-8. A file that is not text, or cannot be read, says so in its tab.
+
+| Key | Action |
+|---|---|
+| `Tab` `Shift+Tab` | The next file, or the one before, round the ends |
+| `1` to `9` | That file |
+| `j` `k` `Space` `PgUp` `PgDn` `g` `G` | Scroll. Each file keeps its place while the reader is open |
+| `t` | Light or dark |
+| `e` | Edit the file in `$VISUAL` or `$EDITOR`. gh-tui hands the terminal to the editor, and reads the file again when it exits |
+| `n` | Write a note on the item the key acted on |
+| `y` | Copy the file's path |
+| `o` | Open the file with the system's opener |
+| `Esc` `q` | Close the reader, as the plugin's own keys do |
+
+When the tabs do not all fit, the tab row slides to keep the open one on screen and counts
+the ones cut off at each end. A reader does not open while a note or a pick is open, and the
+key bar says so.
 
 ## Data from outside gh-tui
 

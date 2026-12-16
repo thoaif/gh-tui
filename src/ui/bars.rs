@@ -582,6 +582,8 @@ impl App {
             )
         } else if let Some(hints) = self.preview_hints() {
             (hints, Vec::new())
+        } else if let Some(hints) = self.reader_hints() {
+            (hints, Vec::new())
         } else {
             let enter = (
                 "enter",

@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use super::tab::Id;
-use super::text::{fit, truncate, wrap};
+use super::text::{self, fit, truncate, wrap};
 use super::{Action, App, Hit, ItemKind, day, put_line};
 use crate::fields::Item;
 use crate::model::{Checks, Decision};
@@ -104,10 +104,11 @@ impl App {
     }
 
     /// A row for each plugin that draws something about item `number`: its mark, then its
-    /// line, cut to fit.
+    /// line, cut to fit, and under it the rows it draws, each with its detail at the right.
     pub(super) fn plugin_lines(&self, number: u64, width: usize) -> Vec<Line<'static>> {
         let p = self.palette;
         let mut lines = Vec::new();
+        let plain = |text: &str| text.replace(['\n', '\r', '\t'], " ").trim().to_owned();
         for (index, installed) in self.plugins.iter().enumerate() {
             let Some(shown) = self.plugin_shown(index, number) else {
                 continue;
@@ -117,9 +118,23 @@ impl App {
             if let Some(mark) = shown.mark {
                 spans.push(Span::styled(format!("{mark} "), self.mark_color(shown)));
             }
-            let line = shown.line.replace(['\n', '\r', '\t'], " ");
-            spans.push(Span::styled(line.trim().to_owned(), p.text));
+            spans.push(Span::styled(plain(&shown.line), p.text));
             lines.push(Line::from(fit(spans, width)));
+            let room = width.saturating_sub(LABEL);
+            for row in &shown.rows {
+                let detail = truncate(&plain(&row.detail), room / 2);
+                let gap = if detail.is_empty() { 0 } else { 2 };
+                let text = room.saturating_sub(text::width(&detail) + gap);
+                let text = truncate(&plain(&row.text), text);
+                let pad = room.saturating_sub(text::width(&text) + text::width(&detail));
+                let color = row.color.map_or(p.text, |hue| self.palette.hue(hue));
+                lines.push(Line::from(vec![
+                    Span::raw(" ".repeat(LABEL)),
+                    Span::styled(text, color),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(detail, p.overlay1),
+                ]));
+            }
         }
         lines
     }

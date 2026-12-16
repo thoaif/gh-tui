@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# gh-tui plugin for the notes kept for a pull request or an issue, in a folder outside
+# gh-tui:
+#   $GH_TUI_NOTES_ROOT/OWNER/NAME/PR-NUMBER     for a pull request
+#   $GH_TUI_NOTES_ROOT/OWNER/NAME/Issue-NUMBER  for an issue
+# with the owner in lowercase, and the repository's folder matched ignoring case. The root
+# is ~/notes/projects unless GH_TUI_NOTES_ROOT says otherwise.
+#
+# gh-tui runs it with an action, and the items as JSON on stdin:
+#   show  mark each item whose folder has files, and list them in its details
+#   open  the N key: the text files of the item, or of every part of a unit, in tabs
+#
+# It reads the files on disk and never uses the network. It needs bash, jq, and GNU find
+# or bfs.
+set -euo pipefail
+shopt -s nullglob
+
+ROOT=${GH_TUI_NOTES_ROOT:-$HOME/notes/projects}
+[[ $ROOT == /* ]] || ROOT=$PWD/$ROOT
+ROOT=${ROOT%/}
+# How much of a file decides whether it is text, as git decides.
+SNIFF=8192
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+input=$(cat)
+repo=$(jq -r '.repo' <<<"$input")
+owner=${repo%%/*}
+owner=${owner,,}
+name=${repo#*/}
+
+# The repository's folder: NAME in the owner's folder, matched ignoring case. Where it
+# would be, when there is none.
+repo_dir() {
+  local dir base
+  if [[ -d $ROOT/$owner/$name ]]; then
+    echo "$ROOT/$owner/$name"
+    return
+  fi
+  for dir in "$ROOT/$owner"/*/; do
+    dir=${dir%/}
+    base=${dir##*/}
+    if [[ ${base,,} == "${name,,}" ]]; then
+      echo "$dir"
+      return
+    fi
+  done
+  echo "$ROOT/$owner/$name"
+}
+REPO_DIR=$(repo_dir)
+
+# The folder of item $2 of kind $1, pr or issue.
+folder() {
+  if [[ $1 == pr ]]; then
+    echo "$REPO_DIR/PR-$2"
+  else
+    echo "$REPO_DIR/Issue-$2"
+  fi
+}
+
+# $1 with the home folder as ~.
+pretty() {
+  if [[ -n ${HOME:-} && $1 == "$HOME"/* ]]; then
+    echo "~${1#"$HOME"}"
+  else
+    echo "$1"
+  fi
+}
+
+# The files in folder $1, hidden ones left out, as a JSON array in the reader's order:
+# the files at the top of the folder before those in subfolders, Markdown before other
+# text in each, then newest first. Each has its path, its path in the folder as `rel`,
+# when it was modified, and whether it is text: no NUL byte in its first 8 KB, and those
+# read as UTF-8 but for a character cut off at their end.
+files() {
+  local folder=$1 i=0 mtime size rel mtimes=() sizes=() rels=() args=()
+  while IFS=$'\t' read -r -d '' mtime size rel; do
+    head -c "$SNIFF" -- "$folder/$rel" >"$scratch/head$i" 2>/dev/null || : >"$scratch/head$i"
+    args+=(--rawfile "head$i" "$scratch/head$i")
+    mtimes+=("$mtime")
+    sizes+=("$size")
+    rels+=("$rel")
+    i=$((i + 1))
+  done < <(find "$folder" -mindepth 1 -name '.*' -prune -o -type f \
+    -printf '%T@\t%s\t%P\0' 2>/dev/null)
+  jq -n --arg folder "$folder" --argjson sniff "$SNIFF" \
+    --argjson mtimes "[$(IFS=,; echo "${mtimes[*]}")]" \
+    --argjson sizes "[$(IFS=,; echo "${sizes[*]}")]" \
+    "${args[@]}" '
+    def text($head; $more):
+      ($head | test("\u0000") | not)
+      and ($head | if $more then rtrimstr("\ufffd") else . end | contains("\ufffd") | not);
+    [$ARGS.positional | to_entries[] | .key as $i | .value as $rel
+     | {rel: $rel, path: "\($folder)/\($rel)", mtime: $mtimes[$i],
+        top: ($rel | contains("/") | not),
+        md: ($rel | ascii_downcase | endswith(".md")),
+        text: text($ARGS.named["head\($i)"]; $sizes[$i] > $sniff)}]
+    | sort_by([(.top | not), (.md | not), -.mtime])' --args "${rels[@]}"
+}
+
+# How long ago a time in seconds was, in the largest unit that fits, as gh-tui says it; a
+# file's name in the folder, without .md; and a count of things.
+AGO='def ago($now): ($now - .) | floor | if . < 60 then "\(. | if . < 0 then 0 else . end) s"
+  elif . < 3600 then "\(. / 60 | floor) min" elif . < 86400 then "\(. / 3600 | floor) h"
+  else "\(. / 86400 | floor) d" end;
+  def name_of: .rel | if ascii_downcase | endswith(".md") then .[:-3] else . end;
+  def count($n; $one; $many): "\($n) \(if $n == 1 then $one else $many end)";'
+
+# Writes each item of kind $1 in the request, number and folder, one to a line.
+items() {
+  local kind=$1 list=$2
+  jq -r --arg list "$list" '.[$list] // [] | .[] | .[$list[:-1]].number' <<<"$input" |
+    while read -r number; do
+      printf '%s\t%s\t%s\n' "$kind" "$number" "$(folder "$kind" "$number")"
+    done
+}
+
+show() {
+  local kind number dir
+  : >"$scratch/found"
+  while IFS=$'\t' read -r kind number dir; do
+    [[ -d $dir ]] || continue
+    files "$dir" | jq -c --arg number "$number" '{number: $number, files: .}' >>"$scratch/found"
+  done < <(items pr prs; items issue issues)
+  jq -s --argjson now "$(date +%s.%N)" "$AGO"'
+    {show: (map(select(.files | length > 0)
+      | (.files | map(select(.text))) as $text
+      | ((.files | length) - ($text | length)) as $others
+      | {key: .number, value: {
+          mark: "≡", color: "subtext",
+          line: "\(count(.files | length; "file"; "files")), newest \(.files | map(.mtime) | max | ago($now)) ago",
+          rows: ([$text[:8][] | {text: name_of, detail: (.mtime | ago($now))}
+                  + (if .md then {} else {color: "overlay"} end)]
+                 + (if ($text | length) > 8
+                    then [{text: "and \($text | length - 8) more", color: "overlay"}]
+                    else [] end)
+                 + (if $others > 0
+                    then [{text: "\(count($others; "file that is"; "files that are")) not text", color: "overlay"}]
+                    else [] end))}})
+      | from_entries)}' "$scratch/found"
+}
+
+open_notes() {
+  local kind number dir focus several looked=()
+  focus=$(jq -r '.focus // empty' <<<"$input")
+  several=$(jq '((.issues // []) + .prs) | length > 1' <<<"$input")
+  : >"$scratch/found"
+  # The issues first, then the pull requests, as a unit lists its parts.
+  while IFS=$'\t' read -r kind number dir; do
+    if [[ ! -d $dir ]]; then
+      looked+=("$(pretty "$dir")")
+      continue
+    fi
+    files "$dir" | jq -c --arg number "$number" --arg dir "$(pretty "$dir")" \
+      '{number: $number, dir: $dir, files: map(select(.text))}' >>"$scratch/found"
+  done < <(items issue issues; items pr prs)
+  jq -s --arg focus "$focus" --argjson several "$several" \
+    --arg looked "$(printf '%s\n' "${looked[@]}")" "$AGO"'
+    [.[] | .number as $number | .files[]
+     | {number: $number, label: ((if $several then "#\($number) " else "" end) + name_of),
+        path}] as $tabs
+    | if ($tabs | length) == 0 then
+        {tone: "info", message: (
+          if length == 0 then "No notes folder: looked in \($looked | rtrimstr("\n") | split("\n") | join(" and "))"
+          else "No text files in \(map(.dir) | join(" and "))" end)}
+      else
+        ([$tabs[] | .number] | unique_by(tonumber) | sort_by(tonumber)
+         | map("#\(.)") | join(" and ")) as $numbers
+        | {reader: {
+            title: "Notes on \($numbers)",
+            tabs: [$tabs[:50][] | {label, path}],
+            open: ([$tabs[:50] | to_entries[] | select(.value.number == $focus) | .key]
+                   | first // 0)}}
+        + (if ($tabs | length) > 50
+           then {message: "Showing 50 of \($tabs | length) files", tone: "info"}
+           else {} end)
+      end' "$scratch/found"
+}
+
+case "${1:-}" in
+  show) show ;;
+  open) open_notes ;;
+  *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

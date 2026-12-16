@@ -488,6 +488,10 @@ impl Compiled {
         number.checked_sub(1)
     }
 
+    pub fn picks(&self, item: Item, cx: &Context, part: Part) -> Vec<u64> {
+        self.query.picks(item, cx, part)
+    }
+
     /// What each field this rule reads holds on `item`, such as `decision is
     /// changes_requested`.
     pub fn values(&self, item: Item, cx: &Context) -> Vec<String> {

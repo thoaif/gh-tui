@@ -42,6 +42,10 @@ const MAX_OUTPUT: u64 = 1 << 20;
 const MAX_ITEMS: usize = 1000;
 /// The most sources a pick may load items from.
 const MAX_LOADS: usize = 20;
+/// The most rows a plugin may draw under its row in an item's details.
+const MAX_ROWS: usize = 12;
+/// The most files a reader may open.
+const MAX_TABS: usize = 50;
 
 /// A plugin's `plugin.json`.
 #[derive(Debug, Deserialize)]
@@ -53,6 +57,8 @@ struct Manifest {
     heading: Option<String>,
     show_every: Option<u64>,
     kinds: Option<Vec<Kind>>,
+    #[serde(default)]
+    whole_units: bool,
     #[serde(default)]
     keys: Vec<ManifestKey>,
 }
@@ -79,6 +85,9 @@ pub struct Plugin {
     pub show_every: Option<Duration>,
     /// The kinds of item it acts on: pull requests unless its manifest asks for issues.
     pub kinds: Vec<Kind>,
+    /// A key pressed on a unit of work sends every part of the unit, not only the part in
+    /// focus.
+    pub whole_units: bool,
     pub keys: Vec<Key>,
     /// How long it may take to answer.
     pub timeout: Duration,
@@ -223,6 +232,7 @@ fn read(folder: &Path) -> Result<Plugin> {
             .filter(|&seconds| seconds > 0)
             .map(Duration::from_secs),
         kinds,
+        whole_units: manifest.whole_units,
         keys,
         timeout: TIMEOUT,
     })
@@ -325,6 +335,9 @@ struct Request<'a> {
     /// The value of the source to load, for a load's action.
     #[serde(skip_serializing_if = "Option::is_none")]
     load: Option<&'a Value>,
+    /// The part of a unit in focus, when a key sends every part of the unit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    focus: Option<u64>,
 }
 
 /// An item a plugin is sent, with the name of its status and what the plugin keeps about it.
@@ -336,6 +349,8 @@ pub struct Items<'a> {
     pub prs: Vec<Sent<'a, Row>>,
     /// `None` for a plugin that acts on pull requests only, whose request has no issues.
     pub issues: Option<Vec<Sent<'a, IssueRow>>>,
+    /// The item of these the key acted on, for a plugin sent every part of a unit.
+    pub focus: Option<u64>,
 }
 
 /// What a plugin reads on stdin: the action, the items it is about with the name of each
@@ -394,6 +409,7 @@ pub fn request(
         issues,
         picked,
         load,
+        focus: items.focus,
     };
     serde_json::to_vec(&request).expect("the request is plain data")
 }
@@ -415,6 +431,27 @@ pub struct Reply {
     /// The items a load's action found, for the pick that named the load. Only a reply
     /// to a load has them, and nothing else.
     pub items: Vec<Item>,
+    /// Files to read in tabs, in a popup over everything. A `show` reply cannot have one.
+    pub reader: Option<Reader>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reader {
+    pub title: String,
+    pub tabs: Vec<ReaderTab>,
+    /// The place of the tab the reader opens on, from 0.
+    #[serde(default)]
+    pub open: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReaderTab {
+    pub label: String,
+    /// An absolute path. One ending in `.md` is rendered as Markdown; other text shows as
+    /// code, coloured by its extension.
+    pub path: PathBuf,
 }
 
 /// A list the person picks one item from. gh-tui then runs `action` about the same pull
@@ -461,6 +498,36 @@ pub struct Item {
 impl Reply {
     /// Refuses what the format allows and the protocol does not.
     fn check(&self, action: &str) -> Result<()> {
+        for (number, shown) in &self.show {
+            ensure!(
+                shown.rows.len() <= MAX_ROWS,
+                "#{number} has more than {MAX_ROWS} rows"
+            );
+        }
+        if let Some(reader) = &self.reader {
+            ensure!(action != SHOW, "a show reply cannot open a reader");
+            ensure!(
+                self.pick.is_none(),
+                "a reply cannot both pick and open a reader"
+            );
+            ensure!(!reader.tabs.is_empty(), "a reader has no tabs");
+            ensure!(
+                reader.tabs.len() <= MAX_TABS,
+                "a reader has more than {MAX_TABS} tabs"
+            );
+            ensure!(
+                reader.open < reader.tabs.len(),
+                "a reader opens on tab {}, which it does not have",
+                reader.open
+            );
+            for tab in &reader.tabs {
+                ensure!(
+                    tab.path.is_absolute(),
+                    "the path {} is not absolute",
+                    tab.path.display()
+                );
+            }
+        }
         let Some(pick) = &self.pick else {
             return Ok(());
         };
@@ -513,6 +580,20 @@ pub struct Shown {
     pub color: Option<Hue>,
     /// One row of the details, cut to fit.
     pub line: String,
+    /// Rows under that one, each cut to fit.
+    pub rows: Vec<DetailRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetailRow {
+    pub text: String,
+    /// Drawn fainter, at the right.
+    #[serde(default)]
+    pub detail: String,
+    /// The text's color. The default is `text`.
+    #[serde(default)]
+    pub color: Option<Hue>,
 }
 
 /// The colors a mark may have: Catppuccin's names, so that it suits both themes.
@@ -630,13 +711,29 @@ fn read_all(pipe: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
     receive
 }
 
+/// The pull requests and issues a call is about, and the one a key acted on when it sends
+/// every part of a unit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct About {
+    pub numbers: Vec<u64>,
+    pub focus: Option<u64>,
+}
+
+impl From<Vec<u64>> for About {
+    fn from(numbers: Vec<u64>) -> Self {
+        Self {
+            numbers,
+            focus: None,
+        }
+    }
+}
+
 /// A plugin's answer to one call.
 pub struct Answer {
     /// The plugin's place in the list [`Host::spawn`] was given.
     pub plugin: usize,
     pub action: String,
-    /// The pull requests the call was about.
-    pub numbers: Vec<u64>,
+    pub about: About,
     /// What the caller gave [`Host::call_now`] to know the answer by; 0 for [`Host::call`].
     pub tag: u64,
     pub reply: Result<Reply, String>,
@@ -644,7 +741,7 @@ pub struct Answer {
 
 struct Call {
     action: String,
-    numbers: Vec<u64>,
+    about: About,
     input: Vec<u8>,
 }
 
@@ -688,7 +785,7 @@ impl Host {
                             let sent = answer.send(Answer {
                                 plugin: index,
                                 action: call.action,
-                                numbers: call.numbers,
+                                about: call.about,
                                 tag: 0,
                                 reply,
                             });
@@ -718,10 +815,11 @@ impl Host {
         &self,
         plugin: usize,
         action: &str,
-        numbers: Vec<u64>,
+        about: impl Into<About>,
         input: Vec<u8>,
         tag: u64,
     ) {
+        let about = about.into();
         self.waiting.fetch_add(1, Ordering::Relaxed);
         let (definition, answer, waiting) = (
             self.plugins[plugin].clone(),
@@ -734,7 +832,7 @@ impl Host {
             let _ = answer.send(Answer {
                 plugin,
                 action,
-                numbers,
+                about,
                 tag,
                 reply,
             });
@@ -742,13 +840,12 @@ impl Host {
         });
     }
 
-    /// Sends `plugin` the call about pull requests `numbers`. Its answer comes through
-    /// [`Host::answers`].
-    pub fn call(&self, plugin: usize, action: &str, numbers: Vec<u64>, input: Vec<u8>) {
+    /// Sends `plugin` the call about `about`. Its answer comes through [`Host::answers`].
+    pub fn call(&self, plugin: usize, action: &str, about: impl Into<About>, input: Vec<u8>) {
         self.waiting.fetch_add(1, Ordering::Relaxed);
         let call = Call {
             action: action.to_owned(),
-            numbers,
+            about: about.into(),
             input,
         };
         if self.calls[plugin].send(call).is_err() {
@@ -934,7 +1031,8 @@ mod tests {
             Shown {
                 mark: Some('»'),
                 color: Some(Hue::Yellow),
-                line: "Working".into()
+                line: "Working".into(),
+                rows: Vec::new(),
             }
         );
         for bad in [
@@ -987,6 +1085,96 @@ mod tests {
             .items
             .remove(0);
         assert_eq!((item.detail.as_str(), item.value), ("", Value::Null));
+    }
+
+    #[test]
+    fn a_reply_can_open_a_reader_on_absolute_paths() {
+        let reply = |reader: &str| -> Reply {
+            serde_json::from_str(&format!(r#"{{"reader": {reader}}}"#)).unwrap()
+        };
+        let tab = |path: &str| format!(r#"{{"label": "review", "path": "{path}"}}"#);
+        let good = reply(&format!(
+            r#"{{"title": "Notes on #7", "tabs": [{}, {}], "open": 1}}"#,
+            tab("/notes/PR-7/review.md"),
+            tab("/notes/PR-7/fixes.patch")
+        ));
+        assert!(good.check("open").is_ok());
+        let reader = good.reader.as_ref().unwrap();
+        assert_eq!((reader.tabs.len(), reader.open), (2, 1));
+        assert_eq!(reader.tabs[1].path, Path::new("/notes/PR-7/fixes.patch"));
+
+        let error = |reply: Reply, action: &str| reply.check(action).unwrap_err().to_string();
+        let one = format!(r#"{{"title": "T", "tabs": [{}]}}"#, tab("/n/a.md"));
+        assert!(error(reply(&one), SHOW).contains("cannot open a reader"));
+        let relative = format!(r#"{{"title": "T", "tabs": [{}]}}"#, tab("notes/a.md"));
+        assert!(error(reply(&relative), "open").contains("not absolute"));
+        let fifty_one = vec![tab("/n/a.md"); 51].join(", ");
+        let many = format!(r#"{{"title": "T", "tabs": [{fifty_one}]}}"#);
+        assert!(error(reply(&many), "open").contains("more than 50 tabs"));
+        let past = format!(
+            r#"{{"title": "T", "tabs": [{}], "open": 1}}"#,
+            tab("/n/a.md")
+        );
+        assert!(error(reply(&past), "open").contains("does not have"));
+        assert!(error(reply(r#"{"title": "T", "tabs": []}"#), "open").contains("no tabs"));
+        let both: Reply = serde_json::from_str(&format!(
+            r#"{{"reader": {one}, "pick": {{"title": "T", "action": "a", "items": [{{"label": "x"}}]}}}}"#
+        ))
+        .unwrap();
+        assert!(error(both, "open").contains("both pick and open a reader"));
+    }
+
+    #[test]
+    fn an_item_shown_can_have_up_to_twelve_rows() {
+        let rows = |n: usize| -> Reply {
+            let row = r#"{"text": "review.md", "detail": "2 d", "color": "overlay"}"#;
+            let rows = vec![row; n].join(", ");
+            serde_json::from_str(&format!(r#"{{"show": {{"7": {{"rows": [{rows}]}}}}}}"#)).unwrap()
+        };
+        let twelve = rows(12);
+        assert!(twelve.check(SHOW).is_ok());
+        let row = &twelve.show[&7].rows[0];
+        assert_eq!(
+            (row.text.as_str(), row.detail.as_str(), row.color),
+            ("review.md", "2 d", Some(Hue::Overlay))
+        );
+        let error = rows(13).check(SHOW).unwrap_err().to_string();
+        assert!(error.contains("#7 has more than 12 rows"), "{error}");
+        let bare: Reply =
+            serde_json::from_str(r#"{"show": {"7": {"rows": [{"text": "a"}]}}}"#).unwrap();
+        assert_eq!(bare.show[&7].rows[0].detail, "");
+        assert!(
+            serde_json::from_str::<Reply>(r#"{"show": {"7": {"rows": [{"detail": "a"}]}}}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_plugin_that_asks_for_whole_units_is_sent_the_part_in_focus() {
+        let dir = scratch("whole");
+        plugin(
+            &dir,
+            "notes",
+            &manifest("notes", r#", "whole_units": true"#),
+            "",
+        );
+        plugin(&dir, "parts", &manifest("parts", ""), "");
+        let (plugins, problems) = load(&dir, &BTreeMap::new());
+        assert_eq!(problems, Vec::<String>::new());
+        assert!(plugins[0].whole_units);
+        assert!(!plugins[1].whole_units, "not unless it asks");
+
+        let request = |focus: Option<u64>| -> Value {
+            let items = Items {
+                focus,
+                ..Items::default()
+            };
+            serde_json::from_slice(&super::request("acme/rocket", "open", &items, None, None))
+                .unwrap()
+        };
+        assert_eq!(request(Some(114))["focus"], 114);
+        assert_eq!(request(None).get("focus"), None, "only when it is given");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn one(dir: &Path, script: &str) -> Plugin {
