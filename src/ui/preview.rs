@@ -38,11 +38,12 @@ use super::{Action, App, Hit, ItemKind, ago, day};
 use crate::config::Theme;
 use crate::github::{self, PictureLink};
 use crate::model::{
-    Checks, Commit, Conversation, IssueComment, ReviewPost, ReviewState, ReviewThread, Text,
-    Thread, TimelineItem,
+    Checks, Commit, Conversation, Found, FoundItem, IssueComment, ReviewPost, ReviewState,
+    ReviewThread, Snapshot, State, Text, Thread, TimelineItem,
 };
 use crate::records::{Record, basis};
-use crate::rules::{IssueRow, Row};
+use crate::rules::{self, IssueRow, Row};
+use crate::units;
 
 /// The widest the popup gets. Below that it takes the whole width.
 const WIDEST: u16 = 108;
@@ -74,6 +75,9 @@ pub(super) fn panic_is_guarded() -> bool {
 /// An open preview.
 pub(super) struct Preview {
     subject: Subject,
+    /// Open in the TUI, which lists only open items. A preview of one item read by its
+    /// number can be of one that is closed or merged.
+    state: State,
     /// Latte instead of Mocha.
     light: bool,
     /// Resolved threads and what bots wrote are shown in full.
@@ -94,6 +98,14 @@ impl Preview {
         match self.subject {
             Subject::Issue { .. } => Id::issue(self.number()),
             Subject::Pull { .. } => Id::pr(self.number()),
+        }
+    }
+
+    /// The item's link on GitHub.
+    pub(super) fn url(&self) -> &str {
+        match &self.subject {
+            Subject::Issue { row, .. } => &row.issue.url,
+            Subject::Pull { row, .. } => &row.pr.url,
         }
     }
 }
@@ -207,9 +219,6 @@ impl App {
     /// Opens the preview of the selected issue or pull request and starts reading its
     /// text.
     pub(super) fn open_preview(&mut self) {
-        // Without a worker, as in a headless render, nothing is read in the background;
-        // the text comes through `show_thread` or `show_conversation`.
-        let headless = self.worker.is_none();
         let Some(selected) = self.target() else {
             return;
         };
@@ -218,30 +227,76 @@ impl App {
                 let Some(row) = self.selected_issue_row().cloned() else {
                     return;
                 };
-                let given = self.pictures.given.get(&row.issue.number).cloned();
                 Subject::Issue {
                     row: Box::new(row),
-                    thread: given.filter(|_| headless).map(Ok),
+                    thread: None,
                 }
             }
             _ => {
                 let Some(row) = self.selected_row().cloned() else {
                     return;
                 };
-                let given = self
-                    .pictures
-                    .given_conversations
-                    .get(&row.pr.number)
-                    .cloned();
                 Subject::Pull {
                     row: Box::new(row),
-                    conversation: given.filter(|_| headless).map(Ok),
+                    conversation: None,
                 }
             }
         };
+        self.show_preview(subject, State::Open);
+    }
+
+    /// Opens the preview of `found` alone, without the list: for `gh-tui preview`. The item
+    /// is drawn as the list would draw it, with its status worked out from it alone, or how
+    /// it ended when it is not open. Closing the preview ends the app, and nothing it does
+    /// writes the records file.
+    pub fn preview_alone(&mut self, found: Found) {
+        self.alone = true;
+        self.read_on_open = false;
+        self.viewer.clone_from(&found.viewer);
+        let subject = match found.item {
+            FoundItem::Pr(pr) => {
+                let snapshot = Snapshot {
+                    repo: self.repo.clone(),
+                    viewer: found.viewer,
+                    fetched_at: found.fetched_at,
+                    rate_remaining: None,
+                    prs: vec![pr],
+                };
+                // As the list's rows are made, which keeps drafts and every base.
+                let row = units::rows(&snapshot, &self.rules).into_iter().next();
+                let row = row.expect("units::rows keeps every pull request");
+                Subject::Pull {
+                    row: Box::new(row),
+                    conversation: None,
+                }
+            }
+            FoundItem::Issue(issue) => Subject::Issue {
+                row: Box::new(rules::issue_row(&issue, self.now(), self.quiet_days)),
+                thread: None,
+            },
+        };
+        self.show_preview(subject, found.state);
+    }
+
+    /// Shows the preview of `subject` and starts reading its text.
+    fn show_preview(&mut self, mut subject: Subject, state: State) {
+        // Outside a terminal, as in a headless render, nothing is read in the background;
+        // the text comes through `show_thread` or `show_conversation`.
+        let headless = !self.live;
+        match &mut subject {
+            Subject::Issue { row, thread } if headless => {
+                *thread = self.pictures.given.get(&row.issue.number).cloned().map(Ok);
+            }
+            Subject::Pull { row, conversation } if headless => {
+                let given = self.pictures.given_conversations.get(&row.pr.number);
+                *conversation = given.cloned().map(Ok);
+            }
+            _ => {}
+        }
         let (number, pull) = (subject.number(), subject.is_pull());
         self.preview = Some(Preview {
             subject,
+            state,
             light: self.preview_light,
             unfolded: false,
             top: 0,
@@ -376,7 +431,10 @@ impl App {
             return;
         };
         let page = preview.rows.saturating_sub(1).max(1) as isize;
+        // Alone, the preview writes nothing: no note, no read mark.
+        let alone = self.alone;
         match key.code {
+            KeyCode::Char('n' | 'u') if alone => {}
             KeyCode::Char('j') | KeyCode::Down => self.scroll_preview(1),
             KeyCode::Char('k') | KeyCode::Up => self.scroll_preview(-1),
             KeyCode::Char(' ') | KeyCode::PageDown => self.scroll_preview(page),
@@ -425,19 +483,43 @@ impl App {
             .subject
             .is_pull()
             .then_some(("z", fold, Some(Action::Unfold)));
+        let note = (!self.alone).then_some(("n", "note", Some(Action::Note)));
         Some(
             [("j/k", "scroll", None), ("space", "page", None)]
                 .into_iter()
                 .chain(unfold)
+                .chain([("t", other, Some(Action::PreviewTheme))])
+                .chain(note)
                 .chain([
-                    ("t", other, Some(Action::PreviewTheme)),
-                    ("n", "note", Some(Action::Note)),
                     ("o", "open", Some(Action::Open)),
                     ("y", "copy link", Some(Action::Copy)),
                     ("esc", "close", Some(Action::ClosePreview)),
                 ])
                 .collect(),
         )
+    }
+
+    /// Draws the preview alone over `area`, with the repository above it and its keys
+    /// below: `gh-tui preview`. Once it closes the app ends, and the frame stays empty.
+    pub(super) fn render_alone(&mut self, frame: &mut Frame, area: Rect) {
+        if self.preview.is_none() {
+            return;
+        }
+        let top = Rect {
+            height: 1.min(area.height),
+            ..area
+        };
+        let repo = Line::styled(format!(" {}", self.repo), self.palette.overlay1);
+        frame.render_widget(repo, top);
+        self.render_preview(frame, area);
+        // After the preview, so that a click on a key acts rather than closing the preview
+        // as a click beside it does.
+        let keys = Rect {
+            y: area.bottom().saturating_sub(1),
+            height: 1.min(area.height),
+            ..area
+        };
+        self.key_bar(frame, keys);
     }
 
     /// Draws the open preview over `area`.
@@ -543,12 +625,14 @@ impl App {
             Subject::Pull { row, .. } => self.records.records.get(&row.pr.number).cloned(),
             Subject::Issue { .. } => None,
         };
-        // So can its status, when the rules read the records file.
+        // So can its status, when the rules read the records file. An item that is not
+        // open shows how it ended instead.
         let item = match &preview.subject {
             Subject::Pull { row, .. } => crate::fields::Item::Pr(row),
             Subject::Issue { row, .. } => crate::fields::Item::Issue(row),
         };
-        let status = self.status_id(item);
+        let ended = how_it_ended(preview.state, preview.subject.is_pull());
+        let status = self.status_id(item).filter(|_| ended.is_none());
         if preview.page.as_ref().is_some_and(|built| {
             built.width == width
                 && built.light == preview.light
@@ -573,12 +657,16 @@ impl App {
             now,
             viewer: &self.viewer,
             pictures_shown: picker.protocol_type() != ProtocolType::Halfblocks,
-            status: (
-                self.status_name(item),
-                status
-                    .and_then(|id| self.status_field().option(id))
-                    .and_then(|option| option.color.as_deref()),
+            status: ended.map_or_else(
+                || {
+                    let color = status
+                        .and_then(|id| self.status_field().option(id))
+                        .and_then(|option| option.color.as_deref());
+                    (self.status_name(item), color)
+                },
+                |(name, color)| (name, Some(color)),
             ),
+            open: ended.is_none(),
         };
         let status = status.map(str::to_owned);
         let mut jobs = Vec::new();
@@ -621,7 +709,7 @@ impl App {
     ) -> Vec<String> {
         let picker = self.picker();
         let mut keys = Vec::with_capacity(jobs.len());
-        let background = self.worker.is_some();
+        let background = self.live;
         for (index, job) in jobs.into_iter().enumerate() {
             let key = match &job {
                 Job::Fetch { written, .. } => image_key(written),
@@ -686,6 +774,22 @@ struct Pen<'a> {
     pictures_shown: bool,
     /// The name of the item's status, and the color its option names.
     status: (&'a str, Option<&'a str>),
+    /// The item is open. A closed or merged one says nothing of the issues it closes or
+    /// the pull request that will close it.
+    open: bool,
+}
+
+/// How an item that is not open ended, as GitHub names and colours it: `None` while it is
+/// open.
+fn how_it_ended(state: State, pull: bool) -> Option<(&'static str, &'static str)> {
+    match state {
+        State::Open => None,
+        State::Merged => Some(("Merged", "mauve")),
+        State::Closed if pull => Some(("Closed", "red")),
+        State::Closed => Some(("Closed", "mauve")),
+        State::NotPlanned => Some(("Closed as not planned", "overlay1")),
+        State::Duplicate => Some(("Closed as duplicate", "overlay1")),
+    }
 }
 
 impl Pen<'_> {
@@ -741,12 +845,16 @@ impl App {
     ) -> Vec<Item> {
         let (p, width) = (&pen.p, pen.width());
         let number = row.pr.number;
-        let closes: Vec<u64> = self
-            .issue_rows
-            .iter()
-            .filter(|issue| issue.issue.fixes.contains(&number))
-            .map(|issue| issue.issue.number)
-            .collect();
+        // Alone, no issues are read: its own closing references say which it closes.
+        let closes: Vec<u64> = if self.alone {
+            row.pr.closes.iter().map(|issue| issue.number).collect()
+        } else {
+            self.issue_rows
+                .iter()
+                .filter(|issue| issue.issue.fixes.contains(&number))
+                .map(|issue| issue.issue.number)
+                .collect()
+        };
         let mut items = pull_header(pen, row, talk, &closes);
         add_post(
             &mut items,
@@ -958,7 +1066,7 @@ fn pull_header(pen: &Pen, row: &Row, talk: &Conversation, closes: &[u64]) -> Vec
             color,
         ));
     }
-    if !closes.is_empty() {
+    if pen.open && !closes.is_empty() {
         let numbers: Vec<String> = closes.iter().map(|n| format!("#{n}")).collect();
         status.push(Span::styled(
             format!("   closes {}", numbers.join(", ")),
@@ -1331,7 +1439,7 @@ fn header(row: &IssueRow, pen: &Pen) -> Vec<Item> {
     }
     lines.push(Line::from(fit(about, width)));
     let mut status = vec![pen.status()];
-    if let Some(fix) = issue.fixes.first() {
+    if let Some(fix) = issue.fixes.first().filter(|_| pen.open) {
         status.push(Span::styled(format!("   #{fix} will close it"), p.overlay1));
     }
     if !issue.assignees.is_empty() {

@@ -10,22 +10,15 @@ use jiff::Timestamp;
 use serde::Deserialize;
 
 use crate::model::{
-    Checks, Comment, Commit, Conversation, Decision, Issue, IssueComment, IssueRef, Issues, Merged,
-    MergedPr, Pr, Review, ReviewPost, ReviewState, ReviewThread, Snapshot, Text, Thread, Threads,
-    TimelineItem,
+    Checks, Comment, Commit, Conversation, Decision, Found, FoundItem, Issue, IssueComment,
+    IssueRef, Issues, Merged, MergedPr, Pr, Review, ReviewPost, ReviewState, ReviewThread,
+    Snapshot, State, Text, Thread, Threads, TimelineItem,
 };
 
-/// One page of 50 issues costs about 3 of the 5,000 API points an hour. Issues need a
-/// query of their own because `gh --paginate` follows one cursor. Closed pull requests
-/// are left out of the closing references by default.
-const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $endCursor: String) {
-  rateLimit { remaining }
-  repository(owner: $owner, name: $name) {
-    hasIssuesEnabled
-    issues(states: OPEN, first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number title url createdAt updatedAt
+/// What the list reads of an issue, and what [`ITEM_QUERY`] reads of one.
+macro_rules! issue_fields {
+    () => {
+        "number title url createdAt updatedAt
         author { __typename login } authorAssociation
         milestone { title }
         labels(first: 20) { nodes { name } }
@@ -37,11 +30,79 @@ const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $endCursor: St
         latest: comments(last: 1) { nodes { bodyText } }
         closedByPullRequestsReferences(first: 5) {
           nodes { number repository { nameWithOwner } }
+        }"
+    };
+}
+
+/// What the list reads of a pull request, and what [`ITEM_QUERY`] reads of one.
+macro_rules! pr_fields {
+    () => {
+        "number title url isDraft isCrossRepository updatedAt
+        author { login }
+        baseRefName headRefName headRefOid
+        closingIssuesReferences(first: 5) {
+          nodes { number title repository { nameWithOwner } }
         }
+        reviewDecision
+        labels(first: 20) { nodes { name } }
+        assignees(first: 10) { nodes { login } }
+        reviewRequests(first: 10) { nodes { requestedReviewer {
+          ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug }
+        } } }
+        reviews(last: 50) { nodes { author { login } state submittedAt } }
+        commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
+        comments(last: 30) { nodes { author { __typename login } createdAt } }
+        reviewThreads(first: 50) { totalCount nodes {
+          isResolved comments(last: 1) { nodes { author { login } } }
+        } }"
+    };
+}
+
+/// One page of 50 issues costs about 3 of the 5,000 API points an hour. Issues need a
+/// query of their own because `gh --paginate` follows one cursor. Closed pull requests
+/// are left out of the closing references by default.
+const ISSUE_QUERY: &str = concat!(
+    "query($owner: String!, $name: String!, $endCursor: String) {
+  rateLimit { remaining }
+  repository(owner: $owner, name: $name) {
+    hasIssuesEnabled
+    issues(states: OPEN, first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        ",
+    issue_fields!(),
+    "
       }
     }
   }
-}";
+}"
+);
+
+/// One pull request or issue by its number, open or not, with the fields the list reads of
+/// it, its state and the viewer. About 1 API point. A number that names nothing is an
+/// error beside `item: null`.
+const ITEM_QUERY: &str = concat!(
+    "query($owner: String!, $name: String!, $number: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    item: issueOrPullRequest(number: $number) {
+      __typename
+      ... on PullRequest {
+        state
+        ",
+    pr_fields!(),
+    "
+      }
+      ... on Issue {
+        state stateReason
+        ",
+    issue_fields!(),
+    "
+      }
+    }
+  }
+}"
+);
 
 /// `pullRequests` cannot filter on the time of the merge, so this is a search. One page of
 /// 50 costs about 1 API point, and a few days of merges usually fit in one.
@@ -106,35 +167,22 @@ const CONVERSATION_QUERY: &str = "query($owner: String!, $name: String!, $number
 
 /// One page costs about 29 of the 5,000 API points an hour. `gh --paginate` needs the
 /// cursor variable to be called `endCursor`.
-const QUERY: &str = "query($owner: String!, $name: String!, $endCursor: String) {
+const QUERY: &str = concat!(
+    "query($owner: String!, $name: String!, $endCursor: String) {
   viewer { login }
   rateLimit { remaining }
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number title url isDraft isCrossRepository updatedAt
-        author { login }
-        baseRefName headRefName headRefOid
-        closingIssuesReferences(first: 5) {
-          nodes { number title repository { nameWithOwner } }
-        }
-        reviewDecision
-        labels(first: 20) { nodes { name } }
-        assignees(first: 10) { nodes { login } }
-        reviewRequests(first: 10) { nodes { requestedReviewer {
-          ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug }
-        } } }
-        reviews(last: 50) { nodes { author { login } state submittedAt } }
-        commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
-        comments(last: 30) { nodes { author { __typename login } createdAt } }
-        reviewThreads(first: 50) { totalCount nodes {
-          isResolved comments(last: 1) { nodes { author { login } } }
-        } }
+        ",
+    pr_fields!(),
+    "
       }
     }
   }
-}";
+}"
+);
 
 /// Fetches every open pull request of `repo` (`OWNER/NAME`).
 pub fn fetch(repo: &str) -> Result<Snapshot> {
@@ -230,6 +278,79 @@ fn issue_refs_query(numbers: &[u64]) -> String {
     format!(
         "query($owner: String!, $name: String!) {{\nrepository(owner: $owner, name: $name) {{\n{fields}}}\n}}"
     )
+}
+
+/// Fetches pull request or issue `number` of `repo`, open or not. `None` when the number
+/// names neither.
+pub fn fetch_found(repo: &str, number: u64) -> Result<Option<Found>> {
+    let (owner, name) = split(repo)?;
+    let output = run(&[
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={ITEM_QUERY}"),
+        "-f",
+        &format!("owner={owner}"),
+        "-f",
+        &format!("name={name}"),
+        "-F",
+        &format!("number={number}"),
+    ])?;
+    // gh fails when GitHub answers with an error, as it does for a number that names
+    // nothing, and prints the answer all the same.
+    match parse_found(
+        repo,
+        &String::from_utf8_lossy(&output.stdout),
+        Timestamp::now(),
+    ) {
+        Ok(found) => Ok(found),
+        Err(_) if !output.status.success() => {
+            bail!("{}", String::from_utf8_lossy(&output.stderr).trim())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Turns what `gh api graphql` printed for [`ITEM_QUERY`] into the item. `None` when GitHub
+/// says the number names nothing; any other error is a failure.
+pub fn parse_found(repo: &str, answer: &str, fetched_at: Timestamp) -> Result<Option<Found>> {
+    let answer: FoundAnswer =
+        serde_json::from_str(answer).context("unexpected answer from GitHub")?;
+    if let Some(error) = answer.errors.iter().find(|e| e.kind != "NOT_FOUND") {
+        bail!("GitHub: {}", error.message);
+    }
+    let data = answer.data.context("unexpected answer from GitHub")?;
+    let repository = data
+        .repository
+        .with_context(|| format!("GitHub has no repository `{repo}` that you can read"))?;
+    let Some(item) = repository.item else {
+        return Ok(None);
+    };
+    let (state, item) = match item {
+        RawFound::PullRequest(raw) => {
+            let state = match raw.state.as_str() {
+                "OPEN" => State::Open,
+                "MERGED" => State::Merged,
+                _ => State::Closed,
+            };
+            (state, FoundItem::Pr(pr(repo, raw.pr)))
+        }
+        RawFound::Issue(raw) => {
+            let state = match (raw.state.as_str(), raw.state_reason.as_deref()) {
+                ("OPEN", _) => State::Open,
+                (_, Some("NOT_PLANNED")) => State::NotPlanned,
+                (_, Some("DUPLICATE")) => State::Duplicate,
+                _ => State::Closed,
+            };
+            (state, FoundItem::Issue(issue(repo, raw.issue)))
+        }
+    };
+    Ok(Some(Found {
+        viewer: data.viewer.login,
+        fetched_at,
+        state,
+        item,
+    }))
 }
 
 /// Fetches issue `number` of `repo` with its comments.
@@ -1170,6 +1291,55 @@ enum RawIssueOrPr {
 struct RawIssueRef {
     number: u64,
     title: String,
+}
+
+#[derive(Deserialize)]
+struct FoundAnswer {
+    data: Option<FoundData>,
+    #[serde(default)]
+    errors: Vec<GraphqlError>,
+}
+
+#[derive(Deserialize)]
+struct GraphqlError {
+    /// GitHub's kind of error, such as `NOT_FOUND`.
+    #[serde(rename = "type", default)]
+    kind: String,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct FoundData {
+    viewer: Author,
+    repository: Option<FoundRepository>,
+}
+
+#[derive(Deserialize)]
+struct FoundRepository {
+    item: Option<RawFound>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum RawFound {
+    PullRequest(RawFoundPr),
+    Issue(RawFoundIssue),
+}
+
+#[derive(Deserialize)]
+struct RawFoundPr {
+    state: String,
+    #[serde(flatten)]
+    pr: RawPr,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawFoundIssue {
+    state: String,
+    state_reason: Option<String>,
+    #[serde(flatten)]
+    issue: RawIssue,
 }
 
 #[derive(Deserialize)]

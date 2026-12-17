@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use gh_tui::config::{Config, ReadWhen, Unread};
 use gh_tui::fields::{Context, Item, Registry};
 use gh_tui::github;
-use gh_tui::model::{IssueRef, Issues, Merged, MergedPr, Snapshot};
+use gh_tui::model::{Found, FoundItem, IssueRef, Issues, Merged, MergedPr, Snapshot, State};
 use gh_tui::plugins;
 use gh_tui::records::{Kind, Records, Seen};
 use gh_tui::ui::App;
@@ -3027,4 +3027,221 @@ fn a_plugin_without_whole_units_is_sent_the_part_in_focus_alone() {
     assert_eq!(request["issues"], serde_json::json!([]));
     assert_eq!(request.get("focus"), None);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Pull request `number` of the fixture, as `gh-tui preview` reads it, ended as `state` says.
+fn found_pull(number: u64, state: State) -> Found {
+    let pr = fixture_pulls()
+        .prs
+        .into_iter()
+        .find(|pr| pr.number == number);
+    found(FoundItem::Pr(pr.unwrap()), state)
+}
+
+/// Issue `number` of the fixture, as `gh-tui preview` reads it, ended as `state` says.
+fn found_issue(number: u64, state: State) -> Found {
+    let issue = fixture_issues()
+        .issues
+        .into_iter()
+        .find(|i| i.number == number);
+    found(FoundItem::Issue(issue.unwrap()), state)
+}
+
+fn found(item: FoundItem, state: State) -> Found {
+    Found {
+        viewer: "ann".to_owned(),
+        fetched_at: "2026-12-08T09:00:00Z".parse().unwrap(),
+        state,
+        item,
+    }
+}
+
+impl Screen {
+    /// A screen that shows `found` alone, as `gh-tui preview` does.
+    fn alone(name: &str, width: u16, height: u16, found: Found) -> Self {
+        let records =
+            std::env::temp_dir().join(format!("gh-tui-ui-{name}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&records);
+        Self::alone_with(width, height, found, records)
+    }
+
+    /// The same, with the records file at `records` as it is.
+    fn alone_with(width: u16, height: u16, found: Found, records: PathBuf) -> Self {
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let config = Config::default();
+        let mut app = App::new("acme/rocket".to_owned(), &config, records.clone()).unwrap();
+        app.set_headless(now);
+        let number = match &found.item {
+            FoundItem::Pr(pr) => pr.number,
+            FoundItem::Issue(issue) => issue.number,
+        };
+        // Any pull request reads as 104 does, and any issue as 88.
+        let conversation = include_str!("fixtures/pull-104.json");
+        let conversation = github::parse_conversation("acme/rocket", 104, conversation).unwrap();
+        app.show_conversation(number, conversation);
+        let thread = include_str!("fixtures/issue-88.json");
+        app.show_thread(
+            number,
+            github::parse_thread("acme/rocket", 88, thread).unwrap(),
+        );
+        app.preview_alone(found);
+        let mut screen = Self {
+            app,
+            terminal: Terminal::new(TestBackend::new(width, height)).unwrap(),
+            records,
+        };
+        screen.draw();
+        screen
+    }
+}
+
+#[test]
+fn a_pull_request_alone_shows_its_preview_and_nothing_else() {
+    let mut screen = Screen::alone("alone-pull", 132, 60, found_pull(104, State::Open));
+    assert!(screen.has(" Pull request #104 "), "{}", screen.text());
+    assert!(screen.has(" acme/rocket"), "the repository, above");
+    assert!(
+        screen.has("Author Responded   ✓ checks passing"),
+        "the status, worked out from 104 alone: {}",
+        screen.text()
+    );
+    assert!(screen.has("Nice saving. Three things before it goes in."));
+    assert!(screen.has("y copy link") && screen.has("z unfold"));
+    assert!(!screen.has("n note"), "it writes no note");
+    assert!(!screen.has("Reading pull requests"), "no list behind it");
+    screen.keys("y");
+    assert!(screen.has("Copied the link to #104"), "{}", screen.text());
+    screen.keys("q");
+    assert!(screen.app.quit_requested(), "closing it ends gh-tui");
+    assert!(!screen.has(" Pull request #104 "));
+}
+
+#[test]
+fn esc_or_a_click_beside_it_ends_a_preview_alone() {
+    let mut screen = Screen::alone("alone-esc", 132, 40, found_pull(104, State::Open));
+    screen.press(KeyCode::Esc);
+    assert!(screen.app.quit_requested());
+    let mut screen = Screen::alone("alone-click", 132, 40, found_pull(104, State::Open));
+    let beside = screen.find("acme/rocket");
+    screen.click(beside);
+    assert!(screen.app.quit_requested());
+}
+
+#[test]
+fn a_click_on_a_key_of_a_preview_alone_acts_on_it() {
+    let mut screen = Screen::alone("alone-key", 132, 40, found_pull(104, State::Open));
+    let fold = screen.find("z unfold");
+    screen.click(fold);
+    assert!(!screen.app.quit_requested(), "{}", screen.text());
+    assert!(screen.has("z fold"), "{}", screen.text());
+}
+
+#[test]
+fn a_pull_request_alone_names_the_issues_it_closes_until_it_ends() {
+    let screen = Screen::alone("alone-closes", 132, 40, found_pull(102, State::Open));
+    assert!(screen.has(" Pull request #102 "), "{}", screen.text());
+    assert!(screen.has("closes #95"), "{}", screen.text());
+    let screen = Screen::alone("alone-merged", 132, 40, found_pull(102, State::Merged));
+    assert!(screen.has("Merged"), "{}", screen.text());
+    assert_eq!(screen.color("Merged"), MAUVE, "as GitHub colours it");
+    assert!(!screen.has("closes #95"), "it closed them already");
+    let screen = Screen::alone("alone-closed", 132, 40, found_pull(102, State::Closed));
+    assert!(screen.has("Closed"), "{}", screen.text());
+    assert!(!screen.has("closes #95"));
+}
+
+#[test]
+fn an_issue_alone_says_how_it_ended_and_not_what_will_close_it() {
+    let screen = Screen::alone("alone-issue", 132, 40, found_issue(88, State::Open));
+    assert!(screen.has(" Issue #88 "), "{}", screen.text());
+    assert!(screen.has("Fix Open   #108 will close it   assigned to cy"));
+    let screen = Screen::alone("alone-done", 132, 40, found_issue(88, State::Closed));
+    assert!(screen.has("Closed   assigned to cy"), "{}", screen.text());
+    assert_eq!(screen.color("Closed   assigned"), MAUVE);
+    let screen = Screen::alone(
+        "alone-not-planned",
+        132,
+        40,
+        found_issue(88, State::NotPlanned),
+    );
+    assert!(screen.has("Closed as not planned   assigned to cy"));
+    let screen = Screen::alone(
+        "alone-duplicate",
+        132,
+        40,
+        found_issue(88, State::Duplicate),
+    );
+    assert!(screen.has("Closed as duplicate   assigned to cy"));
+}
+
+#[test]
+fn a_preview_alone_writes_nothing() {
+    // What a session of the TUI leaves: a note on 104, 104 and 105 unread, and a
+    // plugin's data on 104.
+    let mut tui = Screen::new("alone-writes", 132, 40);
+    tui.keys("jjjpn");
+    tui.keys("Bench it.");
+    tui.send(Event::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+    let now = "2026-12-08T09:00:00Z".parse().unwrap();
+    Records::update(&tui.records, |records| {
+        for number in [104, 105] {
+            assert!(
+                records.mark(number, false, now),
+                "the TUI has seen {number}"
+            );
+        }
+        records.set_plugin_data("herdr", 104, serde_json::json!({"tab": "w1:t3"}));
+    })
+    .unwrap();
+    let records = Records::load(&tui.records).unwrap();
+    assert_eq!(records.records[&104].note, "Bench it.");
+    assert!(records.is_unread(104), "so that opening it would read it");
+    let before = std::fs::read(&tui.records).unwrap();
+    let found = found_pull(104, State::Open);
+    let mut screen = Screen::alone_with(132, 40, found, tui.records.clone());
+    // A click on a key, then every key of the preview but o, which would open a browser,
+    // each checked on its own: `u` twice would put a read mark back as it was.
+    let copy = screen.find("y copy link");
+    screen.click(copy);
+    assert_eq!(
+        std::fs::read(&tui.records).unwrap(),
+        before,
+        "after a click"
+    );
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    let mut events: Vec<Event> = "jk gGtztnuy"
+        .chars()
+        .map(|c| key(KeyCode::Char(c)))
+        .collect();
+    events.extend([key(KeyCode::PageDown), key(KeyCode::PageUp)]);
+    events.push(Event::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+    for event in events {
+        screen.send(event.clone());
+        let after = std::fs::read(&tui.records).unwrap();
+        assert_eq!(after, before, "after {event:?}");
+    }
+    assert!(!screen.app.quit_requested(), "{}", screen.text());
+    let beside = screen.find("acme/rocket");
+    screen.click(beside);
+    assert!(screen.app.quit_requested());
+    assert_eq!(std::fs::read(&tui.records).unwrap(), before);
+}
+
+#[test]
+fn y_in_a_preview_copies_its_link_after_a_read_moves_the_selection() {
+    let mut screen = Screen::new("preview-copy", 132, 40);
+    screen.keys("jjjp");
+    assert!(screen.has(" Pull request #104 "), "{}", screen.text());
+    let mut pulls = fixture_pulls();
+    pulls.prs.retain(|pr| pr.number != 104);
+    screen.read(pulls);
+    assert!(screen.has(" Pull request #104 "), "the preview stays");
+    screen.keys("y");
+    assert!(screen.has("Copied the link to #104"), "{}", screen.text());
 }

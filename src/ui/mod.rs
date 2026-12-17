@@ -45,7 +45,7 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::config::{Config, ReadWhen};
 use crate::fields::{Item, Kind as ItemKind, Registry};
-use crate::model::{IssueRef, Issues, Merged, MergedPr, Snapshot};
+use crate::model::{Found, IssueRef, Issues, Merged, MergedPr, Snapshot};
 use crate::plugins::{self, About, Answer, Host, Plugin, Reply, Shown};
 use crate::records::{self, Change, Kind, Record, Records, Seen, basis, issue_basis};
 use crate::rules::{self, IssueRow, RepoRules, Row, Stack};
@@ -70,11 +70,29 @@ pub fn run(repo: String, config: &Config, config_path: Option<PathBuf>) -> Resul
         let (plugins, problems) = plugins::load(&dir.join("plugins"), &config.plugin);
         app.use_plugins(plugins, problems);
     }
+    in_terminal(&mut app, App::start)
+}
+
+/// Shows `found` in the preview, alone, in the controlling terminal until the user closes
+/// it: `gh-tui preview`. No plugins are loaded, and the records file is only read.
+pub fn run_preview(repo: String, config: &Config, found: Found) -> Result<()> {
+    let records_path = records::path(&repo)?;
+    let mut app = App::new(repo, config, records_path)?;
+    // Before the preview opens, so that its text is read in the background while the
+    // terminal is asked how it shows pictures.
+    app.live = true;
+    app.preview_alone(found);
+    in_terminal(&mut app, |_| {})
+}
+
+/// Sets up the terminal, runs `start`, then the app until it quits, and puts the terminal
+/// back as it was.
+fn in_terminal(app: &mut App, start: impl FnOnce(&mut App)) -> Result<()> {
     let mut terminal = ratatui::try_init().context("could not set up the terminal")?;
     // Asks the terminal how it shows pictures, before anything else reads its answers.
     app.pictures.picker = ratatui_gfm::Picker::from_query_stdio().ok();
     let enhanced = setup_input();
-    app.start();
+    start(app);
     let result = app.run_loop(&mut terminal, enhanced);
     teardown_input(enhanced);
     ratatui::restore();
@@ -247,6 +265,13 @@ pub struct App {
     records_path: PathBuf,
     /// Started by `run`, so an `App` drawn without a terminal has none.
     worker: Option<Worker>,
+    /// Runs in a terminal, so the preview reads its text and pictures in the background
+    /// and the reader hands the terminal to the editor. Without it, as in a headless
+    /// render, nothing is read and the editor runs at once.
+    live: bool,
+    /// Shows one item's preview and nothing else, writes nothing, and ends when the preview
+    /// closes: `gh-tui preview`.
+    alone: bool,
     plugins: Vec<Installed>,
     /// The plugin keys that work, with the plugin each belongs to.
     plugin_keys: Vec<(usize, plugins::Key)>,
@@ -367,6 +392,8 @@ impl App {
             records_path,
             repo,
             worker: None,
+            live: false,
+            alone: false,
             plugins: Vec::new(),
             plugin_keys: Vec::new(),
             host: None,
@@ -573,6 +600,9 @@ impl App {
     }
 
     fn update_records(&mut self, change: impl FnOnce(&mut Records)) {
+        if self.alone {
+            return;
+        }
         match Records::update(&self.records_path, change) {
             Ok(records) => self.records = records,
             Err(e) => self.error = Some(format!("{e:#}")),
@@ -776,6 +806,7 @@ impl App {
     }
 
     fn start(&mut self) {
+        self.live = true;
         self.worker = Some(Worker::spawn(
             self.repo.clone(),
             self.records_path.clone(),
@@ -1435,7 +1466,12 @@ impl App {
         }
     }
 
+    /// The number and link of the item the preview shows, or else of the selected item.
+    /// A read of GitHub can move the selection while the preview stays.
     fn selected_link(&self) -> Option<(u64, String)> {
+        if let Some(preview) = &self.preview {
+            return Some((preview.number(), preview.url().to_owned()));
+        }
         let id = self.target()?;
         let url = match self.item(id) {
             Some(Item::Pr(row)) => &row.pr.url,
@@ -1995,7 +2031,10 @@ impl App {
             Action::PreviewTheme if self.reader.is_some() => self.toggle_reader_theme(),
             Action::PreviewTheme => self.toggle_preview_theme(),
             Action::Unfold => self.toggle_unfolded(),
-            Action::ClosePreview => self.preview = None,
+            Action::ClosePreview => {
+                self.preview = None;
+                self.quit |= self.alone;
+            }
             Action::ReadTab(at) => {
                 if let Some(reader) = &mut self.reader {
                     reader.go(at);
@@ -2334,11 +2373,15 @@ impl App {
         {
             self.notice = None;
         }
-        self.regroup();
-        self.keep_selection_listed();
         let p = self.palette;
         let area = frame.area();
         frame.render_widget(Block::new().style(Style::new().bg(p.base).fg(p.text)), area);
+        if self.alone {
+            self.render_alone(frame, area);
+            return;
+        }
+        self.regroup();
+        self.keep_selection_listed();
 
         let counts = self.counts();
         let has_tiles = !self.here().tiles.is_empty();

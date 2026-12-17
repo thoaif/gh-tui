@@ -4,7 +4,8 @@ Links a pull request or an issue to a [herdr](https://herdr.dev) tab, on this ma
 a machine saved in herdr. `h` goes to the item's tab. When it has none, `h` asks which
 workspace to make it in, on any machine, and makes a tab named `#123` there. A tab you name
 `#123` yourself, in a checkout of the repository, is linked too. The `⌂` column shows what
-the agent in the tab is doing.
+the agent in the tab is doing. A herdr key can show the item a tab is named after in a
+popup over the tab.
 
 | Mark | Symbols | Meaning |
 |---|---|---|
@@ -75,6 +76,38 @@ and the agent in it opens pull request #130, which closes #12. `h` on #130 then 
 "Use the tab of #12" first, above the workspaces. Picking it links #130 to that tab too.
 This needs `gh-tui` on your `PATH`. It works the other way round as well, from an issue to
 the tab of a pull request that closes it.
+
+## Preview the tab's item in a popup
+
+Add a key to herdr's config, and in a tab named `#123` or `#123 parser` it shows #123 in
+gh-tui's preview, in a popup over the tab:
+
+```toml
+[[keys.command]]
+key = "prefix+i"
+type = "popup"
+command = "~/.config/gh-tui/plugins/herdr/gh-tui-herdr preview"
+description = "Preview this tab's issue or pull request"
+width = "90%"
+height = "90%"
+```
+
+- It reads the item from the repository of the folder the tab's pane is in, the one its
+  `origin` remote points at, as `gh-tui` run there would. The item can be open, closed or
+  merged. A closed or merged one says how it ended where the status goes.
+- The keys are the preview's: `j`, `k`, `Space`, `g` and `G` scroll, `t` switches light
+  and dark, `z` unfolds, `o` opens it on GitHub and `y` copies its link. `q` or `Esc`
+  closes the popup.
+- It writes nothing: it takes no note and does not mark the item read.
+- When it has nothing to show, it says why and waits for a key: the tab is not named after
+  an item, the pane's folder is gone, herdr did not answer, or gh-tui failed, as it does
+  outside a checkout or for a number that names nothing.
+- It needs a gh-tui with the `preview` command on your `PATH`, and the plugin folder from a
+  checkout that has it. When the gh-tui on your `PATH` is older, it says so.
+- Run in a tab's shell, `gh-tui-herdr preview` shows that tab's item.
+
+`prefix+i` is free in herdr's default keys; any key works. herdr runs the command through a
+shell, so `~` works in it.
 
 ## The tab knows what it is for
 

@@ -148,6 +148,13 @@ enum Cmd {
         #[arg(long, value_name = "KEY", default_value = "status")]
         field: String,
     },
+    /// Show a pull request or an issue in the preview, alone, whether it is open, closed or
+    /// merged. `q` or Esc ends it. Writes nothing. Made for a herdr popup: see
+    /// plugins/herdr/README.md.
+    Preview {
+        /// The pull request's or the issue's number.
+        number: u64,
+    },
     /// Suggest rules from the values set by hand on a field worked out by rules.
     Rules {
         #[command(subcommand)]
@@ -300,6 +307,10 @@ fn main() -> Result<()> {
         Some(Cmd::Explain { number, field }) => {
             let config = Config::load(cli.config.as_deref())?;
             explain(&repo, &config, number, &field)
+        }
+        Some(Cmd::Preview { number }) => {
+            let config = Config::load(cli.config.as_deref())?;
+            preview(repo, &config, number)
         }
         Some(Cmd::Rules {
             command: RulesCmd::Suggest { field },
@@ -533,6 +544,25 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
         eprintln!("{} issues in {repo}", rows.len());
     }
     Ok(())
+}
+
+/// `gh-tui preview NUMBER`: reads the item, saying so on a terminal, since the screen is not
+/// set up yet and only Ctrl+C stops a read that hangs, then shows it.
+fn preview(repo: String, config: &Config, number: u64) -> Result<()> {
+    use std::io::IsTerminal as _;
+    let terminal = std::io::stderr().is_terminal();
+    if terminal {
+        eprint!("Reading #{number} from GitHub… Ctrl+C to stop.");
+    }
+    let found = github::fetch_found(&repo, number);
+    if terminal {
+        // Clears the line, which would otherwise stay after the screen is put back.
+        eprint!("\r\x1b[2K");
+    }
+    let Some(found) = found? else {
+        bail!("{repo} has no issue or pull request #{number}");
+    };
+    gh_tui::ui::run_preview(repo, config, found)
 }
 
 fn explain(repo: &str, config: &Config, number: u64, key: &str) -> Result<()> {

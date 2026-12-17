@@ -3,8 +3,10 @@
 
 use gh_tui::fields::{Context, Item};
 use gh_tui::github;
-use gh_tui::records::{Records, basis};
+use gh_tui::model::{Found, FoundItem, State};
+use gh_tui::records::{Records, basis, issue_basis};
 use gh_tui::rules::{RepoRules, rows, stacks};
+use serde_json::json;
 
 fn snapshot() -> gh_tui::model::Snapshot {
     let pages = include_str!("fixtures/rocket.json");
@@ -150,4 +152,119 @@ fn every_issue_status_comes_out_of_the_issue_fixture() {
         Some("Still drifting on the latest build, about 0.4° after 20 minutes.")
     );
     assert!(drift.comments[0].on_team && !drift.comments[1].on_team);
+}
+
+/// What `gh api graphql` prints for the item query, about a node of a list fixture with
+/// `state` and, for an issue, `stateReason` added.
+fn found_answer(node: serde_json::Value, typename: &str, state: serde_json::Value) -> String {
+    let mut item = node;
+    item["__typename"] = typename.into();
+    item.as_object_mut()
+        .unwrap()
+        .extend(state.as_object().unwrap().clone());
+    json!({"data": {"viewer": {"login": "ann"}, "repository": {"item": item}}}).to_string()
+}
+
+/// Node `number` of the `list` the pages of a list fixture hold.
+fn node(pages: &str, list: &str, number: u64) -> serde_json::Value {
+    let pages: serde_json::Value = serde_json::from_str(pages).unwrap();
+    let nodes = pages.as_array().unwrap().iter().flat_map(|page| {
+        page["data"]["repository"][list]["nodes"]
+            .as_array()
+            .unwrap()
+            .clone()
+    });
+    nodes
+        .into_iter()
+        .find(|node| node["number"] == number)
+        .unwrap()
+}
+
+fn pull_node(number: u64) -> serde_json::Value {
+    node(include_str!("fixtures/rocket.json"), "pullRequests", number)
+}
+
+fn issue_node(number: u64) -> serde_json::Value {
+    node(include_str!("fixtures/issues.json"), "issues", number)
+}
+
+fn found(answer: &str) -> anyhow::Result<Option<Found>> {
+    github::parse_found(
+        "acme/rocket",
+        answer,
+        "2026-12-08T09:00:00Z".parse().unwrap(),
+    )
+}
+
+#[test]
+fn a_pull_request_read_by_number_is_read_as_the_list_reads_it() {
+    let answer = found_answer(pull_node(104), "PullRequest", json!({"state": "OPEN"}));
+    let found = found(&answer).unwrap().expect("104 is there");
+    assert_eq!((found.viewer.as_str(), found.state), ("ann", State::Open));
+    let FoundItem::Pr(pr) = found.item else {
+        panic!("104 is a pull request");
+    };
+    let listed = snapshot()
+        .prs
+        .into_iter()
+        .find(|pr| pr.number == 104)
+        .unwrap();
+    assert_eq!(basis(&pr), basis(&listed));
+    assert_eq!((pr.title, pr.url), (listed.title, listed.url));
+}
+
+#[test]
+fn an_issue_read_by_number_is_read_as_the_list_reads_it() {
+    let answer = found_answer(
+        issue_node(88),
+        "Issue",
+        json!({"state": "OPEN", "stateReason": null}),
+    );
+    let found = found(&answer).unwrap().expect("88 is there");
+    assert_eq!(found.state, State::Open);
+    let FoundItem::Issue(issue) = found.item else {
+        panic!("88 is an issue");
+    };
+    let now = "2026-12-08T09:00:00Z".parse().unwrap();
+    let issues = github::parse_issues("acme/rocket", include_str!("fixtures/issues.json"), now);
+    let listed = issues.unwrap().issues.into_iter().find(|i| i.number == 88);
+    let listed = listed.unwrap();
+    assert_eq!(issue_basis(&issue), issue_basis(&listed));
+    assert_eq!(issue.fixes, listed.fixes);
+}
+
+#[test]
+fn an_item_that_is_not_open_says_how_it_ended() {
+    let state = |answer: String| found(&answer).unwrap().unwrap().state;
+    let pull = |state: &str| found_answer(pull_node(104), "PullRequest", json!({"state": state}));
+    assert_eq!(state(pull("MERGED")), State::Merged);
+    assert_eq!(state(pull("CLOSED")), State::Closed);
+    let issue = |reason: &str| {
+        let fields = json!({"state": "CLOSED", "stateReason": reason});
+        found_answer(issue_node(88), "Issue", fields)
+    };
+    assert_eq!(state(issue("COMPLETED")), State::Closed);
+    assert_eq!(state(issue("NOT_PLANNED")), State::NotPlanned);
+    assert_eq!(state(issue("DUPLICATE")), State::Duplicate);
+}
+
+/// As GitHub answered for thoaif/gh-tui #99999 on 2026-12-17, with gh exiting 1.
+const NOT_FOUND: &str = r#"{"data":{"viewer":{"login":"ann"},"repository":{"item":null}},
+  "errors":[{"type":"NOT_FOUND","path":["repository","item"],"locations":[{"line":4,"column":5}],
+  "message":"Could not resolve to an issue or pull request with the number of 99999."}]}"#;
+
+#[test]
+fn a_number_that_names_nothing_is_none() {
+    assert!(found(NOT_FOUND).unwrap().is_none());
+}
+
+#[test]
+fn a_missing_repository_or_another_error_is_a_failure() {
+    let missing = r#"{"data":{"viewer":{"login":"ann"},"repository":null},
+      "errors":[{"type":"NOT_FOUND","path":["repository"],"message":"Could not resolve to a Repository with the name 'acme/rocket'."}]}"#;
+    let error = found(missing).unwrap_err().to_string();
+    assert!(error.contains("no repository `acme/rocket`"), "{error}");
+    let forbidden = r#"{"data":null,"errors":[{"type":"FORBIDDEN","message":"Resource not accessible by integration"}]}"#;
+    let error = found(forbidden).unwrap_err().to_string();
+    assert_eq!(error, "GitHub: Resource not accessible by integration");
 }

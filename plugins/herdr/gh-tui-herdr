@@ -22,9 +22,13 @@
 #   gh-tui-herdr link NUMBER [-R OWNER/NAME]
 #   gh-tui-herdr unlink NUMBER [-R OWNER/NAME]
 #
+# A herdr key runs it in a popup to show the item the tab is named after, in gh-tui's
+# preview, from the folder of the tab's pane. README.md has the key to add to herdr:
+#   gh-tui-herdr preview
+#
 # It needs bash, jq, timeout and herdr, git to find the tabs named after an item, ssh for
-# those on saved machines, and gh-tui on PATH for link, unlink and the offer of another
-# item's tab.
+# those on saved machines, and gh-tui on PATH for link, unlink, preview and the offer of
+# another item's tab.
 set -euo pipefail
 
 # Seconds herdr has to answer, on this machine or a saved one. gh-tui stops this script,
@@ -466,6 +470,51 @@ unlink_tab() {
   echo "Unlinked #$number."
 }
 
+# Waits for a key when there is someone to press one, so that a popup does not close
+# before its message is read.
+pause() {
+  if [[ -t 0 ]]; then
+    read -rsn1 -p "Press a key to close." || true
+  fi
+}
+
+# Says $1 on stderr, waits for a key and fails. Control characters are left out, since a
+# folder name can hold any.
+say_and_quit() {
+  printf '%s\n' "${1//[$'\001'-$'\037'$'\177']/?}" >&2
+  pause
+  exit 1
+}
+
+# Shows the item the focused tab is named after, such as "#877 parser", in gh-tui's
+# preview. herdr gives a popup the tab and the folder of the pane under it; run inside a
+# tab, it uses that tab and the folder it is in. The label is never printed: anyone who
+# can rename the tab, an agent too, chose it.
+preview_tab() {
+  local tab=${HERDR_ACTIVE_TAB_ID:-${HERDR_TAB_ID:-}} folder=${HERDR_ACTIVE_PANE_CWD:-$PWD}
+  local info number status=0
+  [[ -n $tab ]] || say_and_quit "Run it from a herdr key or a herdr tab: there is no tab to read."
+  # herdr 0.9.5 writes an error, such as a tab that is not there, to stderr.
+  info=$(timeout -k 1 "$WAIT" herdr tab get "$tab" 2>&1 || true)
+  if ! jq -e '.result.tab' <<<"$info" >/dev/null 2>&1; then
+    jq -e '.error.code == "tab_not_found"' <<<"$info" >/dev/null 2>&1 ||
+      say_and_quit "herdr did not answer."
+    say_and_quit "herdr has no tab $tab."
+  fi
+  number=$(jq -r '.result.tab.label // "" | capture("^#(?<n>[0-9]+)(\\s|$)").n // empty' \
+    <<<"$info" 2>/dev/null || true)
+  [[ -n $number ]] || say_and_quit "This tab is not named after an issue or a pull request, such as #877."
+  cd -- "$folder" 2>/dev/null || say_and_quit "The tab's folder is not there: $folder"
+  command -v gh-tui >/dev/null || say_and_quit "gh-tui is not on PATH."
+  gh-tui preview --help >/dev/null 2>&1 ||
+    say_and_quit "This gh-tui has no preview command. Update it: $(command -v gh-tui)"
+  gh-tui preview "$number" || status=$?
+  if ((status != 0)); then
+    pause
+    exit "$status"
+  fi
+}
+
 case "${1:-}" in
   go) go_to_tab ;;
   workspaces) machine_workspaces ;;
@@ -473,5 +522,6 @@ case "${1:-}" in
   show) show ;;
   link) shift; link_tab "$@" ;;
   unlink) shift; unlink_tab "$@" ;;
+  preview) preview_tab ;;
   *) awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0" >&2; exit 2 ;;
 esac
