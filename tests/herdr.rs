@@ -34,7 +34,7 @@ case "$1 $2" in
   "machine list") cat "$dir/machines.json" 2>/dev/null || echo '[]' ;;
   "tab get")
     jq --arg id "$3" '[.result.tabs[] | select(.tab_id == $id)] | first
-      | if . == null then {error: {code: "not_found", message: "no such tab"}}
+      | if . == null then {error: {code: "tab_not_found", message: "tab \($id) not found"}}
         else {result: {tab: .}} end' "$dir/tabs.json" 2>/dev/null ;;
   "tab focus") echo '{"result": {}}' ;;
   *) echo '{"error": {"message": "the fake herdr does not know this"}}' ;;
@@ -613,4 +613,197 @@ fn a_saved_machine_an_item_has_a_tab_on_still_gets_two_seconds() {
     assert!(started.elapsed() >= Duration::from_secs(2));
     assert_eq!(reply.show[&909].line, "mac did not answer");
     assert!(reply.data.is_empty());
+}
+
+/// Writes its folder and arguments to `gh-tui-calls` and exits with `$FAKE_GH_TUI_EXIT`.
+/// With `$FAKE_GH_TUI_OLD`, it is a gh-tui from before `preview`.
+const GH_TUI: &str = r#"#!/usr/bin/env bash
+if [[ $1 == preview && $2 == --help ]]; then
+  [[ -n ${FAKE_GH_TUI_OLD:-} ]] && exit 2
+  exit 0
+fi
+echo "$PWD|$*" >>"$(dirname "$0")/gh-tui-calls"
+exit "${FAKE_GH_TUI_EXIT:-0}"
+"#;
+
+/// What `gh-tui-herdr preview` did.
+struct Previewed {
+    status: Option<i32>,
+    stderr: String,
+    /// Each call to the fake gh-tui, as `FOLDER|ARGS`.
+    calls: Vec<String>,
+}
+
+impl Herdr {
+    /// Runs `gh-tui-herdr preview` in `cwd` with `env` and nothing on stdin, as a herdr key
+    /// would with no one at the keyboard, with a fake gh-tui on PATH.
+    fn preview(&self, cwd: &Path, env: &[(&str, &str)]) -> Previewed {
+        let fake = self.root.join("gh-tui-bin");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(fake.join("gh-tui"), GH_TUI).unwrap();
+        std::fs::set_permissions(fake.join("gh-tui"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let path = std::env::join_paths(
+            [self.root.join("bin"), fake.clone()]
+                .into_iter()
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let mut command = git_env(Command::new(&self.script));
+        command
+            .arg("preview")
+            .current_dir(cwd)
+            .env("PATH", path)
+            .stdin(Stdio::null());
+        // Tests can run inside herdr, whose panes have these.
+        for name in [
+            "HERDR_TAB_ID",
+            "HERDR_PANE_ID",
+            "HERDR_ACTIVE_TAB_ID",
+            "HERDR_ACTIVE_PANE_ID",
+            "HERDR_ACTIVE_PANE_CWD",
+        ] {
+            command.env_remove(name);
+        }
+        command.envs(env.iter().copied());
+        let output = command.output().unwrap();
+        let calls = std::fs::read_to_string(fake.join("gh-tui-calls")).unwrap_or_default();
+        Previewed {
+            status: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            calls: calls.lines().map(str::to_owned).collect(),
+        }
+    }
+}
+
+#[test]
+fn preview_shows_the_item_the_tab_is_named_after_from_its_panes_folder() {
+    let Some(herdr) = Herdr::new("preview") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    let elsewhere = herdr.folder("elsewhere");
+    herdr.tabs(json!([tab("w1:t2", "rework"), tab("w1:t3", "#877 parser")]));
+    let folder = rocket.to_str().unwrap();
+    let env = [
+        ("HERDR_ACTIVE_TAB_ID", "w1:t3"),
+        ("HERDR_ACTIVE_PANE_CWD", folder),
+    ];
+    let previewed = herdr.preview(&elsewhere, &env);
+    assert_eq!(previewed.status, Some(0), "{}", previewed.stderr);
+    assert_eq!(previewed.calls, [format!("{folder}|preview 877")]);
+    assert!(herdr.calls().contains("tab get w1:t3"), "{}", herdr.calls());
+}
+
+#[test]
+fn preview_in_a_tab_reads_that_tab_from_the_folder_it_is_in() {
+    let Some(herdr) = Herdr::new("preview-in-tab") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    herdr.tabs(json!([tab("w1:t3", "#877")]));
+    let previewed = herdr.preview(&rocket, &[("HERDR_TAB_ID", "w1:t3")]);
+    assert_eq!(previewed.status, Some(0), "{}", previewed.stderr);
+    // bash's $PWD is the folder with its links resolved.
+    let folder = rocket.canonicalize().unwrap();
+    assert_eq!(
+        previewed.calls,
+        [format!("{}|preview 877", folder.display())]
+    );
+}
+
+#[test]
+fn preview_says_why_it_shows_nothing_and_never_prints_the_label() {
+    let Some(herdr) = Herdr::new("preview-nothing") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    let folder = rocket.to_str().unwrap();
+    let cases = [
+        ("no tab", vec![], "there is no tab to read"),
+        (
+            "not named",
+            vec![("HERDR_ACTIVE_TAB_ID", "w1:t2")],
+            "This tab is not named after an issue or a pull request, such as #877.",
+        ),
+        (
+            "no such tab",
+            vec![("HERDR_ACTIVE_TAB_ID", "w1:t9")],
+            "herdr has no tab w1:t9.",
+        ),
+        (
+            "folder gone",
+            vec![
+                ("HERDR_ACTIVE_TAB_ID", "w1:t3"),
+                ("HERDR_ACTIVE_PANE_CWD", "/nowhere/\x1b[31mred"),
+            ],
+            "The tab's folder is not there: /nowhere/?[31mred",
+        ),
+    ];
+    herdr.tabs(json!([
+        tab("w1:t2", "rework \x1b[31m#877"),
+        tab("w1:t3", "#877")
+    ]));
+    for (case, env, said) in cases {
+        let mut env = env;
+        if !env.iter().any(|(name, _)| *name == "HERDR_ACTIVE_PANE_CWD") {
+            env.push(("HERDR_ACTIVE_PANE_CWD", folder));
+        }
+        let previewed = herdr.preview(&rocket, &env);
+        assert_eq!(previewed.status, Some(1), "{case}");
+        assert!(
+            previewed.stderr.contains(said),
+            "{case}: {}",
+            previewed.stderr
+        );
+        assert!(
+            !previewed.stderr.contains('\x1b'),
+            "{case}: {:?}",
+            previewed.stderr
+        );
+        assert!(previewed.calls.is_empty(), "{case}: {:?}", previewed.calls);
+    }
+}
+
+#[test]
+fn preview_says_when_herdr_does_not_answer() {
+    let Some(herdr) = Herdr::new("preview-no-herdr") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    let previewed = herdr.preview(&rocket, &[("HERDR_ACTIVE_TAB_ID", "w1:t3")]);
+    assert_eq!(previewed.status, Some(1));
+    assert!(
+        previewed.stderr.contains("herdr did not answer."),
+        "{}",
+        previewed.stderr
+    );
+}
+
+#[test]
+fn preview_fails_as_gh_tui_does_and_names_one_without_preview() {
+    let Some(herdr) = Herdr::new("preview-gh-tui") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    herdr.tabs(json!([tab("w1:t3", "#877")]));
+    let mut env = vec![("HERDR_ACTIVE_TAB_ID", "w1:t3"), ("FAKE_GH_TUI_EXIT", "3")];
+    let previewed = herdr.preview(&rocket, &env);
+    assert_eq!(previewed.status, Some(3), "gh-tui's own status");
+    assert_eq!(previewed.calls.len(), 1);
+    env.push(("FAKE_GH_TUI_OLD", "1"));
+    let previewed = herdr.preview(&rocket, &env);
+    assert_eq!(previewed.status, Some(1));
+    assert!(
+        previewed
+            .stderr
+            .contains("This gh-tui has no preview command. Update it: /"),
+        "{}",
+        previewed.stderr
+    );
+    assert_eq!(
+        previewed.calls.len(),
+        1,
+        "the old one was not asked to preview"
+    );
 }

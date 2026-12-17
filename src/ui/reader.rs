@@ -487,7 +487,7 @@ impl App {
             return;
         };
         let path = reader.path().to_owned();
-        if self.worker.is_some() {
+        if self.live {
             self.editing = Some(path);
         } else {
             let edited = self.run_editor(&path);

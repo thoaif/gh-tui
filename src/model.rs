@@ -1,5 +1,5 @@
-//! What GitHub says about the open pull requests and issues of one repository. Nothing
-//! here is decided by this program.
+//! What GitHub says about the pull requests and issues of one repository: the open ones,
+//! and one read by its number. Nothing here is decided by this program.
 
 use jiff::Timestamp;
 
@@ -203,6 +203,36 @@ pub struct MergedPr {
 pub struct IssueRef {
     pub number: u64,
     pub title: String,
+}
+
+/// One pull request or issue read by its number, open or not, for a preview of it alone.
+#[derive(Clone, Debug)]
+pub struct Found {
+    /// The login the `gh` CLI is signed in as.
+    pub viewer: String,
+    pub fetched_at: Timestamp,
+    pub state: State,
+    pub item: FoundItem,
+}
+
+#[derive(Clone, Debug)]
+pub enum FoundItem {
+    Pr(Pr),
+    Issue(Issue),
+}
+
+/// Whether a pull request or an issue is open, and how it ended when it is not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Open,
+    /// A pull request that was merged.
+    Merged,
+    /// A pull request closed without merging, or an issue closed as done.
+    Closed,
+    /// An issue closed as not planned.
+    NotPlanned,
+    /// An issue closed as a duplicate of another.
+    Duplicate,
 }
 
 /// An issue's text and its conversation, read when its preview opens.

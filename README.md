@@ -55,6 +55,10 @@ the issues. `gh-tui list --filter QUERY` prints those that pass a [filter](#filt
 a view of units such as `work`.
 `gh-tui explain NUMBER` says why a pull request or an issue has its status, and
 `gh-tui rules suggest` suggests rules from the statuses you set by hand.
+`gh-tui preview NUMBER` shows one pull request or issue in the [preview](#preview), alone,
+whether it is open, closed or merged, and ends when you close it. A
+[herdr key](plugins/herdr/README.md#preview-the-tabs-item-in-a-popup) uses it to show the
+item a tab is named after in a popup.
 
 ## What it shows
 
@@ -176,6 +180,11 @@ its description, its branches and size, then its conversation in GitHub's order.
   and a reply in an older thread is marked `new`. A current note comes last.
 - The changed files are not in the preview: `o` opens the pull request on GitHub.
 
+`gh-tui preview NUMBER` opens the preview of one pull request or issue on its own, and ends
+when it closes. The item can be closed or merged, and then says how it ended where the
+status goes. An open one's status is worked out from that item alone. It writes nothing: no
+note, and it does not read the item.
+
 ![The preview of issue #88 in kitty: its title and status, a heading, an attached chart and a Mermaid flowchart, all drawn as pictures](docs/screenshots/preview.png)
 
 - Pictures use the terminal's graphics protocol: kitty's in kitty and Ghostty, Sixel in foot
@@ -293,7 +302,7 @@ last read it, the latest change first, and its tab says how many there are.
   issues.
 - Opening the details or the preview reads the item it shows, once each time they open on
   it. `u` marks the selected one read, or unread again, and that sticks while the details
-  stay open on it.
+  stay open on it. `gh-tui preview` reads nothing.
 - In the Inbox, a row you read stays, without its dot, until you leave the view, so the
   list does not move under you.
 - After a read of GitHub that changed a status, the bottom row says so for 10 seconds or
