@@ -103,7 +103,11 @@ impl App {
         });
     }
 
-    fn unit_lines(&self, unit: &Parts, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
+    pub(super) fn unit_lines(
+        &self,
+        unit: &Parts,
+        width: usize,
+    ) -> (Vec<Line<'static>>, Option<usize>) {
         let p = self.palette;
         let item = Item::Unit(unit);
         let mut lines: Vec<Line<'static>> = Vec::new();
@@ -111,7 +115,10 @@ impl App {
             let wrapped = wrap(text, width).into_iter();
             lines.extend(wrapped.map(|line| Line::styled(line, style)));
         };
-        para(&mut lines, unit.title(), Style::new().fg(p.text).bold());
+        // The page's header has the title.
+        if self.page.is_none() {
+            para(&mut lines, unit.title(), Style::new().fg(p.text).bold());
+        }
         para(&mut lines, &in_words(unit), Style::new().fg(p.overlay1));
         lines.push(Line::default());
         lines.extend(self.stage_lines(item, width));

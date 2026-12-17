@@ -6,5 +6,6 @@
   "show_every": 10,
   "kinds": ["pr", "issue"],
   "whole_units": true,
-  "keys": [{ "key": "N", "action": "open", "help": "Read the notes folder, in tabs" }]
+  "preview": "open",
+  "keys": [{ "key": "N", "action": "open", "help": "The first note, on the page" }]
 }

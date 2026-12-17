@@ -59,6 +59,7 @@ struct Manifest {
     kinds: Option<Vec<Kind>>,
     #[serde(default)]
     whole_units: bool,
+    preview: Option<String>,
     #[serde(default)]
     keys: Vec<ManifestKey>,
 }
@@ -88,6 +89,8 @@ pub struct Plugin {
     /// A key pressed on a unit of work sends every part of the unit, not only the part in
     /// focus.
     pub whole_units: bool,
+    /// The action whose reader's tabs join an item's page when it opens.
+    pub preview: Option<String>,
     pub keys: Vec<Key>,
     /// How long it may take to answer.
     pub timeout: Duration,
@@ -222,6 +225,12 @@ fn read(folder: &Path) -> Result<Plugin> {
         );
         keys.push(Key { key, action, help });
     }
+    if let Some(preview) = &manifest.preview {
+        ensure!(
+            !preview.is_empty() && preview != SHOW,
+            "{at}: `preview` cannot be {preview:?}"
+        );
+    }
     Ok(Plugin {
         name,
         dir: folder,
@@ -233,6 +242,7 @@ fn read(folder: &Path) -> Result<Plugin> {
             .map(Duration::from_secs),
         kinds,
         whole_units: manifest.whole_units,
+        preview: manifest.preview,
         keys,
         timeout: TIMEOUT,
     })
@@ -431,7 +441,7 @@ pub struct Reply {
     /// The items a load's action found, for the pick that named the load. Only a reply
     /// to a load has them, and nothing else.
     pub items: Vec<Item>,
-    /// Files to read in tabs, in a popup over everything. A `show` reply cannot have one.
+    /// Files to read in tabs on the item's page. A `show` reply cannot have one.
     pub reader: Option<Reader>,
 }
 
@@ -452,6 +462,9 @@ pub struct ReaderTab {
     /// An absolute path. One ending in `.md` is rendered as Markdown; other text shows as
     /// code, coloured by its extension.
     pub path: PathBuf,
+    /// The pull request or issue the file is kept for, when the reader is about several.
+    #[serde(default)]
+    pub number: Option<u64>,
 }
 
 /// A list the person picks one item from. gh-tui then runs `action` about the same pull
@@ -979,6 +992,11 @@ mod tests {
                 "unknown field",
             ),
             (
+                "h1-preview",
+                &manifest("h1", r#", "preview": "show""#),
+                "`preview` cannot be \"show\"",
+            ),
+            (
                 "h2-kind",
                 &manifest("h2", r#", "kinds": ["unit"]"#),
                 "unknown variant `unit`",
@@ -1155,7 +1173,7 @@ mod tests {
         plugin(
             &dir,
             "notes",
-            &manifest("notes", r#", "whole_units": true"#),
+            &manifest("notes", r#", "whole_units": true, "preview": "open""#),
             "",
         );
         plugin(&dir, "parts", &manifest("parts", ""), "");
@@ -1163,6 +1181,8 @@ mod tests {
         assert_eq!(problems, Vec::<String>::new());
         assert!(plugins[0].whole_units);
         assert!(!plugins[1].whole_units, "not unless it asks");
+        assert_eq!(plugins[0].preview.as_deref(), Some("open"));
+        assert_eq!(plugins[1].preview, None);
 
         let request = |focus: Option<u64>| -> Value {
             let items = Items {

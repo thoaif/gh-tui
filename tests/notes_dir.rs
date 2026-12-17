@@ -133,18 +133,22 @@ fn open_reads_the_issue_then_each_pull_request_on_the_part_in_focus() {
     let reply = run(&script, &root, &root, "open", request);
     let reader = reply.reader.expect("a reader");
     assert_eq!(reader.title, "Notes on #93 and #114");
-    let labels: Vec<&str> = reader.tabs.iter().map(|tab| tab.label.as_str()).collect();
+    let labels: Vec<(Option<u64>, &str)> = reader
+        .tabs
+        .iter()
+        .map(|tab| (tab.number, tab.label.as_str()))
+        .collect();
     assert_eq!(
         labels,
         [
-            "#93 triage",
-            "#114 review-comments",
-            "#114 rust-review-74b430d",
-            "#114 run.log",
-            "#114 fixes.patch",
-            "#114 lanes/soundness",
+            (Some(93), "triage"),
+            (Some(114), "review-comments"),
+            (Some(114), "rust-review-74b430d"),
+            (Some(114), "run.log"),
+            (Some(114), "fixes.patch"),
+            (Some(114), "lanes/soundness"),
         ],
-        "no picture"
+        "each kept for its item, and no picture"
     );
     assert_eq!(reader.open, 1, "the first file of #114, in focus");
     assert_eq!(
@@ -156,8 +160,24 @@ fn open_reads_the_issue_then_each_pull_request_on_the_part_in_focus() {
         "prs": [], "issues": [{"issue": {"number": 93}, "data": null}]}"#;
     let reader = run(&script, &root, &root, "open", one).reader.unwrap();
     assert_eq!(reader.title, "Notes on #93");
-    assert_eq!(reader.tabs[0].label, "triage", "one item: no number");
+    assert_eq!(reader.tabs[0].label, "triage");
+    assert_eq!(reader.tabs[0].number, Some(93));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn its_files_join_the_page_through_the_open_action() {
+    let Some(script) = plugin() else { return };
+    let dir = script.parent().unwrap().parent().unwrap();
+    let (plugins, problems) = gh_tui::plugins::load(dir, &std::collections::BTreeMap::new());
+    let notes = plugins.iter().find(|plugin| plugin.name == "notes-dir");
+    assert!(
+        problems
+            .iter()
+            .all(|problem| !problem.contains("notes-dir")),
+        "{problems:?}"
+    );
+    assert_eq!(notes.unwrap().preview.as_deref(), Some("open"));
 }
 
 #[test]

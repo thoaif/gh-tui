@@ -589,7 +589,7 @@ fn a_plugin_marks_its_column_and_fills_a_row_of_the_details() {
     assert!(screen.has("102  !  Retry telemetry"));
     assert!(screen.has("103     Split the guidance loop"), "no mark");
     assert!(
-        screen.has("p preview   n note   h fake   w fake   e edit   a assign   u unread"),
+        screen.has("p page   n note   h fake   w fake   e edit   a assign   u unread"),
         "the key bar has the plugin's key after the note's"
     );
     screen.press(KeyCode::Enter);
@@ -956,7 +956,7 @@ fn the_issues_tab_borrows_the_pull_request_colors_for_the_same_move() {
     assert!(screen.has("◷ 47 d"), "a quiet issue's age");
     assert!(screen.has("l any label"));
     assert!(!screen.has("t any target"), "target is for pull requests");
-    assert!(screen.has("p preview"), "{}", screen.text());
+    assert!(screen.has("p page"), "{}", screen.text());
 }
 
 #[test]
@@ -1089,7 +1089,7 @@ fn plugin_keys_do_nothing_on_the_issues_tab() {
     assert!(!screen.has("Done: poke"));
     screen.keys("?");
     assert!(!screen.has("Poke the fake plugin"));
-    assert!(screen.has("Preview the issue, rendered"));
+    assert!(screen.has("The page of the issue"));
 }
 
 #[test]
@@ -1156,15 +1156,15 @@ fn an_issue_not_read_yet_says_so_in_the_preview() {
     screen.keys("p");
     assert!(screen.has(" Issue #63 "), "{}", screen.text());
     assert!(screen.has("Reading #63 from GitHub…"));
-    let outside = screen.find("gh-tui");
-    screen.click(outside);
-    assert!(!screen.has(" Issue #63 "), "a click beside it closes it");
+    let back = screen.find("esc back to Issues");
+    screen.click(back);
+    assert!(!screen.has(" Issue #63 "), "a click on esc closes it");
 }
 
 #[test]
 fn p_previews_a_pull_request_with_its_reviews_and_threads() {
     let mut screen = Screen::new("pull-preview", 132, 80);
-    assert!(screen.has("p preview"), "{}", screen.text());
+    assert!(screen.has("p page"), "{}", screen.text());
     screen.keys("jjjp");
     assert!(screen.has(" Pull request #104 "), "{}", screen.text());
     assert!(screen.has("#104  ann opened 9 d ago  ·  feature/104 → main  ·  +118 −12 in 3 files"));
@@ -1228,7 +1228,7 @@ fn p_previews_a_pull_request_with_its_reviews_and_threads() {
 fn p_previews_a_pull_request_from_stacks_and_the_details() {
     let mut screen = Screen::new("pull-preview-stacks", 132, 40);
     screen.press(KeyCode::Enter);
-    assert!(screen.has("p preview   o open"), "{}", screen.text());
+    assert!(screen.has("p page   o open"), "{}", screen.text());
     screen.press(KeyCode::Esc);
     screen.open("stacks");
     screen.keys("/frames");
@@ -2613,7 +2613,7 @@ fn a_units_details_show_its_parts_and_keys_act_on_the_one_in_focus() {
         "│ Thumbs up   4 ",
         "│ ▌ Pull request #108 ─",
         "│ Stage 2: fuse the IMU through the trait ",
-        "[ ] issue   p preview   n write note",
+        "[ ] issue   p page   n write note",
     ] {
         assert!(screen.has(text), "{text}: {}", screen.text());
     }
@@ -2630,7 +2630,7 @@ fn a_units_details_show_its_parts_and_keys_act_on_the_one_in_focus() {
     screen.keys("]");
     assert!(screen.has("│ ▌ Issue #88 ─"), "{}", screen.text());
     assert!(screen.has("│   Pull request #108 ─"));
-    assert!(screen.has("[ ] pull request   p preview   n write note "));
+    assert!(screen.has("[ ] pull request   p page   n write note "));
     screen.keys("n");
     assert!(screen.has(" Note on issue #88 "), "{}", screen.text());
     screen.press(KeyCode::Esc);
@@ -2746,11 +2746,11 @@ const PNG: &[u8] = &[
     0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
-/// A folder with plugin `notes`, which acts on pull requests and issues and asks for whole
-/// units, as `plugins/notes-dir` does, and the files it shows in `notes/files`. `show`
-/// marks pull request #108 with `P`, and issues #88 and #93 with `I`, each with rows. `N`
-/// keeps the request it was sent under #1 and opens the files of #88 and #108, on the
-/// first of the part in focus. On #101 it says there is no folder.
+/// A folder with plugin `notes`, which acts on pull requests and issues, asks for whole
+/// units and gives its files to the page, as `plugins/notes-dir` does, and the files it
+/// shows in `notes/files`. `show` marks pull request #108 with `P`, and issues #88 and #93
+/// with `I`, each with rows. `open`, run by `N` or by the page, keeps the request it was
+/// sent under #1 and names the files of #88 and #108. On #101 it says there is no folder.
 fn notes_plugin(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("gh-tui-ui-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2781,7 +2781,7 @@ fn notes_plugin(name: &str) -> PathBuf {
     std::fs::write(
         folder.join("plugin.json"),
         r#"{"protocol": 1, "name": "notes", "heading": "≡", "run": ["sh", "./notes.sh"],
-            "kinds": ["pr", "issue"], "whole_units": true,
+            "kinds": ["pr", "issue"], "whole_units": true, "preview": "open",
             "keys": [{"key": "N", "action": "open", "help": "Read the notes"}]}"#,
     )
     .unwrap();
@@ -2811,10 +2811,10 @@ open)
   case "$input" in *'"focus":88'*) open=0 ;; *) open=1 ;; esac
   f="$GH_TUI_PLUGIN_DIR/files"
   printf '{"data": {"1": %s}, "reader": {"title": "Notes on #88 and #108", "open": %s,
-    "tabs": [{"label": "#88 triage", "path": "%s/Issue-88/triage.md"},
-             {"label": "#108 review", "path": "%s/PR-108/review.md"},
-             {"label": "#108 fixes.patch", "path": "%s/PR-108/fixes.patch"},
-             {"label": "#108 shot.png", "path": "%s/PR-108/shot.png"}]}}' \
+    "tabs": [{"label": "triage", "path": "%s/Issue-88/triage.md", "number": 88},
+             {"label": "review", "path": "%s/PR-108/review.md", "number": 108},
+             {"label": "fixes.patch", "path": "%s/PR-108/fixes.patch", "number": 108},
+             {"label": "shot.png", "path": "%s/PR-108/shot.png", "number": 108}]}}' \
     "$input" "$open" "$f" "$f" "$f" "$f"
   ;;
 esac"##,
@@ -2823,7 +2823,7 @@ esac"##,
     dir
 }
 
-/// The first row of the reader's page: the third inside its border.
+/// The first row of the open file's text, under the line about it and the rule.
 fn page_top(screen: &Screen) -> String {
     let lines = screen.lines();
     let top = lines.iter().position(|line| line.contains("╭")).unwrap();
@@ -2883,23 +2883,27 @@ fn a_plugin_draws_rows_under_its_row_in_each_part_of_a_unit() {
 }
 
 #[test]
-fn n_reads_every_part_of_a_unit_in_tabs_each_keeping_its_place() {
+fn n_opens_the_units_page_on_the_first_note_of_the_part_in_focus() {
     let dir = notes_plugin("notes-read");
     let config = Config::default();
     let mut screen = Screen::opening("notes-read", 132, 40, Some(&dir), None, &config);
     screen.keys("/#88");
     screen.press(KeyCode::Enter);
     screen.keys("N");
-    assert!(screen.has(" Notes on #88 and #108 "), "{}", screen.text());
     assert!(
-        screen.has("1 #88 triage  2 #108 review  3 #108 fixes.patch  4 #108 shot.png"),
+        screen.has(" Issue #88 ← #108  IMU drift grows after 20 minutes of flight"),
         "{}",
         screen.text()
     );
+    assert!(
+        screen.has("1 #88 │ 2 triage ┃ 3 #108 │ 4 review │ 5 fixes.patch │ 6 shot.png"),
+        "each part's conversation, then its files: {}",
+        screen.text()
+    );
     assert_eq!(
-        screen.color("2 #108 review"),
+        screen.color("4 review"),
         Color::Rgb(0xb4, 0xbe, 0xfe),
-        "the part in focus, #108, is open, in lavender"
+        "the first file of #108, in focus, is open, in lavender"
     );
     let records = Records::load(&screen.records).unwrap();
     let request = records.plugin_data("notes", 1).unwrap();
@@ -2915,7 +2919,9 @@ fn n_reads_every_part_of_a_unit_in_tabs_each_keeping_its_place() {
         screen.text()
     );
     assert!(screen.has("[picture: gone] could not read it"));
-    assert!(screen.has("tab next file"), "{}", screen.text());
+    assert!(screen.has("╭ review.md "), "{}", screen.text());
+    assert!(screen.has(" PR-108/ ╮"), "its folder: {}", screen.text());
+    assert!(screen.has("tab next"), "{}", screen.text());
 
     screen.keys("jjjjjjjjjj");
     let scrolled = page_top(&screen);
@@ -2927,32 +2933,35 @@ fn n_reads_every_part_of_a_unit_in_tabs_each_keeping_its_place() {
         Color::Rgb(0xf3, 0x8b, 0xa8),
         "a diff, in red"
     );
-    assert!(screen.has("patch"));
     screen.press(KeyCode::BackTab);
     assert_eq!(page_top(&screen), scrolled, "the review kept its place");
-    screen.keys("1");
+    screen.keys("2");
     assert!(screen.has("Triage of #88"), "{}", screen.text());
-    screen.press(KeyCode::BackTab);
+    assert!(
+        screen.has("│ ▌ Issue #88 ─"),
+        "the details follow the part: {}",
+        screen.text()
+    );
+    screen.keys("6");
     assert!(
         screen.has("It is not text, so it has no page here."),
-        "round the start: {}",
+        "{}",
         screen.text()
     );
     screen.keys("y");
-    assert!(screen.has("Copied the path of #108 shot.png"));
-    screen.press(KeyCode::Esc);
-    assert!(!screen.has(" Notes on #88 "), "{}", screen.text());
-
+    assert!(screen.has("Copied the path of shot.png"));
     screen.keys("[");
+    assert!(screen.has("╭ Conversation "), "{}", screen.text());
+    assert!(screen.has("What happens"), "#88's: {}", screen.text());
     screen.keys("N");
-    assert!(screen.has(" Notes on #88 "), "{}", screen.text());
     assert!(
         screen.has("Triage of #88"),
-        "on the issue in focus: {}",
+        "N on the page: the first note of the open part: {}",
         screen.text()
     );
-    screen.keys("N");
-    assert!(!screen.has(" Notes on #88 "), "N closes it too");
+    screen.press(KeyCode::Esc);
+    assert!(!screen.has("Issue #88 ← #108"), "{}", screen.text());
+    assert!(screen.has(" Work "), "back on the list: {}", screen.text());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -2964,12 +2973,13 @@ fn e_edits_the_open_file_and_a_file_that_changes_is_read_again_in_its_place() {
     screen.app.set_editor("printf 'Added by the editor.\\n' >>");
     screen.keys("/#88");
     screen.press(KeyCode::Enter);
-    screen.keys("N1");
+    screen.keys("N2");
+    assert!(screen.has("Triage of #88"), "{}", screen.text());
     assert!(!screen.has("Added by the editor."));
     screen.keys("e");
     assert!(screen.has("Added by the editor."), "{}", screen.text());
 
-    screen.keys("2jjjj");
+    screen.keys("4jjjj");
     let place = page_top(&screen);
     assert!(screen.has("Point 9."), "{}", screen.text());
     let review = dir.join("notes/files/PR-108/review.md");
@@ -2992,7 +3002,13 @@ fn n_on_one_item_sends_it_alone_and_says_when_it_has_no_folder() {
     screen.keys("/#108");
     screen.press(KeyCode::Enter);
     screen.keys("N");
-    assert!(screen.has(" Notes on #88 and #108 "), "{}", screen.text());
+    assert!(screen.has(" Pull request #108 "), "{}", screen.text());
+    assert!(
+        screen.has("1 #108 │ 2 review │ 3 fixes.patch │ 4 shot.png"),
+        "#88's file is not for this page: {}",
+        screen.text()
+    );
+    assert!(screen.has("Review of #108"), "{}", screen.text());
     let records = Records::load(&screen.records).unwrap();
     let request = records.plugin_data("notes", 1).unwrap();
     assert_eq!(request["prs"].as_array().unwrap().len(), 1, "{request}");
@@ -3000,6 +3016,7 @@ fn n_on_one_item_sends_it_alone_and_says_when_it_has_no_folder() {
     assert_eq!(request["issues"], serde_json::json!([]));
     assert_eq!(request["focus"], 108);
     screen.keys("q");
+    assert!(!screen.has(" Pull request #108 "), "{}", screen.text());
 
     screen.press(KeyCode::Esc);
     screen.keys("/#101");
@@ -3008,6 +3025,322 @@ fn n_on_one_item_sends_it_alone_and_says_when_it_has_no_folder() {
     assert!(
         screen.has("No notes folder: looked in ~/notes/projects/acme/rocket/PR-101"),
         "{}",
+        screen.text()
+    );
+    assert!(
+        !screen.has(" Pull request #101 "),
+        "no page: {}",
+        screen.text()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A screen on List with the notes plugin, #108 selected, and any pull request's
+/// conversation read as #104's is.
+fn on_108(name: &str, width: u16, height: u16) -> (Screen, PathBuf) {
+    let dir = notes_plugin(name);
+    let mut screen = Screen::with_plugins(name, width, height, &dir);
+    let conversation = include_str!("fixtures/pull-104.json");
+    let conversation = github::parse_conversation("acme/rocket", 104, conversation).unwrap();
+    screen.app.show_conversation(108, conversation);
+    screen.keys("/#108");
+    screen.press(KeyCode::Enter);
+    (screen, dir)
+}
+
+#[test]
+fn p_shows_the_page_with_its_tabs_and_the_details_beside_them() {
+    let (mut screen, dir) = on_108("page-wide", 132, 36);
+    screen.keys("p");
+    let text = screen.text();
+    assert!(
+        screen.has(" Pull request #108  Stage 2: fuse the IMU through the trait"),
+        "{text}"
+    );
+    assert!(screen.has("esc back to List"), "{text}");
+    assert!(
+        screen.has(" 1 #108 │ 2 review │ 3 fixes.patch │ 4 shot.png"),
+        "{text}"
+    );
+    assert!(screen.has("╭ Conversation "), "{text}");
+    assert!(
+        screen.has("Nice saving. Three things before it goes in."),
+        "{text}"
+    );
+    assert!(screen.has("╭ Details "), "beside it: {text}");
+    assert!(
+        !screen.has("│ Stage 2: fuse the IMU through the trait"),
+        "the title is in the header only: {text}"
+    );
+    assert!(screen.has("│   review "), "{text}");
+    assert!(screen.has("│   tab or a click opens one"), "{text}");
+    assert!(screen.has("e fields") && screen.has("z unfold"), "{text}");
+    screen.keys("2");
+    assert!(
+        screen.has("e edit"),
+        "the keys follow the tab: {}",
+        screen.text()
+    );
+    assert!(!screen.has("z unfold"), "{}", screen.text());
+    screen.keys("1y");
+    assert!(screen.has("Copied the link to #108"), "{}", screen.text());
+
+    screen.keys("2");
+    assert!(screen.has("╭ review.md "), "{}", screen.text());
+    assert!(
+        screen.has("╭ Details "),
+        "the details stay: {}",
+        screen.text()
+    );
+    assert!(
+        screen.has("│ ▌ review "),
+        "its row marked: {}",
+        screen.text()
+    );
+    let row = screen.find("  fixes.patch ");
+    screen.click(row);
+    assert!(
+        screen.has("╭ fixes.patch "),
+        "a click opens its tab: {}",
+        screen.text()
+    );
+    assert!(screen.has("│ ▌ fixes.patch "));
+    screen.keys("y");
+    assert!(
+        screen.has("Copied the path of fixes.patch"),
+        "{}",
+        screen.text()
+    );
+
+    screen.press(KeyCode::Enter);
+    assert!(
+        !screen.has("╭ Details "),
+        "enter hides them: {}",
+        screen.text()
+    );
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("╭ Details "));
+    screen.press(KeyCode::Esc);
+    assert!(!screen.has(" Pull request #108 "), "{}", screen.text());
+    assert!(
+        screen.has("▌  108  P  Stage 2"),
+        "back on #108: {}",
+        screen.text()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn below_110_columns_enter_shows_the_details_over_the_page_and_esc_hides_them() {
+    let (mut screen, dir) = on_108("page-narrow", 100, 30);
+    screen.keys("p");
+    assert!(screen.has(" Pull request #108 "), "{}", screen.text());
+    assert!(!screen.has("╭ Details "), "{}", screen.text());
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("╭ Details "), "{}", screen.text());
+    assert!(screen.has("esc back"), "{}", screen.text());
+    screen.press(KeyCode::Esc);
+    assert!(!screen.has("╭ Details "), "{}", screen.text());
+    assert!(screen.has(" Pull request #108 "), "esc hides them first");
+    screen.press(KeyCode::Esc);
+    assert!(
+        !screen.has(" Pull request #108 "),
+        "then leaves: {}",
+        screen.text()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn p_on_a_unit_shows_each_parts_tabs_and_the_details_follow_the_open_part() {
+    let dir = notes_plugin("page-unit");
+    let config = Config::default();
+    let mut screen = Screen::opening("page-unit", 132, 50, Some(&dir), None, &config);
+    screen.keys("/#88");
+    screen.press(KeyCode::Enter);
+    screen.keys("p");
+    assert!(screen.has(" Issue #88 ← #108 "), "{}", screen.text());
+    assert!(screen.has("esc back to Work"), "{}", screen.text());
+    assert!(
+        screen.has("1 #88 │ 2 triage ┃ 3 #108 │ 4 review │ 5 fixes.patch │ 6 shot.png"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("╭ Unit "), "{}", screen.text());
+    assert!(
+        screen.has("│ ▌ Pull request #108 ─"),
+        "on #108, in focus: {}",
+        screen.text()
+    );
+    assert_eq!(screen.color("3 #108"), Color::Rgb(0xb4, 0xbe, 0xfe));
+    screen.keys("[");
+    assert_eq!(screen.color("1 #88"), Color::Rgb(0xb4, 0xbe, 0xfe));
+    assert!(screen.has("│ ▌ Issue #88 ─"), "{}", screen.text());
+    assert!(
+        screen.has("What happens"),
+        "#88's conversation: {}",
+        screen.text()
+    );
+    screen.keys("n");
+    assert!(
+        screen.has(" Note on issue #88 "),
+        "n on the open part: {}",
+        screen.text()
+    );
+    screen.press(KeyCode::Esc);
+    screen.keys("]");
+    assert!(screen.has("│ ▌ Pull request #108 ─"), "{}", screen.text());
+    screen.keys("y");
+    assert!(screen.has("Copied the link to #108"), "{}", screen.text());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_page_without_files_has_no_tab_row() {
+    let mut screen = Screen::new("page-plain", 132, 40);
+    screen.keys("jjjp");
+    assert!(screen.has(" Pull request #104 "), "{}", screen.text());
+    assert!(!screen.has("1 #104"), "no tabs: {}", screen.text());
+    assert!(!screen.has("tab next"), "{}", screen.text());
+    let plugins = fixture_plugins();
+    let mut screen = Screen::with_plugins("page-no-preview", 132, 40, &plugins);
+    screen.keys("jjjp");
+    assert!(screen.has(" Pull request #104 "), "{}", screen.text());
+    assert!(
+        !screen.has("1 #104"),
+        "a plugin without preview adds none: {}",
+        screen.text()
+    );
+}
+
+#[test]
+fn a_plugin_that_fails_leaves_the_page_working_on_the_conversation() {
+    let dir = std::env::temp_dir().join(format!("gh-tui-ui-page-fails-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let folder = dir.join("broken");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("plugin.json"),
+        r#"{"protocol": 1, "name": "broken", "run": ["sh", "./broken.sh"], "preview": "open"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("broken.sh"),
+        "case \"$1\" in show) echo '{}' ;; *) echo 'no luck' >&2; exit 3 ;; esac\n",
+    )
+    .unwrap();
+    let mut screen = Screen::with_plugins("page-fails", 132, 40, &dir);
+    screen.keys("jjjp");
+    assert!(screen.has(" Pull request #104 "), "{}", screen.text());
+    assert!(screen.has("Plugin broken:"), "{}", screen.text());
+    assert!(screen.has("Nice saving."), "{}", screen.text());
+    screen.keys("y");
+    screen.press(KeyCode::Esc);
+    screen.keys("p");
+    assert!(
+        screen.has("Copied the link to #104"),
+        "not again: {}",
+        screen.text()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_page_keeps_its_item_when_a_read_of_github_closes_it() {
+    let mut screen = Screen::new("page-closed", 132, 40);
+    screen.keys("jjjp");
+    assert!(screen.has(" Pull request #104 "), "{}", screen.text());
+    let mut pulls = fixture_pulls();
+    pulls.prs.retain(|pr| pr.number != 104);
+    screen.read(pulls);
+    assert!(
+        screen.has(" Pull request #104 "),
+        "the page stays: {}",
+        screen.text()
+    );
+    assert!(
+        screen.has("#104 is no longer open"),
+        "not another item's details: {}",
+        screen.text()
+    );
+    screen.keys("n");
+    assert!(
+        !screen.has(" Note on "),
+        "no note on another item: {}",
+        screen.text()
+    );
+    screen.keys("y");
+    assert!(screen.has("Copied the link to #104"), "{}", screen.text());
+}
+
+#[test]
+fn an_answer_for_a_page_that_closed_does_not_reach_the_next_one() {
+    let dir = std::env::temp_dir().join(format!("gh-tui-ui-page-late-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let folder = dir.join("slow");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(dir.join("a.md"), "# A\n").unwrap();
+    std::fs::write(
+        folder.join("plugin.json"),
+        r#"{"protocol": 1, "name": "slow", "run": ["sh", "./slow.sh"], "preview": "open"}"#,
+    )
+    .unwrap();
+    // Each page's file is named after its item, and the answer comes late.
+    std::fs::write(
+        folder.join("slow.sh"),
+        format!(
+            r#"case "$1" in
+show) cat >/dev/null; echo '{{}}' ;;
+*) n=$(cat | tr -d ' \n' | sed 's/.*"number":\([0-9]*\).*/\1/'); sleep 0.3
+   printf '{{"message": "late", "reader": {{"title": "t", "tabs": [{{"label": "of-%s", "path": "{}"}}]}}}}' "$n" ;;
+esac
+"#,
+            dir.join("a.md").display()
+        ),
+    )
+    .unwrap();
+    let mut screen = Screen::with_plugins("page-late", 132, 40, &dir);
+    screen.app.start_plugins();
+    screen.keys("jjjp");
+    assert!(screen.has(" Pull request #104 "), "{}", screen.text());
+    screen.press(KeyCode::Esc);
+    screen.keys("jp");
+    assert!(screen.has(" Pull request #105 "), "{}", screen.text());
+    let started = std::time::Instant::now();
+    while !screen.has("of-105") && started.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        screen.app.take_events();
+        screen.draw();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    screen.app.take_events();
+    screen.draw();
+    assert!(screen.has("2 of-105"), "{}", screen.text());
+    assert!(
+        !screen.has("of-104"),
+        "#104's answer came to nothing: {}",
+        screen.text()
+    );
+    assert!(
+        !screen.has("late"),
+        "the page asked, so no message: {}",
+        screen.text()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn n_in_a_view_of_units_opens_the_units_page_even_of_one_part() {
+    let dir = notes_plugin("notes-unit-one");
+    let config = Config::default();
+    let mut screen = Screen::opening("notes-unit-one", 132, 40, Some(&dir), None, &config);
+    screen.keys("/#81");
+    screen.press(KeyCode::Enter);
+    screen.keys("N");
+    assert!(screen.has("esc back to Work"), "{}", screen.text());
+    assert!(
+        screen.has("╭ Unit "),
+        "the unit's details: {}",
         screen.text()
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -3106,9 +3439,20 @@ fn a_pull_request_alone_shows_its_preview_and_nothing_else() {
         screen.text()
     );
     assert!(screen.has("Nice saving. Three things before it goes in."));
-    assert!(screen.has("y copy link") && screen.has("z unfold"));
+    assert!(screen.has("y copy") && screen.has("z unfold"));
+    assert!(screen.has("esc close"), "{}", screen.text());
+    assert!(
+        screen.has("╭ Details "),
+        "its details, from it alone: {}",
+        screen.text()
+    );
+    assert!(!screen.has("e fields"), "it sets no value");
     assert!(!screen.has("n note"), "it writes no note");
     assert!(!screen.has("Reading pull requests"), "no list behind it");
+    assert!(
+        !screen.has("write note"),
+        "no keys that write in the details"
+    );
     screen.keys("y");
     assert!(screen.has("Copied the link to #104"), "{}", screen.text());
     screen.keys("q");
@@ -3117,13 +3461,13 @@ fn a_pull_request_alone_shows_its_preview_and_nothing_else() {
 }
 
 #[test]
-fn esc_or_a_click_beside_it_ends_a_preview_alone() {
+fn esc_or_a_click_on_it_ends_a_preview_alone() {
     let mut screen = Screen::alone("alone-esc", 132, 40, found_pull(104, State::Open));
     screen.press(KeyCode::Esc);
     assert!(screen.app.quit_requested());
     let mut screen = Screen::alone("alone-click", 132, 40, found_pull(104, State::Open));
-    let beside = screen.find("acme/rocket");
-    screen.click(beside);
+    let close = screen.find("esc close");
+    screen.click(close);
     assert!(screen.app.quit_requested());
 }
 
@@ -3143,6 +3487,16 @@ fn a_pull_request_alone_names_the_issues_it_closes_until_it_ends() {
     assert!(screen.has("closes #95"), "{}", screen.text());
     let screen = Screen::alone("alone-merged", 132, 40, found_pull(102, State::Merged));
     assert!(screen.has("Merged"), "{}", screen.text());
+    assert!(
+        screen.has("││ Merged "),
+        "the details say how it ended too: {}",
+        screen.text()
+    );
+    assert!(
+        !screen.has("Rule "),
+        "no rule for an open item: {}",
+        screen.text()
+    );
     assert_eq!(screen.color("Merged"), MAUVE, "as GitHub colours it");
     assert!(!screen.has("closes #95"), "it closed them already");
     let screen = Screen::alone("alone-closed", 132, 40, found_pull(102, State::Closed));
@@ -3204,7 +3558,7 @@ fn a_preview_alone_writes_nothing() {
     let mut screen = Screen::alone_with(132, 40, found, tui.records.clone());
     // A click on a key, then every key of the preview but o, which would open a browser,
     // each checked on its own: `u` twice would put a read mark back as it was.
-    let copy = screen.find("y copy link");
+    let copy = screen.find("y copy");
     screen.click(copy);
     assert_eq!(
         std::fs::read(&tui.records).unwrap(),
@@ -3212,7 +3566,7 @@ fn a_preview_alone_writes_nothing() {
         "after a click"
     );
     let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
-    let mut events: Vec<Event> = "jk gGtztnuy"
+    let mut events: Vec<Event> = "jk gGtztnuyeJK"
         .chars()
         .map(|c| key(KeyCode::Char(c)))
         .collect();
@@ -3227,8 +3581,8 @@ fn a_preview_alone_writes_nothing() {
         assert_eq!(after, before, "after {event:?}");
     }
     assert!(!screen.app.quit_requested(), "{}", screen.text());
-    let beside = screen.find("acme/rocket");
-    screen.click(beside);
+    let close = screen.find("esc close");
+    screen.click(close);
     assert!(screen.app.quit_requested());
     assert_eq!(std::fs::read(&tui.records).unwrap(), before);
 }

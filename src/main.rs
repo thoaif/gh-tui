@@ -148,7 +148,7 @@ enum Cmd {
         #[arg(long, value_name = "KEY", default_value = "status")]
         field: String,
     },
-    /// Show a pull request or an issue in the preview, alone, whether it is open, closed or
+    /// Show a pull request or an issue on its page, alone, whether it is open, closed or
     /// merged. `q` or Esc ends it. Writes nothing. Made for a herdr popup: see
     /// plugins/herdr/README.md.
     Preview {
