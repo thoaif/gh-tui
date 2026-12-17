@@ -43,6 +43,8 @@ pub(super) struct FileTab {
     /// The entry of its contents that `J`, `K` or a click went to, marked until it
     /// scrolls, so that a short last section, which cannot reach the top, can be marked.
     pub(super) pinned: Option<usize>,
+    /// The line Neovim's cursor is on, from 1, while Neovim draws it.
+    pub(super) cursor: Option<usize>,
     /// `None` until the tab first shows.
     file: Option<File>,
     page: Option<Built>,
@@ -85,6 +87,7 @@ impl FileTab {
             plugin,
             top: 0,
             pinned: None,
+            cursor: None,
             file: None,
             page: None,
         }
@@ -104,6 +107,9 @@ impl FileTab {
     /// at or above its first row.
     pub(super) fn section(&self) -> Option<usize> {
         let built = self.page.as_ref()?;
+        if let Some(line) = self.cursor {
+            return built.contents.at_line(line);
+        }
         self.pinned
             .or_else(|| built.contents.at(&built.page, self.top))
     }
@@ -553,6 +559,15 @@ impl App {
         tab.top = tab.top.min(most);
         built.page.render(body, frame.buffer_mut(), tab.top);
         (tab.top, most)
+    }
+
+    /// Reads file tab `index` when it has changed, and makes its page, for its contents,
+    /// while Neovim draws it.
+    pub(super) fn build_file_for(&mut self, index: usize, width: u16, p: &Palette, light: bool) {
+        if let Some(page) = &mut self.page {
+            page.files[index].refresh();
+        }
+        self.build_file(index, width, p, light);
     }
 
     /// Makes file tab `index`'s page for `width` and the flavour in use, unless it is made

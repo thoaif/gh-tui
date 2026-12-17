@@ -12,6 +12,7 @@ mod editor;
 mod hand;
 mod issues;
 mod list;
+mod neovim;
 mod page;
 mod picker;
 mod preview;
@@ -353,6 +354,8 @@ pub struct App {
     editing: Option<PathBuf>,
     /// The editor `e` runs on a note, in place of `$VISUAL` or `$EDITOR`.
     editor_command: Option<String>,
+    /// The command whose Neovim draws the notes on a page.
+    neovim: Option<Vec<String>>,
     /// The part of a unit in focus that the open pick's plugin was sent with the unit.
     pick_focus: Option<u64>,
     /// What the pages fetch and draw in the background, kept for the session.
@@ -455,6 +458,7 @@ impl App {
             tab_rows: RefCell::new(Vec::new()),
             editing: None,
             editor_command: None,
+            neovim: config.neovim.clone().filter(|command| !command.is_empty()),
             pick_focus: None,
             pictures: preview::Pictures::new(),
             truecolor: theme::truecolor(),
@@ -860,6 +864,15 @@ impl App {
             if let Some(text) = self.clipboard.take() {
                 copy_to_clipboard(&text);
             }
+            // After the frame, so that a picture Neovim placed lands on the cells drawn.
+            let sent = self.neovim_sent();
+            if !sent.is_empty() {
+                let mut out = std::io::stdout();
+                for bytes in sent {
+                    let _ = out.write_all(&bytes);
+                }
+                let _ = out.flush();
+            }
             if self.quit {
                 return Ok(());
             }
@@ -878,7 +891,10 @@ impl App {
             // plugin's answer soon after it comes.
             let plugins_busy = self.host.as_ref().is_some_and(Host::busy);
             let busy = self.fetching || self.toast.is_some() || plugins_busy;
-            let wait = if busy || self.page_busy() {
+            // Neovim draws on a thread of its own, which nothing here waits on.
+            let wait = if self.neovim_busy() {
+                Duration::from_millis(16)
+            } else if busy || self.page_busy() {
                 Duration::from_millis(90)
             } else {
                 Duration::from_millis(500)
@@ -900,6 +916,7 @@ impl App {
     /// GitHub and changes to the records file. The TUI does this before each frame.
     pub fn take_events(&mut self) {
         self.take_preview_events();
+        self.take_neovim_events();
         let answers: Vec<Answer> = self
             .host
             .as_ref()
@@ -2122,6 +2139,7 @@ impl App {
                     picker.paste(text);
                 }
             }
+            Event::Paste(text) if self.neovim_paste(text) => {}
             Event::Paste(text) => {
                 if let Some(editor) = &mut self.editor {
                     editor.paste(text);
@@ -2281,6 +2299,14 @@ impl App {
 
     fn mouse(&mut self, mouse: MouseEvent) {
         let at = Position::new(mouse.column, mouse.row);
+        let popup = self.help_open
+            || self.editor.is_some()
+            || self.picker.is_some()
+            || self.confirm.is_some()
+            || self.rule.is_some();
+        if !popup && self.neovim_mouse(mouse) {
+            return;
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let hit = self.hits.iter().rev().find(|(area, _)| area.contains(at));

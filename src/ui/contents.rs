@@ -30,6 +30,8 @@ pub(super) struct Entry {
     pub(super) text: String,
     /// Where it starts: an item of the file's page.
     pub(super) item: usize,
+    /// The line of the file it starts on, from 1.
+    pub(super) line: usize,
     pub(super) count: Count,
 }
 
@@ -59,6 +61,7 @@ impl Contents {
                 level: heading.level,
                 text: heading.text.clone(),
                 item: heading.item,
+                line: heading.line,
                 count: Count::None,
             })
             .collect();
@@ -102,6 +105,7 @@ impl Contents {
                     level: 1,
                     text: file_name(&next[4..], &line[4..]),
                     item: row,
+                    line: i + 1,
                     count: Count::Lines {
                         added: 0,
                         removed: 0,
@@ -137,6 +141,15 @@ impl Contents {
             .entries
             .iter()
             .rposition(|entry| page.row_of(entry.item) <= top);
+        above.or((!self.entries.is_empty()).then_some(0))
+    }
+}
+
+impl Contents {
+    /// The entry that line `line` of the file, from 1, is in: the last one that starts at
+    /// or above it, else the first.
+    pub(super) fn at_line(&self, line: usize) -> Option<usize> {
+        let above = self.entries.iter().rposition(|entry| entry.line <= line);
         above.or((!self.entries.is_empty()).then_some(0))
     }
 }

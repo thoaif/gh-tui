@@ -21,7 +21,12 @@ pub(crate) fn render(markdown: &str, options: &Options) -> (Vec<Item>, Outline) 
         | Extensions::ENABLE_FOOTNOTES
         | Extensions::ENABLE_GFM;
     let mut writer = Writer::new(options);
-    for event in Parser::new_ext(markdown, extensions) {
+    // Where each line starts, to say which line a heading is written on.
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(markdown.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    for (event, range) in Parser::new_ext(markdown, extensions).into_offset_iter() {
+        writer.line = starts.partition_point(|&start| start <= range.start);
         writer.event(event);
     }
     writer.finish()
@@ -101,9 +106,11 @@ struct Writer<'a> {
     out: Vec<Item>,
     /// Where the headings and tasks are in `out`.
     outline: Outline,
-    /// The heading being read: the text its rows show so far, and the item it starts on
-    /// once it has one.
-    heading: Option<(String, Option<usize>)>,
+    /// The heading being read: the text its rows show so far, the item it starts on once
+    /// it has one, and the line it is written on.
+    heading: Option<(String, Option<usize>, usize)>,
+    /// The line of the Markdown the event being taken starts on, from 1.
+    line: usize,
     containers: Vec<Container>,
     lists: Vec<List>,
     /// The paragraph, heading or cell being built.
@@ -138,6 +145,7 @@ impl<'a> Writer<'a> {
             out: Vec::new(),
             outline: Outline::default(),
             heading: None,
+            line: 1,
             containers: Vec::new(),
             lists: Vec::new(),
             pieces: Vec::new(),
@@ -232,7 +240,7 @@ impl<'a> Writer<'a> {
                     .fg(self.theme.headings[level as usize - 1])
                     .add_modifier(Modifier::BOLD);
                 self.styles.push(style);
-                self.heading = Some((String::new(), None));
+                self.heading = Some((String::new(), None, self.line));
             }
             Tag::BlockQuote(kind) => {
                 self.flush_pieces();
@@ -342,13 +350,14 @@ impl<'a> Writer<'a> {
             TagEnd::Paragraph => self.end_block(),
             TagEnd::Heading(level) => {
                 self.flush_pieces();
-                if let Some((text, Some(item))) = self.heading.take() {
+                if let Some((text, Some(item), line)) = self.heading.take() {
                     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
                     if !text.is_empty() {
                         let heading = Heading {
                             level: level as u8,
                             text,
                             item,
+                            line,
                         };
                         self.outline.headings.push(heading);
                     }
@@ -687,7 +696,7 @@ impl<'a> Writer<'a> {
         if !visible {
             return;
         }
-        if let Some((text, _)) = &mut self.heading {
+        if let Some((text, _, _)) = &mut self.heading {
             for piece in &pieces {
                 match piece {
                     Piece::Span(span) => text.push_str(&span.content),
@@ -774,7 +783,7 @@ impl<'a> Writer<'a> {
 
     /// Adds a row or a picture, which starts the heading being read if nothing has.
     fn put(&mut self, item: Item) {
-        if let Some((_, start)) = &mut self.heading {
+        if let Some((_, start, _)) = &mut self.heading {
             start.get_or_insert(self.out.len());
         }
         self.out.push(item);

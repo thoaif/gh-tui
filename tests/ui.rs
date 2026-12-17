@@ -3561,6 +3561,141 @@ fn ctrl_d_and_ctrl_u_go_half_a_page() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Whether there is a Neovim to embed. Without one, the tests of it say so and pass.
+fn has_neovim() -> bool {
+    let found = std::process::Command::new("nvim").arg("--version").output();
+    let has = found.is_ok_and(|out| out.status.success());
+    if !has {
+        eprintln!("skipped: no nvim on the PATH");
+    }
+    has
+}
+
+/// Takes what the page's Neovim does and draws, until `done` holds or 5 s pass.
+fn until(screen: &mut Screen, done: impl Fn(&Screen) -> bool) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        screen.app.take_events();
+        screen.draw();
+        if done(screen) {
+            return true;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(5) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A screen on #108's page with [`review_plugin`], whose notes `neovim` draws.
+fn neovim_page(name: &str, neovim: &str) -> (Screen, PathBuf) {
+    let dir = review_plugin(name);
+    let config = config(&format!("neovim = {neovim}"));
+    let mut screen = Screen::build_with(name, 132, 40, Some(&dir), None, &config);
+    screen.keys("/#108");
+    screen.press(KeyCode::Enter);
+    screen.keys("p");
+    (screen, dir)
+}
+
+#[test]
+fn neovim_draws_the_notes_and_calls_back_for_tab_and_esc() {
+    if !has_neovim() {
+        return;
+    }
+    let (mut screen, dir) = neovim_page("nvim-page", r#"["nvim", "--clean"]"#);
+    assert!(screen.has("╭ Conversation "), "gh-tui's: {}", screen.text());
+    screen.keys("2");
+    let drawn = until(&mut screen, |s| s.has("│ # Rust review: acme/rocket #114"));
+    assert!(drawn, "drawn by Neovim, as written: {}", screen.text());
+    assert!(screen.has(" Neovim ╮"), "{}", screen.text());
+    assert!(screen.has("╰ NORMAL "), "the mode: {}", screen.text());
+    assert!(
+        screen.has("and every other key go to Neovim"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("│▌Rust review"), "{}", screen.text());
+
+    screen.keys("G");
+    let last = until(&mut screen, |s| s.has("│▌  Measured "));
+    assert!(last, "the contents follow the cursor: {}", screen.text());
+    screen.keys("gg");
+    assert!(until(&mut screen, |s| s.has("│▌Rust review")));
+    screen.keys("]]");
+    let next = until(&mut screen, |s| s.has("│▌  Verdict"));
+    assert!(next, "]] goes to the next heading: {}", screen.text());
+    let minor = screen.find("  Minor ");
+    screen.click(minor);
+    let went = until(&mut screen, |s| {
+        s.has("│▌  Minor ") && s.lines().iter().any(|line| line.contains("│ ## Minor"))
+    });
+    assert!(went, "a click goes there in Neovim: {}", screen.text());
+    screen.keys("i");
+    assert!(
+        until(&mut screen, |s| s.has("╰ INSERT ")),
+        "{}",
+        screen.text()
+    );
+    screen.press(KeyCode::Esc);
+    assert!(
+        until(&mut screen, |s| s.has("╰ NORMAL ")),
+        "{}",
+        screen.text()
+    );
+
+    screen.press(KeyCode::Tab);
+    let tab = until(&mut screen, |s| s.has("╭ fixes.patch "));
+    assert!(tab, "Tab goes to the next tab: {}", screen.text());
+    assert!(until(&mut screen, |s| s.has("│ +++ b/tests/gimbal.rs")));
+    screen.keys("1");
+    assert!(
+        screen.has("╭ fixes.patch "),
+        "1 went to Neovim: {}",
+        screen.text()
+    );
+    let conversation = screen.find("1 #108");
+    screen.click(conversation);
+    assert!(screen.has("╭ Conversation "), "{}", screen.text());
+    screen.keys("2");
+    let back = until(&mut screen, |s| s.has("│ ## Minor"));
+    assert!(
+        back,
+        "the same Neovim, where it was left: {}",
+        screen.text()
+    );
+    screen.press(KeyCode::Esc);
+    let left = until(&mut screen, |s| !s.has(" Pull request #108 "));
+    assert!(
+        left,
+        "Esc in normal mode goes back to the list: {}",
+        screen.text()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn without_a_neovim_gh_tui_draws_the_notes_and_says_why() {
+    let (mut screen, dir) = neovim_page("nvim-gone", r#"["not-there"]"#);
+    screen.keys("2");
+    assert!(
+        screen.has("│ Rust review: acme/rocket #114"),
+        "gh-tui's renderer: {}",
+        screen.text()
+    );
+    assert!(
+        screen.has("gh-tui draws the notes. Neovim: could not run not-there"),
+        "{}",
+        screen.text()
+    );
+    assert!(
+        screen.has("╭ Contents "),
+        "#43's contents: {}",
+        screen.text()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_plugin_without_whole_units_is_sent_the_part_in_focus_alone() {
     let dir = plugin_for_both("units-alone");

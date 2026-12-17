@@ -256,6 +256,9 @@ impl Nvim {
     /// Shows the file at `path`: in a buffer of its own the first time, and in the same
     /// buffer, where it was left, after that.
     pub fn show(&mut self, path: &Path) {
+        // Back to normal mode first: Neovim holds requests while a count or an operator
+        // waits for its next key. Not Esc, which gh-tui maps.
+        self.notify("nvim_input", vec![r"<C-\><C-n>".into()]);
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
         self.lua(SHOW, vec![path.to_string_lossy().as_ref().into()]);
     }
