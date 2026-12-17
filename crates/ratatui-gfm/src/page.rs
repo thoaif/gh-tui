@@ -109,6 +109,13 @@ impl Page {
         self.entries.iter().map(|entry| self.rows(entry)).sum()
     }
 
+    /// The row that `item`, an index into the items [`Page::new`] took, starts on, with
+    /// each picture as tall as it is now. Past the last item, it is [`Page::height`].
+    pub fn row_of(&self, item: usize) -> usize {
+        let before = self.entries.iter().take(item);
+        before.map(|entry| self.rows(entry)).sum()
+    }
+
     /// Draws the page into `area`, starting at row `top`. A picture partly above `top` is
     /// drawn from the row that shows.
     pub fn render(&self, area: Rect, buf: &mut Buffer, top: usize) {

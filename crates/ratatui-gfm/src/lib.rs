@@ -1,7 +1,8 @@
 //! GitHub-flavoured Markdown drawn with ratatui, with pictures and Mermaid diagrams.
 //!
 //! [`render`] turns Markdown into rows already wrapped to a width, with pictures left as
-//! places to fill. A [`Page`] holds those rows, takes the pictures once the caller has
+//! places to fill, and [`render_outlined`] also says which of them hold the headings and
+//! task-list items, for a table of contents. A [`Page`] holds those rows, takes the pictures once the caller has
 //! fetched or drawn them, and draws any window of rows, pictures included. Fetching is
 //! left to the caller, so this crate never touches the network.
 
@@ -57,8 +58,42 @@ pub enum Source {
     Mermaid(String),
 }
 
+/// What a document holds, for a table of contents: its headings and its task-list items,
+/// each in the order it is drawn.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outline {
+    pub headings: Vec<Heading>,
+    pub tasks: Vec<Task>,
+}
+
+/// A heading of the document, from `#` or from a line of `=` or `-` under its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Heading {
+    /// From 1 for `#` to 6 for `######`.
+    pub level: u8,
+    /// The text the reader sees, without its markup: a link shows its label.
+    pub text: String,
+    /// The item the heading starts on, among those [`render_outlined`] gives.
+    pub item: usize,
+}
+
+/// A task-list item, such as `- [x] Pin the temperature`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Task {
+    /// The item its box is on, among those [`render_outlined`] gives.
+    pub item: usize,
+    /// Whether the box is ticked.
+    pub done: bool,
+}
+
 /// `markdown` as rows no wider than `options.width`, with pictures in their places.
 pub fn render(markdown: &str, options: &Options) -> Vec<Item> {
+    render_outlined(markdown, options).0
+}
+
+/// The rows [`render`] gives, and the [`Outline`] that says where among them the
+/// headings and task-list items are.
+pub fn render_outlined(markdown: &str, options: &Options) -> (Vec<Item>, Outline) {
     markdown::render(markdown, options)
 }
 

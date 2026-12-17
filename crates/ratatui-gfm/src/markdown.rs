@@ -11,9 +11,9 @@ use ratatui::text::{Line, Span};
 use crate::html::{self, Html, Token};
 use crate::table::{self, Table};
 use crate::wrap::{self, Row};
-use crate::{Item, Options, Picture, Source, Theme, code, refs};
+use crate::{Heading, Item, Options, Outline, Picture, Source, Task, Theme, code, refs};
 
-pub(crate) fn render(markdown: &str, options: &Options) -> Vec<Item> {
+pub(crate) fn render(markdown: &str, options: &Options) -> (Vec<Item>, Outline) {
     // GitHub's extensions. Math is left out on purpose, so a dollar sign stays one.
     let extensions = Extensions::ENABLE_TABLES
         | Extensions::ENABLE_STRIKETHROUGH
@@ -30,7 +30,7 @@ pub(crate) fn render(markdown: &str, options: &Options) -> Vec<Item> {
 pub(crate) fn render_code(text: &str, language: &str, options: &Options) -> Vec<Item> {
     let mut writer = Writer::new(options);
     writer.code_rows(language, text);
-    writer.finish()
+    writer.finish().0
 }
 
 /// The titles of GitHub's five alerts, in [`Theme::alerts`] order. The signs are one
@@ -65,6 +65,9 @@ enum Container {
         marker: Row,
         width: usize,
         used: bool,
+        /// For a task-list item, whether its box is ticked, so the outline can say which
+        /// row the box is drawn on.
+        task: Option<bool>,
     },
 }
 
@@ -84,10 +87,10 @@ struct CodeBlock {
 struct Footnotes {
     /// Numbers in the order the references first appear, as GitHub numbers them.
     numbers: HashMap<String, usize>,
-    /// Each definition's rows. GitHub shows them all at the end.
-    written: Vec<(usize, Vec<Item>)>,
-    /// The rows and gap from outside the definition being written.
-    outside: Option<(usize, Vec<Item>, bool)>,
+    /// Each definition's rows and outline. GitHub shows them all at the end.
+    written: Vec<(usize, Vec<Item>, Outline)>,
+    /// The rows, outline and gap from outside the definition being written.
+    outside: Option<(usize, Vec<Item>, Outline, bool)>,
 }
 
 struct Writer<'a> {
@@ -96,6 +99,11 @@ struct Writer<'a> {
     /// True when a bare `#123` is a reference, which needs the repository.
     issues: bool,
     out: Vec<Item>,
+    /// Where the headings and tasks are in `out`.
+    outline: Outline,
+    /// The heading being read: the text its rows show so far, and the item it starts on
+    /// once it has one.
+    heading: Option<(String, Option<usize>)>,
     containers: Vec<Container>,
     lists: Vec<List>,
     /// The paragraph, heading or cell being built.
@@ -128,6 +136,8 @@ impl<'a> Writer<'a> {
             width: usize::from(options.width).max(1),
             issues: options.repo.is_some(),
             out: Vec::new(),
+            outline: Outline::default(),
+            heading: None,
             containers: Vec::new(),
             lists: Vec::new(),
             pieces: Vec::new(),
@@ -222,6 +232,7 @@ impl<'a> Writer<'a> {
                     .fg(self.theme.headings[level as usize - 1])
                     .add_modifier(Modifier::BOLD);
                 self.styles.push(style);
+                self.heading = Some((String::new(), None));
             }
             Tag::BlockQuote(kind) => {
                 self.flush_pieces();
@@ -287,13 +298,15 @@ impl<'a> Writer<'a> {
                     width: unicode_width::UnicodeWidthStr::width(text.as_str()),
                     marker: vec![Span::styled(text, style)],
                     used: false,
+                    task: None,
                 });
             }
             Tag::FootnoteDefinition(label) => {
                 self.flush_pieces();
                 let number = self.footnote(&label);
                 let outside = std::mem::take(&mut self.out);
-                self.footnotes.outside = Some((number, outside, self.gap));
+                let outline = std::mem::take(&mut self.outline);
+                self.footnotes.outside = Some((number, outside, outline, self.gap));
                 self.gap = false;
                 let marker = format!("[{number}]: ");
                 let muted = Style::new().fg(self.theme.muted);
@@ -301,6 +314,7 @@ impl<'a> Writer<'a> {
                     width: marker.len(),
                     marker: vec![Span::styled(marker, muted)],
                     used: false,
+                    task: None,
                 });
                 self.styles.push(muted);
             }
@@ -328,6 +342,17 @@ impl<'a> Writer<'a> {
             TagEnd::Paragraph => self.end_block(),
             TagEnd::Heading(level) => {
                 self.flush_pieces();
+                if let Some((text, Some(item))) = self.heading.take() {
+                    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !text.is_empty() {
+                        let heading = Heading {
+                            level: level as u8,
+                            text,
+                            item,
+                        };
+                        self.outline.headings.push(heading);
+                    }
+                }
                 if level <= HeadingLevel::H2 {
                     self.rule();
                 }
@@ -367,9 +392,10 @@ impl<'a> Writer<'a> {
                 self.flush_pieces();
                 self.containers.pop();
                 self.styles.pop();
-                if let Some((number, outside, gap)) = self.footnotes.outside.take() {
+                if let Some((number, outside, outline, gap)) = self.footnotes.outside.take() {
                     let written = std::mem::replace(&mut self.out, outside);
-                    self.footnotes.written.push((number, written));
+                    let outline = std::mem::replace(&mut self.outline, outline);
+                    self.footnotes.written.push((number, written, outline));
                     self.gap = gap;
                 }
             }
@@ -484,7 +510,7 @@ impl<'a> Writer<'a> {
             self.row(Vec::new());
         }
         self.settle_gap();
-        self.out.push(Item::Picture(picture));
+        self.put(Item::Picture(picture));
     }
 
     fn task(&mut self, done: bool) {
@@ -497,10 +523,12 @@ impl<'a> Writer<'a> {
             marker,
             width,
             used: false,
+            task,
         }) = self.containers.last_mut()
         {
             *marker = vec![Span::styled(text, Style::new().fg(colour)), Span::raw(" ")];
             *width = 4;
+            *task = Some(done);
         }
     }
 
@@ -659,6 +687,14 @@ impl<'a> Writer<'a> {
         if !visible {
             return;
         }
+        if let Some((text, _)) = &mut self.heading {
+            for piece in &pieces {
+                match piece {
+                    Piece::Span(span) => text.push_str(&span.content),
+                    Piece::Break => text.push(' '),
+                }
+            }
+        }
         let mut runs = vec![Vec::new()];
         for piece in pieces {
             match piece {
@@ -717,18 +753,31 @@ impl<'a> Writer<'a> {
                     marker,
                     width,
                     used,
+                    task,
                 } => {
                     if *used {
                         row.push(Span::raw(" ".repeat(*width)));
                     } else {
                         row.extend(marker.iter().cloned());
                         *used = true;
+                        if let Some(done) = *task {
+                            let item = self.out.len();
+                            self.outline.tasks.push(Task { item, done });
+                        }
                     }
                 }
             }
         }
         row.extend(spans);
-        self.out.push(Item::Line(Line::from(wrap::join(row))));
+        self.put(Item::Line(Line::from(wrap::join(row))));
+    }
+
+    /// Adds a row or a picture, which starts the heading being read if nothing has.
+    fn put(&mut self, item: Item) {
+        if let Some((_, start)) = &mut self.heading {
+            start.get_or_insert(self.out.len());
+        }
+        self.out.push(item);
     }
 
     /// Writes the blank row that is owed, if any. It keeps the bars of open quotes, so a
@@ -756,16 +805,21 @@ impl<'a> Writer<'a> {
         self.out.push(Item::Line(Line::from(row)));
     }
 
-    fn finish(mut self) -> Vec<Item> {
+    fn finish(mut self) -> (Vec<Item>, Outline) {
         self.flush_text();
         self.flush_pieces();
         let mut written = std::mem::take(&mut self.footnotes.written);
-        written.sort_by_key(|(number, _)| *number);
+        written.sort_by_key(|(number, ..)| *number);
         if !written.is_empty() {
             self.gap = true;
             self.settle_gap();
         }
-        for (_, items) in written {
+        for (_, items, mut outline) in written {
+            let start = self.out.len();
+            outline.headings.iter_mut().for_each(|h| h.item += start);
+            outline.tasks.iter_mut().for_each(|t| t.item += start);
+            self.outline.headings.extend(outline.headings);
+            self.outline.tasks.extend(outline.tasks);
             self.out.extend(items);
         }
         while let Some(Item::Line(line)) = self.out.last() {
@@ -774,7 +828,7 @@ impl<'a> Writer<'a> {
             }
             self.out.pop();
         }
-        self.out
+        (self.out, self.outline)
     }
 }
 

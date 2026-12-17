@@ -3,7 +3,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
-use ratatui_gfm::{Item, Options, Page, Picker, Source, Theme, decode, render};
+use ratatui_gfm::{Item, Options, Page, Picker, Source, Theme, decode, render, render_outlined};
 
 const ISSUE: &str = include_str!("fixtures/issue-88.md");
 const DRIFT: &[u8] = include_bytes!("fixtures/drift.png");
@@ -107,6 +107,38 @@ fn lines_and_failures_stand_in_for_a_picture() {
         "[picture: Attitude drift against flight time, bench-14] not found",
     );
     find(&page, "┌─┐");
+}
+
+#[test]
+fn an_item_moves_down_by_the_rows_a_picture_above_it_takes() {
+    let theme = Theme::mocha();
+    let options = Options {
+        width: 80,
+        theme: &theme,
+        repo: Some("acme/rocket"),
+    };
+    let (items, outline) = render_outlined(ISSUE, &options);
+    let mut page = Page::new(items, 80, &theme);
+    // The image comes between the two headings, and the diagram before the tasks.
+    let [above, below] = [0, 1].map(|index| outline.headings[index].item);
+    let task = outline.tasks[0].item;
+    let (above_at, below_at, task_at) = (page.row_of(above), page.row_of(below), page.row_of(task));
+    assert_eq!(below_at, find(&page, "Where it goes wrong"));
+
+    page.show_image(0, decode(DRIFT).unwrap(), &Picker::halfblocks());
+    assert_eq!(page.row_of(above), above_at);
+    assert_eq!(page.row_of(below), below_at + 19, "20 rows instead of 1");
+    assert_eq!(page.row_of(below), find(&page, "Where it goes wrong"));
+
+    let diagram = vec![Line::from("┌─┐"), Line::from("│ │"), Line::from("└─┘")];
+    page.show_lines(1, diagram);
+    assert_eq!(page.row_of(below), below_at + 19);
+    assert_eq!(page.row_of(task), task_at + 19 + 2);
+    assert_eq!(
+        page.row_of(task),
+        find(&page, "[x] Reproduced on the bench")
+    );
+    assert_eq!(page.row_of(usize::MAX), page.height());
 }
 
 #[test]
