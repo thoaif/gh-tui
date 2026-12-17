@@ -468,6 +468,9 @@ impl App {
             frame.render_widget(Line::styled(text, color), inner);
             return;
         }
+        if self.page_search_bar(frame, inner) {
+            return;
+        }
         if let Some(notice) = self.notice.as_ref().filter(|_| !self.searching) {
             let line = self.notice_spans(notice);
             frame.render_widget(Line::from(fit(line, inner.width as usize)), inner);

@@ -8,7 +8,7 @@
 //! names a `preview` action is asked for its files when the page opens, in the background.
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -57,6 +57,19 @@ pub(super) struct Page {
     rows: usize,
     /// The list's details' place, to go back to.
     list_scroll: u16,
+    /// A search of the open tab, from `/`.
+    search: Option<Search>,
+}
+
+/// A search of the open tab.
+struct Search {
+    query: String,
+    /// The query is being typed in the key bar.
+    typing: bool,
+    /// The rows of the open tab that hold the query.
+    found: Vec<usize>,
+    /// The place in `found` of the row gone to.
+    at: usize,
 }
 
 /// A tab of the page.
@@ -159,18 +172,91 @@ impl Page {
         self.open = Open::Talk(next);
     }
 
-    fn scroll(&mut self, by: isize) {
-        let top = match self.open {
-            Open::Talk(part) => &mut self.talks[part].top,
-            Open::File(index) => &mut self.files[index].top,
-        };
-        *top = top.saturating_add_signed(by);
+    fn top(&self) -> usize {
+        match self.open {
+            Open::Talk(part) => self.talks[part].top,
+            Open::File(index) => self.files[index].top,
+        }
     }
 
+    fn scroll(&mut self, by: isize) {
+        self.scroll_to(self.top().saturating_add_signed(by));
+    }
+
+    /// Scrolls the open tab to row `to`. A section a file went to is no longer marked.
     fn scroll_to(&mut self, to: usize) {
         match self.open {
             Open::Talk(part) => self.talks[part].top = to,
-            Open::File(index) => self.files[index].top = to,
+            Open::File(index) => {
+                let file = &mut self.files[index];
+                file.top = to;
+                file.pinned = None;
+            }
+        }
+    }
+
+    /// The open tab's page, when it is made.
+    fn open_page(&self) -> Option<&ratatui_gfm::Page> {
+        match self.open {
+            Open::Talk(part) => self.talks[part].built(),
+            Open::File(index) => self.files[index].built(),
+        }
+    }
+
+    /// Goes to the next section of the open file, or `back` to the one it is in, unless it
+    /// is at its start, else the one before.
+    fn step_section(&mut self, back: bool) {
+        let Open::File(index) = self.open else {
+            return;
+        };
+        let file = &mut self.files[index];
+        let (Some(page), Some(contents)) = (file.built(), file.contents()) else {
+            return;
+        };
+        let count = contents.entries.len();
+        let Some(now) = file.section() else {
+            return;
+        };
+        let start = page.row_of(contents.entries[now].item);
+        let next = if !back {
+            (now + 1).min(count - 1)
+        } else if file.pinned.is_none() && file.top > start {
+            now
+        } else {
+            now.saturating_sub(1)
+        };
+        file.go_to_section(next);
+    }
+
+    /// Goes to the next match of the search, or the one before.
+    fn step_match(&mut self, by: isize) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if search.found.is_empty() {
+            return;
+        }
+        let count = search.found.len() as isize;
+        search.at = (search.at as isize + by).rem_euclid(count) as usize;
+        let row = search.found[search.at];
+        self.scroll_to(row);
+    }
+
+    /// Searches the open tab for the query typed, from its first row down.
+    fn run_search(&mut self) {
+        let top = self.top();
+        let found = match (&self.search, self.open_page()) {
+            (Some(search), Some(page)) => page.find(&search.query),
+            _ => Vec::new(),
+        };
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        search.typing = false;
+        search.at = found.iter().position(|&row| row >= top).unwrap_or(0);
+        search.found = found;
+        if let Some(&row) = search.found.get(search.at) {
+            self.scroll_to(row);
         }
     }
 
@@ -335,6 +421,7 @@ impl App {
             wide: true,
             rows: 0,
             list_scroll,
+            search: None,
         });
         for index in 0..self.plugins.len() {
             if Some(index) != asked && self.plugins[index].plugin.preview.is_some() {
@@ -507,11 +594,13 @@ impl App {
         }
     }
 
-    /// After the open tab changed: the details follow the part it is kept for.
+    /// After the open tab changed: a search ends, and the details follow the part it is
+    /// kept for.
     fn page_moved(&mut self) {
-        let Some(page) = &self.page else {
+        let Some(page) = &mut self.page else {
             return;
         };
+        page.search = None;
         if page.on.kind != ItemKind::Unit {
             return;
         }
@@ -534,6 +623,17 @@ impl App {
             page.go(to);
         }
         self.page_moved();
+    }
+
+    /// Goes to entry `index` of the open file's contents. Over a narrow page, the contents
+    /// close, so that the note shows.
+    pub(super) fn go_to_section(&mut self, index: usize) {
+        if let Some(page) = &mut self.page
+            && let Open::File(file) = page.open
+        {
+            page.files[file].go_to_section(index);
+            page.over &= page.wide;
+        }
     }
 
     pub(super) fn toggle_page_details(&mut self) {
@@ -573,10 +673,37 @@ impl App {
         let Some(page) = &mut self.page else {
             return;
         };
+        if page.search.as_ref().is_some_and(|search| search.typing) {
+            search_key(page, key);
+            return;
+        }
         let rows = page.rows.saturating_sub(1).max(1) as isize;
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('d') => page.scroll((rows / 2).max(1)),
+                KeyCode::Char('u') => page.scroll(-(rows / 2).max(1)),
+                _ => {}
+            }
+            return;
+        }
+        let searching = page.search.is_some();
+        let on_file = page.open_file().is_some();
         // Alone, the page writes nothing: no note, no read mark, no value by hand.
         let alone = self.alone;
         match key.code {
+            KeyCode::Char('n') if searching => page.step_match(1),
+            KeyCode::Char('N') if searching => page.step_match(-1),
+            KeyCode::Esc if searching => page.search = None,
+            KeyCode::Char('/') => {
+                page.search = Some(Search {
+                    query: String::new(),
+                    typing: true,
+                    found: Vec::new(),
+                    at: 0,
+                });
+            }
+            KeyCode::Char('J') if on_file => page.step_section(false),
+            KeyCode::Char('K') if on_file => page.step_section(true),
             KeyCode::Char('n' | 'u' | 'e') if alone => {}
             KeyCode::Char('j') | KeyCode::Down => page.scroll(1),
             KeyCode::Char('k') | KeyCode::Up => page.scroll(-1),
@@ -706,9 +833,43 @@ impl App {
         if page.talks.len() > 1 {
             hints.push(("[ ]", "part", Some(Action::PagePart(1))));
         }
-        hints.push(("J/K", "details", None));
+        let sections = matches!(page.open, Open::File(_));
+        hints.push(("J/K", if sections { "section" } else { "details" }, None));
+        hints.push(("/", "search", None));
         hints.push(("y", "copy", Some(Action::Copy)));
         Some((hints, vec![("?", "keys", Some(Action::Help))]))
+    }
+
+    /// Draws the search of the open tab in the key bar, while there is one: the query as it
+    /// is typed, then which match the tab is on. False when there is none.
+    pub(super) fn page_search_bar(&mut self, frame: &mut Frame, area: Rect) -> bool {
+        let p = self.palette;
+        let Some(search) = self.page.as_ref().and_then(|page| page.search.as_ref()) else {
+            return false;
+        };
+        let mut spans = vec![
+            Span::styled("/", Style::new().fg(p.pink).bold()),
+            Span::styled(search.query.clone(), p.text),
+        ];
+        let hints: &[(&str, &str)] = if search.typing {
+            let cursor = area.x + 1 + text_width(&search.query) as u16;
+            frame.set_cursor_position((cursor.min(area.right()), area.y));
+            &[("enter", "search"), ("esc", "drop")]
+        } else {
+            let at = match search.found.len() {
+                0 => "  no match".to_owned(),
+                count => format!("  {} of {count}", search.at + 1),
+            };
+            spans.push(Span::styled(at, p.overlay1));
+            &[("n", "next"), ("N", "back"), ("esc", "end")]
+        };
+        for (key, label) in hints {
+            spans.push(Span::raw("   "));
+            spans.push(Span::styled(*key, Style::new().fg(p.lavender).bold()));
+            spans.push(Span::styled(format!(" {label}"), p.overlay1));
+        }
+        frame.render_widget(Line::from(spans), area);
+        true
     }
 
     /// The keys the list of keys gives while the page is open.
@@ -721,7 +882,10 @@ impl App {
             ("space PgDn", "A page down"),
             ("g G", "Top and bottom"),
             ("enter", "Show or hide the details"),
-            ("J K", "Scroll the details"),
+            ("J K", "Next and last section, or details"),
+            ("ctrl+d u", "Half a page down or up"),
+            ("/", "Search the open tab"),
+            ("n N", "Next and last match, in a search"),
             ("[ ]", "The other part's conversation"),
             ("z", "Unfold or fold the conversation"),
             ("e", "Edit the note file, or the fields"),
@@ -775,15 +939,22 @@ impl App {
         let [open, detail] =
             Layout::horizontal([Constraint::Fill(1), Constraint::Length(side_width)]).areas(main);
         self.page_tab(frame, open);
-        if side {
-            self.page_details(frame, detail, false);
-        } else if over {
-            let below_title = Rect {
-                y: area.y + 1,
-                height: area.height.saturating_sub(2),
-                ..area
-            };
-            self.page_details(frame, below_title, true);
+        let file = self.page.as_ref().and_then(|page| match page.open {
+            Open::File(index) => Some(index),
+            Open::Talk(_) => None,
+        });
+        let below_title = Rect {
+            y: area.y + 1,
+            height: area.height.saturating_sub(2),
+            ..area
+        };
+        // A note's contents in place of the details.
+        match (side, over, file) {
+            (true, _, Some(index)) => self.page_contents(frame, detail, false, index),
+            (true, _, None) => self.page_details(frame, detail, false),
+            (_, true, Some(index)) => self.page_contents(frame, below_title, true, index),
+            (_, true, None) => self.page_details(frame, below_title, true),
+            _ => {}
         }
         self.key_bar(frame, keys);
     }
@@ -947,6 +1118,16 @@ impl App {
         if let Some(page) = &mut self.page {
             page.rows = shown as usize;
         }
+        // The row of the match gone to, marked in the margin.
+        let found = self.page.as_ref().and_then(|page| {
+            let search = page.search.as_ref().filter(|search| !search.typing)?;
+            search.found.get(search.at).copied()
+        });
+        if let Some(row) = found.filter(|&row| row >= top && row < top + shown as usize) {
+            let y = inner.bottom() - shown + (row - top) as u16;
+            let mark = Rect::new(inner.x - 1, y, 1, 1);
+            frame.render_widget(Line::styled("▌", p.yellow), mark);
+        }
         let marker = |text: &'static str| Line::styled(text, p.overlay1);
         if top > 0 {
             let up = Rect::new(area.x + 2, area.bottom() - 1, 8.min(area.width), 1);
@@ -1060,6 +1241,27 @@ impl App {
     }
 }
 
+/// Takes a key while the query of a search is typed: `Enter` searches, `Esc` drops it.
+fn search_key(page: &mut Page, key: KeyEvent) {
+    let Some(search) = &mut page.search else {
+        return;
+    };
+    match key.code {
+        KeyCode::Enter if search.query.is_empty() => page.search = None,
+        KeyCode::Enter => page.run_search(),
+        KeyCode::Esc => page.search = None,
+        KeyCode::Backspace => {
+            if search.query.pop().is_none() {
+                page.search = None;
+            }
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            search.query.push(c);
+        }
+        _ => {}
+    }
+}
+
 /// The keys of the first `count` tabs: `1-5`, or `1-9` when there are more.
 fn tab_keys(count: usize) -> &'static str {
     const KEYS: [&str; 8] = ["1-2", "1-3", "1-4", "1-5", "1-6", "1-7", "1-8", "1-9"];
@@ -1081,6 +1283,7 @@ impl Page {
             wide: true,
             rows: 0,
             list_scroll: 0,
+            search: None,
         }
     }
 }

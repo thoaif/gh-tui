@@ -142,6 +142,22 @@ fn an_item_moves_down_by_the_rows_a_picture_above_it_takes() {
 }
 
 #[test]
+fn find_gives_the_rows_whose_text_has_a_word_counting_pictures_rows() {
+    let mut page = page(80);
+    let found = page.find("DRIFT");
+    assert!(found.len() > 1, "any case: {found:?}");
+    let where_ = find(&page, "Where it goes wrong");
+    assert_eq!(page.find("where it goes wrong"), [where_]);
+    page.show_image(0, decode(DRIFT).unwrap(), &Picker::halfblocks());
+    assert_eq!(
+        page.find("where it goes wrong"),
+        [where_ - 1 + 20],
+        "below a picture as tall as it is now"
+    );
+    assert_eq!(page.find(""), Vec::<usize>::new());
+}
+
+#[test]
 fn rows_of_the_callers_own_mix_with_rendered_ones() {
     let theme = Theme::mocha();
     let mut items = vec![Item::Line(Line::from("cy · team · 11 d ago"))];

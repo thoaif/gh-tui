@@ -85,6 +85,11 @@ impl Preview {
         Some((&mut built.page, built.keys.as_slice()))
     }
 
+    /// Its page, when it is made.
+    pub(super) fn built(&self) -> Option<&Page> {
+        self.page.as_ref().map(|built| &built.page)
+    }
+
     /// The keys of the pictures of its page.
     pub(super) fn picture_keys(&self) -> &[String] {
         self.page

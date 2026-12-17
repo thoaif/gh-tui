@@ -178,6 +178,15 @@ rule of it, and `gh-tui rules suggest` looks for one in what you set. See
   Each open part has a tab for its conversation, followed by its files, the issue first, and
   a heavier bar `┃` starts each part. The details are the unit's, and they follow the part
   whose tab is open. `[` and `]` go to the other part's conversation.
+- **A note's contents.** On a file's tab, the side panel is the file's contents in place of
+  the details: a line with the item's status and checks, which a click turns back to the
+  conversation and its details, then the note's headings, indented by level. A bar marks
+  the section at the top of the tab, and a section with checklist items counts the ticked
+  ones at its right, in green when all are. A foot counts the whole checklist. A patch's
+  contents are its files, each with the lines it adds and takes away. A click on an entry
+  goes to it, and `J` and `K` go to the next and the last; it stays marked until the tab
+  scrolls, so a short last section can be marked too. The counts follow the file as it
+  changes on disk.
 - **Keys follow the tab.** On the conversation, `z` unfolds, `e` sets a field by hand, `o`
   opens the item on GitHub and `y` copies its link. On a file, `e` edits it in `$VISUAL` or
   `$EDITOR`, `o` opens it with the system's opener and `y` copies its path. `n`, `u` and `t`
@@ -685,8 +694,10 @@ On an item's page:
 | `Tab` `Shift+Tab` | The next tab, or the one before, round the ends |
 | `1` to `9` | That tab |
 | `j` `k` `Space` `PgUp` `PgDn` `g` `G` | Scroll the open tab |
-| `Enter` | Hide or show the details |
-| `J` `K` | Scroll the details |
+| `Ctrl+D` `Ctrl+U` | Half a page down or up |
+| `/` | Search the open tab: type, then `Enter`. `n` and `N` go to the next and the last match, and `Esc` ends the search |
+| `Enter` | Hide or show the details, or a file's contents |
+| `J` `K` | On a file, the next and the last section; on the conversation, scroll the details |
 | `[` `]` | The conversation of the other part of a unit |
 | `z` | Unfold a pull request's resolved threads and bots' comments, or fold them |
 | `e` | On a file, edit it in `$VISUAL` or `$EDITOR`; on the conversation, set a field by hand |

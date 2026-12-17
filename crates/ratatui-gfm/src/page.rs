@@ -116,6 +116,28 @@ impl Page {
         before.map(|entry| self.rows(entry)).sum()
     }
 
+    /// The rows of text that hold `needle`, ignoring case, in order. Rows a picture takes
+    /// are not searched.
+    pub fn find(&self, needle: &str) -> Vec<usize> {
+        let needle = needle.to_lowercase();
+        let mut found = Vec::new();
+        let mut row = 0;
+        for entry in &self.entries {
+            if let Entry::Line(line) = entry {
+                let text: String = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                if !needle.is_empty() && text.to_lowercase().contains(&needle) {
+                    found.push(row);
+                }
+            }
+            row += self.rows(entry);
+        }
+        found
+    }
+
     /// Draws the page into `area`, starting at row `top`. A picture partly above `top` is
     /// drawn from the row that shows.
     pub fn render(&self, area: Rect, buf: &mut Buffer, top: usize) {
