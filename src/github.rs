@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use jiff::Timestamp;
 use serde::Deserialize;
 
+use crate::cache::Account;
 use crate::model::{
     Checks, Comment, Commit, Conversation, Decision, Found, FoundItem, Issue, IssueComment,
     IssueRef, Issues, Merged, MergedPr, Pr, Review, ReviewPost, ReviewState, ReviewThread,
@@ -505,6 +506,47 @@ fn assignees_after(repo: &str, issue: &str, login: &str) -> Result<Vec<String>> 
         bail!("GitHub did not add you: that takes write access to {repo}");
     }
     Ok(assignees)
+}
+
+/// The variables that give `gh` a token in place of the accounts it is signed in to.
+const TOKEN_VARIABLES: [&str; 4] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
+
+/// The account `gh` reads GitHub as, found without the network: the host it reads and the
+/// login it is signed in to there. `None` when a token in the environment decides, or when
+/// `gh` is signed in to no account on the host.
+pub fn account() -> Option<Account> {
+    account_with(
+        |name| std::env::var(name).ok(),
+        |host| {
+            let output = run(&["config", "get", "-h", host, "user"]).ok()?;
+            output.status.success().then_some(())?;
+            String::from_utf8(output.stdout).ok()
+        },
+    )
+}
+
+/// [`account`], with `env` reading a variable and `user` asking `gh` for the login it is
+/// signed in to on a host.
+fn account_with(
+    env: impl Fn(&str) -> Option<String>,
+    user: impl FnOnce(&str) -> Option<String>,
+) -> Option<Account> {
+    let set = |name: &str| env(name).is_some_and(|value| !value.is_empty());
+    if TOKEN_VARIABLES.into_iter().any(set) {
+        return None;
+    }
+    // The host `gh` reads when the command names none.
+    let host = env("GH_HOST")
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "github.com".to_owned());
+    let login = user(&host)?;
+    let login = login.trim();
+    (!login.is_empty()).then(|| Account::new(&host, login))
 }
 
 fn split(repo: &str) -> Result<(&str, &str)> {
@@ -1497,6 +1539,43 @@ struct RawReviewId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`account_with`] in an environment with `vars`, where `gh` is signed in as ann on
+    /// github.com and as anna on ghe.example.com.
+    fn account_in(vars: &[(&str, &str)]) -> Option<Account> {
+        let env = |name: &str| {
+            vars.iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| (*value).to_owned())
+        };
+        account_with(env, |host| match host {
+            "github.com" => Some("ann\n".to_owned()),
+            "ghe.example.com" => Some("anna\n".to_owned()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_account_is_the_login_gh_is_signed_in_to_on_its_host() {
+        assert_eq!(account_in(&[]), Some(Account::new("github.com", "ann")));
+        let ghe = [("GH_HOST", "ghe.example.com")];
+        assert_eq!(
+            account_in(&ghe),
+            Some(Account::new("ghe.example.com", "anna"))
+        );
+        assert_eq!(account_in(&[("GH_HOST", "")]), account_in(&[]));
+        assert_eq!(account_in(&[("GH_HOST", "other.example.com")]), None);
+        assert_eq!(account_in(&[("GH_TOKEN", "")]), account_in(&[]));
+    }
+
+    #[test]
+    fn a_token_in_the_environment_leaves_the_account_unknown() {
+        for var in TOKEN_VARIABLES {
+            assert_eq!(account_in(&[(var, "ghp_x")]), None, "{var}");
+        }
+        let blank = account_with(|_| None, |_| Some("  \n".to_owned()));
+        assert_eq!(blank, None, "signed in to no account");
+    }
 
     #[test]
     fn an_answer_with_the_login_gives_every_assignee() {

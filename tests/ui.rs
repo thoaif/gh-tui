@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use gh_tui::cache::{Account, Cached};
 use gh_tui::config::{Config, ReadWhen, Unread};
 use gh_tui::fields::{Context, Item, Registry};
 use gh_tui::github;
@@ -11,6 +12,7 @@ use gh_tui::model::{Found, FoundItem, IssueRef, Issues, Merged, MergedPr, Snapsh
 use gh_tui::plugins;
 use gh_tui::records::{Kind, Records, Seen};
 use gh_tui::ui::App;
+use gh_tui::worker::Event as Read;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{
@@ -3948,4 +3950,396 @@ fn y_in_a_preview_copies_its_link_after_a_read_moves_the_selection() {
     assert!(screen.has(" Pull request #104 "), "the preview stays");
     screen.keys("y");
     assert!(screen.has("Copied the link to #104"), "{}", screen.text());
+}
+
+impl Screen {
+    /// A screen as gh-tui opens before GitHub answers, with nothing read yet, on the List
+    /// view, with the records file holding `kept`.
+    fn before_any_read(name: &str, width: u16, height: u16, kept: &Records) -> Self {
+        let records =
+            std::env::temp_dir().join(format!("gh-tui-ui-{name}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&records);
+        if *kept != Records::default() {
+            Records::update(&records, |records| *records = kept.clone()).unwrap();
+        }
+        let config = with_list(&Config::default());
+        let mut app = App::new("acme/rocket".to_owned(), &config, records.clone()).unwrap();
+        app.set_headless("2026-12-08T09:00:00Z".parse().unwrap());
+        let mut screen = Self {
+            app,
+            terminal: Terminal::new(TestBackend::new(width, height)).unwrap(),
+            records,
+        };
+        screen.open("list");
+        screen
+    }
+
+    /// Shows the lists `cached` holds, as the TUI does before its first read.
+    fn show_cached(&mut self, cached: Cached) {
+        self.app.load_cached(cached);
+        self.draw();
+    }
+
+    /// Takes `event` as the TUI takes one from the worker, and draws.
+    fn take(&mut self, event: Read) {
+        self.app.take_event(event);
+        self.draw();
+    }
+
+    fn title(&self) -> String {
+        self.lines()[0].clone()
+    }
+
+    fn selected(&self) -> String {
+        let (_, y) = self.find("▌");
+        self.lines()[y as usize].clone()
+    }
+}
+
+/// The lists an earlier session read, from the cache: the fixture's, read two hours before
+/// the screen's time, with #104 under an older title.
+fn cached_lists() -> Cached {
+    let then = "2026-12-08T07:00:00Z".parse().unwrap();
+    let mut prs = fixture_pulls();
+    prs.fetched_at = then;
+    for pr in &mut prs.prs {
+        if pr.number == 104 {
+            pr.title = "An older title".to_owned();
+        }
+    }
+    let mut issues = fixture_issues();
+    issues.fetched_at = then;
+    let nowhere = Path::new("/nonexistent");
+    let mut cached = Cached::open(nowhere, Account::new("github.com", "ann"), "acme/rocket");
+    cached.prs = Some(prs);
+    cached.issues = Some(issues);
+    cached.merged = Some((fixture_merged(), Vec::new()));
+    cached
+}
+
+/// Records in which the pull requests `unread` were changed since they were last read.
+fn unread_after_a_change(unread: &[u64]) -> Records {
+    let mut kept = Records::default();
+    let mut changed = fixture_pulls();
+    for pr in &mut changed.prs {
+        if unread.contains(&pr.number) {
+            pr.requested = vec!["bob".to_owned()];
+        }
+    }
+    for (snapshot, at) in [
+        (fixture_pulls(), "2026-12-08T07:00:00Z"),
+        (changed, "2026-12-08T08:00:00Z"),
+    ] {
+        let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
+        let rows = gh_tui::rules::rows(&snapshot, &Default::default());
+        let at = at.parse().unwrap();
+        let seen = statuses(rows.iter().map(Item::Pr), &kept, at);
+        kept.observe(Kind::Pr, &open, &seen, at);
+    }
+    kept
+}
+
+#[test]
+fn cached_rows_show_at_once_and_can_be_browsed_before_github_answers() {
+    let mut screen = Screen::before_any_read("cached-browse", 132, 36, &Records::default());
+    screen.take(Read::Fetching);
+    assert!(screen.has("Reading pull requests from GitHub…"));
+    assert!(!screen.title().contains(" ago"), "{}", screen.title());
+
+    screen.show_cached(cached_lists());
+    assert!(!screen.has("Reading pull requests"), "{}", screen.text());
+    assert!(screen.has("104  An older title"), "{}", screen.text());
+    assert!(screen.has(" 13 of 13 "), "{}", screen.text());
+    let title = screen.title();
+    assert!(
+        title.contains("read 2 h ago") && title.contains("reading GitHub"),
+        "how old the rows are, while GitHub is read again: {title}"
+    );
+
+    screen.keys("jj");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has(" Details "), "{}", screen.text());
+    assert!(
+        screen.has("#103 by cy"),
+        "#103's details: {}",
+        screen.text()
+    );
+    assert!(
+        !screen.records.exists(),
+        "rows from the cache change nothing in the records file"
+    );
+    assert!(!screen.has("●"), "and make nothing unread");
+
+    screen.take(Read::Loaded(Ok(fixture_pulls())));
+    let records = Records::load(&screen.records).unwrap();
+    assert_eq!(records.inbox[&101].kind, Kind::Pr, "the read observes");
+    assert!(!screen.has("●"), "the first read reads everything");
+}
+
+#[test]
+fn a_read_after_cached_rows_updates_them_in_place_and_keeps_the_selection() {
+    let mut screen = Screen::before_any_read("cached-update", 132, 36, &Records::default());
+    screen.show_cached(cached_lists());
+    screen.take(Read::Fetching);
+    screen.keys("jjjj");
+    screen.press(KeyCode::Enter);
+    assert!(screen.selected().contains("105"), "{}", screen.text());
+    assert!(screen.has(" Details "));
+
+    // #102 closed and #104 has its title now.
+    let mut read = fixture_pulls();
+    read.prs.retain(|pr| pr.number != 102);
+    screen.take(Read::Loaded(Ok(read)));
+    assert!(!screen.has("An older title"), "{}", screen.text());
+    assert!(screen.has("104  "), "{}", screen.text());
+    assert!(!screen.has("102  "), "{}", screen.text());
+    assert!(screen.has(" 12 of 12 "), "{}", screen.text());
+    assert!(
+        screen.selected().contains("105"),
+        "the same row is selected: {}",
+        screen.text()
+    );
+    assert!(screen.has(" Details "), "and its details stay open");
+    let title = screen.title();
+    assert!(title.contains("read 0 s ago"), "{title}");
+    assert!(!title.contains("reading GitHub"), "{title}");
+}
+
+#[test]
+fn cached_rows_stay_with_their_age_and_the_error_when_github_cannot_be_read() {
+    let mut screen = Screen::before_any_read("cached-failed", 132, 36, &Records::default());
+    screen.show_cached(cached_lists());
+    screen.take(Read::Fetching);
+    let failed = "gh: could not connect to api.github.com".to_owned();
+    screen.take(Read::Loaded(Err(failed)));
+    assert!(screen.has("104  An older title"), "{}", screen.text());
+    assert!(
+        screen.has("Could not read GitHub: gh: could not connect to api.github.com"),
+        "{}",
+        screen.text()
+    );
+    let title = screen.title();
+    assert!(title.contains("read 2 h ago"), "{title}");
+    assert!(!title.contains("reading GitHub"), "{title}");
+
+    screen.take(Read::Fetching);
+    screen.take(Read::Loaded(Ok(fixture_pulls())));
+    assert!(!screen.has("Could not read GitHub"), "{}", screen.text());
+    assert!(!screen.has("An older title"), "{}", screen.text());
+    let title = screen.title();
+    assert!(title.contains("read 0 s ago"), "{title}");
+}
+
+#[test]
+fn cached_lists_never_take_the_place_of_a_read() {
+    let mut screen = Screen::before_any_read("cached-late", 132, 36, &Records::default());
+    screen.take(Read::Loaded(Ok(fixture_pulls())));
+    screen.show_cached(cached_lists());
+    assert!(!screen.has("An older title"), "{}", screen.text());
+    let title = screen.title();
+    assert!(title.contains("read 0 s ago"), "{title}");
+}
+
+#[test]
+fn cached_issues_wait_for_a_view_that_asks_for_issues() {
+    let mut screen = Screen::before_any_read("cached-issues", 132, 36, &Records::default());
+    screen.show_cached(cached_lists());
+    screen.open("issues");
+    assert!(!screen.has("Reading issues"), "{}", screen.text());
+    assert!(screen.has("88  "), "{}", screen.text());
+    assert!(
+        screen.title().contains("read 2 h ago"),
+        "{}",
+        screen.title()
+    );
+    screen.take(Read::Issues(Ok(fixture_issues())));
+    assert!(
+        screen.title().contains("read 0 s ago"),
+        "{}",
+        screen.title()
+    );
+
+    screen.open("work");
+    assert!(!screen.has("Reading"), "{}", screen.text());
+    assert!(screen.has("#88"), "{}", screen.text());
+    assert!(
+        screen.title().contains("read 2 h ago"),
+        "the oldest list a unit is made of: {}",
+        screen.title()
+    );
+    screen.open("list");
+    assert!(
+        screen.title().contains("read 2 h ago"),
+        "{}",
+        screen.title()
+    );
+}
+
+#[test]
+fn nothing_is_marked_read_on_cached_rows_until_github_answers() {
+    // The last session read the fixture, then `gh-tui list` saw #101's review requested.
+    let kept = unread_after_a_change(&[101]);
+    assert!(kept.is_unread(101));
+    let mut screen = Screen::before_any_read("cached-unread", 132, 36, &kept);
+    screen.show_cached(cached_lists());
+    assert!(screen.selected().contains("101"), "{}", screen.text());
+    assert!(
+        screen.has("Not Reviewed"),
+        "the older row: {}",
+        screen.text()
+    );
+
+    screen.press(KeyCode::Enter);
+    assert!(screen.has(" Details "), "{}", screen.text());
+    assert!(
+        Records::load(&screen.records).unwrap().is_unread(101),
+        "a row older than the change is not read"
+    );
+    screen.press(KeyCode::Enter);
+    screen.take(Read::Loaded(Ok(requested_on_101_and(&[]))));
+    assert!(
+        Records::load(&screen.records).unwrap().is_unread(101),
+        "closed before GitHub answered, so still unread"
+    );
+    assert_eq!(screen.unread(), [101], "{}", screen.text());
+
+    // Open on GitHub's row, it is read.
+    screen.press(KeyCode::Enter);
+    assert!(!Records::load(&screen.records).unwrap().is_unread(101));
+}
+
+#[test]
+fn the_details_open_on_cached_rows_are_read_when_github_answers() {
+    let kept = unread_after_a_change(&[101]);
+    let mut screen = Screen::before_any_read("cached-open", 132, 36, &kept);
+    screen.show_cached(cached_lists());
+    screen.press(KeyCode::Enter);
+    assert!(Records::load(&screen.records).unwrap().is_unread(101));
+    screen.take(Read::Loaded(Ok(requested_on_101_and(&[]))));
+    assert!(
+        !Records::load(&screen.records).unwrap().is_unread(101),
+        "its details show GitHub's row now"
+    );
+}
+
+#[test]
+fn a_note_being_written_stays_open_when_its_pull_request_closes() {
+    let mut screen = Screen::before_any_read("cached-note", 132, 36, &Records::default());
+    screen.show_cached(cached_lists());
+    screen.keys("jn");
+    assert!(screen.has(" Note on #102 "), "{}", screen.text());
+    screen.keys("Half a ");
+    let mut read = fixture_pulls();
+    read.prs.retain(|pr| pr.number != 102);
+    screen.take(Read::Loaded(Ok(read)));
+    assert!(screen.has(" Note on #102 "), "{}", screen.text());
+    assert!(screen.has("#102 is no longer open"), "{}", screen.text());
+    screen.keys("thought. q");
+    assert!(!screen.app.quit_requested(), "the keys stay in the note");
+    screen.send(Event::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+    let records = Records::load(&screen.records).unwrap();
+    assert_eq!(records.records[&102].note, "Half a thought. q");
+}
+
+#[test]
+fn the_details_of_an_issue_that_closed_do_not_move_to_another() {
+    let mut screen = Screen::new("closed-issue", 132, 36);
+    issues(&mut screen);
+    screen.press(KeyCode::Enter);
+    let selected = screen.selected();
+    let number: u64 = selected
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap();
+    assert!(screen.has(" Details "), "{}", screen.text());
+    let mut read = fixture_issues();
+    read.issues.retain(|issue| issue.number != number);
+    screen.read_issues(read);
+    assert!(!screen.has(" Details "), "{}", screen.text());
+}
+
+#[test]
+fn plugins_are_asked_about_github_s_rows_and_not_the_cached_ones() {
+    let mut screen = Screen::before_any_read("cached-plugin", 132, 36, &Records::default());
+    let (plugins, problems) = plugins::load(&fixture_plugins(), &BTreeMap::new());
+    screen.app.use_plugins(plugins, problems);
+    screen.show_cached(cached_lists());
+    assert!(
+        screen.has("101     Parse launch windows"),
+        "{}",
+        screen.text()
+    );
+    screen.take(Read::Loaded(Ok(fixture_pulls())));
+    assert!(
+        screen.has("101  »  Parse launch windows"),
+        "{}",
+        screen.text()
+    );
+}
+
+#[test]
+fn a_read_that_moves_the_selection_closes_the_details_and_reads_nothing() {
+    let kept = unread_after_a_change(&[101, 106]);
+    assert!(kept.is_unread(106));
+    let mut screen = Screen::before_any_read("cached-moved", 132, 36, &kept);
+    let mut cached = cached_lists();
+    cached.prs = Some(requested_on_101_and(&[106]));
+    screen.show_cached(cached);
+    screen.keys("/requested:bob");
+    screen.press(KeyCode::Enter);
+    assert!(screen.selected().contains("101"), "{}", screen.text());
+    screen.press(KeyCode::Enter);
+    assert!(screen.has(" Details "), "{}", screen.text());
+
+    let mut read = fixture_pulls();
+    for pr in &mut read.prs {
+        if pr.number == 106 {
+            pr.requested = vec!["bob".to_owned()];
+        }
+    }
+    screen.take(Read::Loaded(Ok(read)));
+    assert!(screen.selected().contains("106"), "{}", screen.text());
+    assert!(!screen.has(" Details "), "{}", screen.text());
+    assert!(
+        Records::load(&screen.records).unwrap().is_unread(106),
+        "#106 was never opened"
+    );
+}
+
+#[test]
+fn an_item_marked_unread_on_cached_rows_stays_unread_when_github_answers() {
+    let mut screen = Screen::before_any_read("cached-u", 132, 36, &unread_after_a_change(&[]));
+    screen.show_cached(cached_lists());
+    assert!(screen.selected().contains("101"), "{}", screen.text());
+    screen.press(KeyCode::Enter);
+    screen.keys("u");
+    assert!(Records::load(&screen.records).unwrap().is_unread(101));
+    screen.take(Read::Loaded(Ok(fixture_pulls())));
+    assert!(screen.has(" Details "), "{}", screen.text());
+    assert!(
+        Records::load(&screen.records).unwrap().is_unread(101),
+        "u holds while the details stay open"
+    );
+}
+
+#[test]
+fn the_title_bar_keeps_the_age_as_it_narrows() {
+    for (width, end) in [
+        (100, "read 2 h ago   ⠋ reading GitHub"),
+        (56, "read 2 h ago ⠋"),
+        (45, "read 2 h ago"),
+    ] {
+        let name = format!("cached-title-{width}");
+        let mut screen = Screen::before_any_read(&name, width, 30, &Records::default());
+        screen.show_cached(cached_lists());
+        screen.take(Read::Fetching);
+        let title = screen.title();
+        assert!(title.trim_end().ends_with(end), "{width} columns: {title}");
+    }
 }

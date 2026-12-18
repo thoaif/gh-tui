@@ -50,6 +50,14 @@ not say it has it (`COLORTERM=truecolor`) gets the nearest of its 256 colors.
 Without `-R` it shows the repository the current folder's `origin` remote points at. Quit
 with `q`.
 
+gh-tui keeps the lists it reads of a repository in `~/.cache/gh-tui/snapshots`, for each
+account. When it starts, it shows the last ones at once, with how long ago they were read,
+while it reads GitHub again. Then the rows change where they are, and the selection stays
+while its item is listed. Until GitHub answers, opening an item does not mark it read and
+plugins are not asked about the items, since `gh-tui list` may have seen newer ones. gh-tui
+finds the account without the network, so it keeps no lists when `gh` reads as a token in
+`GH_TOKEN` or `GITHUB_TOKEN`. With GitHub Enterprise, set `GH_HOST`.
+
 `gh-tui list` prints the same pull requests as text or JSON, and `gh-tui list --issues`
 the issues. `gh-tui list --filter QUERY` prints those that pass a [filter](#filters), and
 `gh-tui list --view NAME` those a [view](#views) shows, in its order: the units of work, for
