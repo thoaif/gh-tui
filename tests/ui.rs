@@ -2924,8 +2924,8 @@ fn n_opens_the_units_page_on_the_first_note_of_the_part_in_focus() {
     assert!(screen.has("tab next"), "{}", screen.text());
 
     screen.keys("jjjjjjjjjj");
-    let scrolled = page_top(&screen);
-    assert!(!screen.has("Review of #108"), "{}", screen.text());
+    let scrolled = note_top(&screen);
+    assert!(!scrolled.contains("Review of #108"), "{}", screen.text());
     screen.press(KeyCode::Tab);
     assert!(screen.has("-old line"), "{}", screen.text());
     assert_eq!(
@@ -2934,12 +2934,12 @@ fn n_opens_the_units_page_on_the_first_note_of_the_part_in_focus() {
         "a diff, in red"
     );
     screen.press(KeyCode::BackTab);
-    assert_eq!(page_top(&screen), scrolled, "the review kept its place");
+    assert_eq!(note_top(&screen), scrolled, "the review kept its place");
     screen.keys("2");
     assert!(screen.has("Triage of #88"), "{}", screen.text());
     assert!(
-        screen.has("│ ▌ Issue #88 ─"),
-        "the details follow the part: {}",
+        screen.has("│ #88  Fix Open"),
+        "the contents name the part: {}",
         screen.text()
     );
     screen.keys("6");
@@ -3088,23 +3088,18 @@ fn p_shows_the_page_with_its_tabs_and_the_details_beside_them() {
     screen.keys("2");
     assert!(screen.has("╭ review.md "), "{}", screen.text());
     assert!(
-        screen.has("╭ Details "),
-        "the details stay: {}",
+        screen.has("╭ Contents "),
+        "a note's contents in place of the details: {}",
         screen.text()
     );
-    assert!(
-        screen.has("│ ▌ review "),
-        "its row marked: {}",
-        screen.text()
-    );
+    screen.keys("1");
     let row = screen.find("  fixes.patch ");
     screen.click(row);
     assert!(
         screen.has("╭ fixes.patch "),
-        "a click opens its tab: {}",
+        "a click on its row in the details opens its tab: {}",
         screen.text()
     );
-    assert!(screen.has("│ ▌ fixes.patch "));
     screen.keys("y");
     assert!(
         screen.has("Copied the path of fixes.patch"),
@@ -3114,12 +3109,12 @@ fn p_shows_the_page_with_its_tabs_and_the_details_beside_them() {
 
     screen.press(KeyCode::Enter);
     assert!(
-        !screen.has("╭ Details "),
+        !screen.has("╭ Contents "),
         "enter hides them: {}",
         screen.text()
     );
     screen.press(KeyCode::Enter);
-    assert!(screen.has("╭ Details "));
+    assert!(screen.has("╭ Contents "));
     screen.press(KeyCode::Esc);
     assert!(!screen.has(" Pull request #108 "), "{}", screen.text());
     assert!(
@@ -3343,6 +3338,226 @@ fn n_in_a_view_of_units_opens_the_units_page_even_of_one_part() {
         "the unit's details: {}",
         screen.text()
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A folder with plugin `notes`, as [`notes_plugin`] has it, whose files for #108 are a
+/// review with headings and a checklist, a patch, a note with no checklist and one with no
+/// headings.
+fn review_plugin(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gh-tui-ui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let folder = dir.join("notes");
+    let files = folder.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    let review = include_str!("../crates/ratatui-gfm/tests/fixtures/review-114.md");
+    std::fs::write(files.join("rust-review.md"), review).unwrap();
+    std::fs::write(
+        files.join("fixes.patch"),
+        "--- a/src/pid.rs\n+++ b/src/pid.rs\n@@ -1 +1 @@\n-old\n+new\n\
+         --- a/tests/gimbal.rs\n+++ b/tests/gimbal.rs\n@@ -1 +1,2 @@\n-a\n+b\n+c\n",
+    )
+    .unwrap();
+    std::fs::write(files.join("plain.md"), "# Plain\n\nNo boxes to tick.\n").unwrap();
+    std::fs::write(files.join("bare.md"), "Nothing but text.\n").unwrap();
+    std::fs::write(
+        folder.join("plugin.json"),
+        r#"{"protocol": 1, "name": "notes", "run": ["sh", "./notes.sh"],
+            "kinds": ["pr", "issue"], "whole_units": true, "preview": "open",
+            "keys": [{"key": "N", "action": "open", "help": "Read the notes"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("notes.sh"),
+        r#"cat >/dev/null
+case "$1" in
+show) echo '{}' ;;
+open)
+  f="$GH_TUI_PLUGIN_DIR/files"
+  printf '{"reader": {"title": "t", "tabs": [
+    {"label": "rust-review", "path": "%s/rust-review.md", "number": 108},
+    {"label": "fixes.patch", "path": "%s/fixes.patch", "number": 108},
+    {"label": "plain", "path": "%s/plain.md", "number": 108},
+    {"label": "bare", "path": "%s/bare.md", "number": 108}]}}' "$f" "$f" "$f" "$f"
+  ;;
+esac"#,
+    )
+    .unwrap();
+    dir
+}
+
+/// A screen on List with [`review_plugin`], on #108's page.
+fn review_page(name: &str, width: u16, height: u16) -> (Screen, PathBuf) {
+    let dir = review_plugin(name);
+    let mut screen = Screen::with_plugins(name, width, height, &dir);
+    screen.keys("/#108");
+    screen.press(KeyCode::Enter);
+    screen.keys("p");
+    (screen, dir)
+}
+
+/// The first row of the open file's text.
+fn note_top(screen: &Screen) -> String {
+    page_top(screen)
+        .split('│')
+        .nth(1)
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn a_notes_contents_stand_beside_it_and_mark_the_section_it_is_in() {
+    let (mut screen, dir) = review_page("contents", 132, 40);
+    assert!(screen.has("╭ Details "), "the conversation has the details");
+    screen.keys("2");
+    let text = screen.text();
+    assert!(screen.has("╭ Contents "), "{text}");
+    assert!(screen.has("│ #108  Not Reviewed   ✓ checks"), "{text}");
+    assert!(screen.has("│▌Rust review: acme/rocket #114"), "{text}");
+    assert!(screen.has("│   Blockers "), "indented by level: {text}");
+    assert!(screen.has("Checklist ━"), "{text}");
+    assert!(screen.has(" 3 of 5 │"), "{text}");
+    let minor = screen.find("  Minor ");
+    let line = &screen.lines()[usize::from(minor.1)];
+    assert!(line.contains("2/2"), "{line}");
+    assert_eq!(
+        screen.color("2/2"),
+        Color::Rgb(0xa6, 0xe3, 0xa1),
+        "all ticked, in green"
+    );
+    assert!(screen.has("J/K section"), "{}", screen.text());
+
+    screen.keys("JJJ");
+    assert!(
+        screen.has("│▌    cold_start_overshoot runs the cold"),
+        "the fourth heading: {}",
+        screen.text()
+    );
+    assert_eq!(
+        note_top(&screen),
+        "cold_start_overshoot runs the cold gains warm on CI"
+    );
+    screen.keys("JJJJ");
+    assert!(
+        screen.has("│▌  Measured "),
+        "the last, though the note cannot scroll that far: {}",
+        screen.text()
+    );
+    screen.keys("K");
+    assert!(screen.has("│▌  Minor "), "{}", screen.text());
+    screen.keys("g");
+    assert!(
+        screen.has("│▌Rust review"),
+        "scrolling marks by place: {}",
+        screen.text()
+    );
+    let minor = screen.find("  Minor ");
+    screen.click(minor);
+    assert!(screen.has("│▌  Minor "), "{}", screen.text());
+    assert!(
+        !note_top(&screen).starts_with("Rust review"),
+        "it went there: {}",
+        screen.text()
+    );
+
+    let review = dir.join("notes/files/rust-review.md");
+    let text = std::fs::read_to_string(&review).unwrap();
+    std::fs::write(&review, text.replace("* [ ] Say where", "* [x] Say where")).unwrap();
+    screen.draw();
+    assert!(screen.has(" 4 of 5 │"), "read again: {}", screen.text());
+
+    let status = screen.find("#108  Not Reviewed");
+    screen.click(status);
+    assert!(screen.has("╭ Conversation "), "{}", screen.text());
+    assert!(screen.has("╭ Details "), "{}", screen.text());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_patchs_contents_are_its_files_and_a_note_may_have_no_checklist_or_headings() {
+    let (mut screen, dir) = review_page("contents-kinds", 132, 30);
+    screen.keys("3");
+    let text = screen.text();
+    assert!(screen.has("╭ fixes.patch "), "{text}");
+    let gimbal = screen.find(" tests/gimbal.rs ");
+    let line = &screen.lines()[usize::from(gimbal.1)];
+    assert!(line.contains("+2 −1"), "{line}");
+    assert!(!screen.has("Checklist"), "{text}");
+    screen.keys("4");
+    assert!(screen.has("│▌Plain "), "{}", screen.text());
+    assert!(!screen.has("Checklist"), "no checklist, no foot");
+    screen.keys("5");
+    assert!(screen.has("│ No headings. "), "{}", screen.text());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn below_110_columns_enter_shows_the_contents_over_the_page() {
+    let (mut screen, dir) = review_page("contents-narrow", 100, 30);
+    screen.keys("2");
+    assert!(!screen.has("╭ Contents "), "{}", screen.text());
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("╭ Contents "), "{}", screen.text());
+    let minor = screen.find("  Minor ");
+    screen.click(minor);
+    assert!(
+        !screen.has("╭ Contents "),
+        "a heading shows the note: {}",
+        screen.text()
+    );
+    assert!(
+        screen.has("│ Minor ") && screen.has("↑ PgUp"),
+        "as far as the note scrolls: {}",
+        screen.text()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn slash_searches_the_open_tab_and_n_goes_between_matches_until_esc() {
+    let (mut screen, dir) = review_page("contents-search", 132, 40);
+    screen.keys("2/overshoot");
+    assert!(
+        screen.has("/overshoot"),
+        "typed in the key bar: {}",
+        screen.text()
+    );
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("/overshoot  1 of "), "{}", screen.text());
+    screen.keys("n");
+    assert!(screen.has("/overshoot  2 of "), "{}", screen.text());
+    let first = note_top(&screen);
+    screen.keys("n");
+    assert_ne!(note_top(&screen), first, "{}", screen.text());
+    screen.keys("N");
+    assert_eq!(note_top(&screen), first);
+    screen.press(KeyCode::Esc);
+    assert!(!screen.has("/overshoot"), "{}", screen.text());
+    assert!(screen.has("╭ rust-review.md "), "esc ended the search only");
+    screen.keys("n");
+    assert!(
+        screen.has(" Note on #108 "),
+        "n writes a note again: {}",
+        screen.text()
+    );
+    screen.press(KeyCode::Esc);
+    screen.keys("/nothing-like-it");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("no match"), "{}", screen.text());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ctrl_d_and_ctrl_u_go_half_a_page() {
+    let (mut screen, dir) = review_page("contents-half", 132, 24);
+    screen.keys("2");
+    let top = note_top(&screen);
+    let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    screen.send(ctrl('d'));
+    assert_ne!(note_top(&screen), top, "{}", screen.text());
+    screen.send(ctrl('u'));
+    assert_eq!(note_top(&screen), top);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

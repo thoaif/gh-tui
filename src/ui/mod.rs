@@ -6,6 +6,7 @@
 
 mod bars;
 mod confirm;
+mod contents;
 mod detail;
 mod editor;
 mod hand;
@@ -195,6 +196,8 @@ enum Action {
     PagePart(isize),
     /// Shows or hides the details on the page.
     PageDetails,
+    /// Goes to an entry of the open file's contents, by its place.
+    PageSection(usize),
     /// Goes from an issue to the pull request that will close it.
     GoToFix,
     /// Goes from a pull request to the issue it will close.
@@ -2069,6 +2072,7 @@ impl App {
             Action::PageStep(by) => self.step_page(by),
             Action::PagePart(by) => self.step_page_part(by),
             Action::PageDetails => self.toggle_page_details(),
+            Action::PageSection(index) => self.go_to_section(index),
             Action::GoToFix => self.go_to_fix(),
             Action::GoToIssue => {
                 if let Some(number) = self.selected_row().map(|row| row.pr.number) {
@@ -2181,7 +2185,7 @@ impl App {
             return;
         }
         if self.page.is_some() {
-            if !ctrl && !alt {
+            if !alt {
                 self.page_key(key);
             }
             return;

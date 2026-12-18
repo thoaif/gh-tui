@@ -14,8 +14,9 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui_gfm::{Item, Options, Page, ProtocolType, Source};
+use ratatui_gfm::{Item, Options, Outline, Page, ProtocolType, Source};
 
+use super::contents::Contents;
 use super::preview::{Job, gfm_theme, guarded};
 use super::text::{fit, wrap};
 use super::theme::Palette;
@@ -39,6 +40,9 @@ pub(super) struct FileTab {
     pub(super) plugin: usize,
     /// The first row shown.
     pub(super) top: usize,
+    /// The entry of its contents that `J`, `K` or a click went to, marked until it
+    /// scrolls, so that a short last section, which cannot reach the top, can be marked.
+    pub(super) pinned: Option<usize>,
     /// `None` until the tab first shows.
     file: Option<File>,
     page: Option<Built>,
@@ -62,12 +66,14 @@ struct Text {
     cut: Option<u64>,
 }
 
-/// A page made for one width and one flavour, and the key of each of its pictures.
+/// A page made for one width and one flavour, the key of each of its pictures, and its
+/// contents.
 struct Built {
     width: u16,
     light: bool,
     page: Page,
     keys: Vec<String>,
+    contents: Contents,
 }
 
 impl FileTab {
@@ -78,8 +84,38 @@ impl FileTab {
             part,
             plugin,
             top: 0,
+            pinned: None,
             file: None,
             page: None,
+        }
+    }
+
+    /// Its page, when it is made.
+    pub(super) fn built(&self) -> Option<&Page> {
+        self.page.as_ref().map(|built| &built.page)
+    }
+
+    /// Its contents, when its page is made.
+    pub(super) fn contents(&self) -> Option<&Contents> {
+        self.page.as_ref().map(|built| &built.contents)
+    }
+
+    /// The entry of its contents it is in: the one it went to, else the last that starts
+    /// at or above its first row.
+    pub(super) fn section(&self) -> Option<usize> {
+        let built = self.page.as_ref()?;
+        self.pinned
+            .or_else(|| built.contents.at(&built.page, self.top))
+    }
+
+    /// Goes to entry `index` of its contents, with it at the top, and marks it.
+    pub(super) fn go_to_section(&mut self, index: usize) {
+        let Some(built) = &self.page else {
+            return;
+        };
+        if let Some(entry) = built.contents.entries.get(index) {
+            self.top = built.page.row_of(entry.item);
+            self.pinned = Some(index);
         }
     }
 
@@ -277,19 +313,23 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The page of `text`, the file at `path`, `options.width` wide, and how to get each of
-/// its pictures.
+/// The page of `text`, the file at `path`, `options.width` wide, how to get each of its
+/// pictures, and for Markdown, its outline, by the items of the page.
 fn items(
     text: &Text,
     path: &Path,
     options: &Options,
     pictures_shown: bool,
     jobs: &mut Vec<Job>,
-) -> Vec<Item> {
+) -> (Vec<Item>, Option<Outline>) {
     let faint = Style::new().fg(options.theme.faint);
     let mut plain = None;
+    let mut outline = None;
     let rendered = if is_markdown(path) {
-        guarded(|| ratatui_gfm::render(&text.text, options))
+        guarded(|| ratatui_gfm::render_outlined(&text.text, options)).map(|(items, found)| {
+            outline = Some(found);
+            items
+        })
     } else if text.text.len() > COLOURED {
         let why = format!(
             "Over {}, so it is shown without colours.",
@@ -309,7 +349,10 @@ fn items(
     });
     let mut out = Vec::with_capacity(items.len() + 1);
     out.extend(plain);
+    // Where each item went, as captions go in after pictures.
+    let mut moved = Vec::with_capacity(items.len());
     for item in items.drain(..) {
+        moved.push(out.len());
         let Item::Picture(picture) = &item else {
             out.push(item);
             continue;
@@ -355,7 +398,19 @@ fn items(
             Style::new().fg(options.theme.alerts[3]),
         )));
     }
-    out
+    if let Some(outline) = &mut outline {
+        let place = |item: &mut usize| *item = moved.get(*item).copied().unwrap_or(out.len());
+        outline.headings.iter_mut().for_each(|h| place(&mut h.item));
+        outline.tasks.iter_mut().for_each(|t| place(&mut t.item));
+    }
+    (out, outline)
+}
+
+/// Whether the file at `path` is a patch, whose contents are its files.
+fn is_patch(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("patch") || extension.eq_ignore_ascii_case("diff")
+    })
 }
 
 impl App {
@@ -524,8 +579,13 @@ impl App {
         };
         let pictures_shown = self.picker().protocol_type() != ProtocolType::Halfblocks;
         let mut jobs = Vec::new();
-        let items = items(text, &tab.path, &options, pictures_shown, &mut jobs);
+        let (items, outline) = items(text, &tab.path, &options, pictures_shown, &mut jobs);
         let mut page = Page::new(items, width, &gfm);
+        let contents = match outline {
+            Some(outline) => Contents::of_outline(&outline),
+            None if is_patch(&tab.path) => Contents::of_patch(&text.text, &page),
+            None => Contents::of_outline(&Outline::default()),
+        };
         let keys = self.get_pictures(&mut page, jobs, width, &gfm);
         if let Some(page_of_item) = &mut self.page {
             page_of_item.files[index].page = Some(Built {
@@ -533,6 +593,7 @@ impl App {
                 light,
                 page,
                 keys,
+                contents,
             });
         }
     }
