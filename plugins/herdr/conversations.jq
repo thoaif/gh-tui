@@ -28,7 +28,7 @@ def by_number:
   group_by(.number) | map({key: (.[0].number | tostring), value: .}) | from_entries;
 
 def title:
-  "\(.agent) \(.id[:8]) · \(.label[:80])";
+  "\(.agent) \(.id[-8:]) · \(.label[:80])";
 
 def rows_for($history; $state):
   conversations($history) as $all

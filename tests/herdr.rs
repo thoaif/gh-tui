@@ -1047,3 +1047,42 @@ fn a_large_pane_list_does_not_hide_the_sessions_in_a_named_tab() {
     let reply = herdr.run("show", request("show", &[(12, Value::Null)]));
     assert_eq!(reply.show[&12].rows.len(), 1);
 }
+
+#[test]
+fn an_issue_finds_distinct_sessions_in_its_pr_tab_before_the_pr_list_arrives() {
+    let Some(herdr) = Herdr::new("linked-pr") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    herdr.tabs(json!([tab("w1:t1", "#130 review")]));
+    let first = agent(
+        "w1:t1",
+        &rocket,
+        "codex",
+        "019b43f0-a31b-7263-85b3-f4badf0b045e",
+    );
+    let mut second = agent(
+        "w1:t1",
+        &rocket,
+        "codex",
+        "019b43f0-a31c-7102-9a05-a30eacf248fd",
+    );
+    second["pane_id"] = json!("w1:p3");
+    herdr.panes(json!([first, second]));
+    let mut input = request("show", &[(12, Value::Null)]);
+    input["issues"][0]["issue"]["closed_by"] = json!([130]);
+    let reply = herdr.run("show", input.clone());
+    assert!(reply.data.is_empty(), "the PR's tab stays its own");
+    let rows = &reply.show[&12].rows;
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].text, rows[1].text);
+    input["action"] = json!("conversations");
+    let items = herdr
+        .run("conversations", input.clone())
+        .pick
+        .unwrap()
+        .items;
+    assert_ne!(items[0].label, items[1].label);
+    input["issues"][0]["issue"]["closed_by"] = json!([]);
+    assert!(herdr.run("conversations", input).pick.is_none());
+}

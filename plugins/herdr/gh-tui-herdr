@@ -422,6 +422,8 @@ pick_conversation() {
 
 open_conversation() {
   local input repo history session machine target agent id agents pane cwd label command created tab
+  local deadline budget
+  deadline=$(jq -n 'now + 4.5')
   input=$(cat)
   repo=$(jq -r '.repo' <<<"$input")
   read_history "$repo"
@@ -474,13 +476,16 @@ open_conversation() {
   if [[ $cwd != /* ]] || ! KEPT="$scratch/fresh" in_repo "$target" "$cwd" "$repo"; then
     fail "Cannot find the original checkout of $repo. No tab was opened."
   fi
-  created=$(run_herdr "$machine" tab create --cwd "$cwd" --label "$label" --focus) ||
+  # gh-tui stops the whole action at five seconds. Leave a second to send the command.
+  budget=$(jq -n --argjson deadline "$deadline" '$deadline - now - 1 | select(. >= 0.5)')
+  [[ -n $budget ]] || fail "Checking the machine took too long. No tab was opened."
+  created=$(WAIT=$budget run_herdr "$machine" tab create --cwd "$cwd" --label "$label" --focus) ||
     fail "Could not confirm a new herdr tab for $agent. Check herdr before retrying."
   tab=$(jq -r '.result.tab.tab_id // empty' <<<"$created")
   [[ -n $tab ]] || fail "Could not open a herdr tab for $agent."
   pane=$(jq -r --arg cwd "$cwd" --arg tab "$tab" '
     .result.root_pane | select(.cwd == $cwd and .tab_id == $tab) | .pane_id // empty' <<<"$created")
-  if [[ -z $pane ]] || ! run_herdr "$machine" pane run "$pane" "$command $id" >/dev/null; then
+  if [[ -z $pane ]] || ! WAIT=1 run_herdr "$machine" pane run "$pane" "$command $id" >/dev/null; then
     fail "Opened tab $tab but could not send the $agent resume command."
   fi
   jq -n --arg tab "$tab" --arg agent "$agent" \
@@ -525,7 +530,7 @@ show() {
   done <<<"$machines" | jq -sc 'add' >"$scratch/state"
   # A tab can gain a new agent long after it was linked.
   repo=$(jq -r '.repo' <<<"$input")
-  wanted=$(jq -c "$ITEMS"'[items | .number, .item.closes[]?] | unique' <<<"$input")
+  wanted=$(jq -c "$ITEMS"'[items | .number, .item.closes[]?, .item.closed_by[]?] | unique' <<<"$input")
   named_tabs "$repo" "$wanted" >"$scratch/named"
   read_history "$repo"
   remember
