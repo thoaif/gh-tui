@@ -1,7 +1,8 @@
 //! The TUI's background thread. It reads GitHub when asked and at a set interval, makes
 //! the changes to GitHub the user confirmed, and watches the records file for writes from
 //! the command line. Changes and reads take turns, so a read never shows a pull request as
-//! it was before a change that has been made.
+//! it was before a change that has been made. It keeps the lists each read gives in the
+//! cache, for the next start.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use jiff::Timestamp;
 
+use crate::cache::Cached;
 use crate::github;
 use crate::model::{Issue, IssueRef, Issues, Merged, Pr, Snapshot};
 use crate::records::{self, Records};
@@ -46,13 +48,15 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// Starts the thread, which reads GitHub at once. `wake` is called after every event,
-    /// to make the interface take it.
+    /// Starts the thread, which reads GitHub at once. Each list read replaces its part of
+    /// `cache`, which is kept when a read changed it. `wake` is called after every event, to
+    /// make the interface take it.
     pub fn spawn(
         repo: String,
         records_path: PathBuf,
         refresh_every: Option<Duration>,
         units: UnitSettings,
+        mut cache: Option<Cached>,
         wake: impl Fn() + Send + 'static,
     ) -> Self {
         let (requests, wanted) = mpsc::channel();
@@ -70,8 +74,16 @@ impl Worker {
             let mut read_issues = false;
             let mut units_wanted = false;
             let mut read_units = false;
-            let mut prs: Vec<Pr> = Vec::new();
-            let mut issues: Vec<Issue> = Vec::new();
+            // The lists the units are read with, the cached ones until GitHub's come.
+            let cached = cache.as_ref();
+            let mut prs: Vec<Pr> = cached
+                .and_then(|cache| cache.prs.as_ref())
+                .map(|snapshot| snapshot.prs.clone())
+                .unwrap_or_default();
+            let mut issues: Vec<Issue> = cached
+                .and_then(|cache| cache.issues.as_ref())
+                .map(|read| read.issues.clone())
+                .unwrap_or_default();
             let mut assigns: Vec<(u64, String)> = Vec::new();
             loop {
                 for (number, login) in assigns.drain(..) {
@@ -84,12 +96,24 @@ impl Worker {
                 let due = fetched
                     .zip(refresh_every)
                     .is_some_and(|(at, every)| at.elapsed() >= every);
+                let mut changed = false;
                 if read_prs || due {
                     emit(Event::Fetching);
                     let loaded = github::fetch(&repo).map_err(|e| format!("{e:#}"));
                     fetched = Some(Instant::now());
                     if let Ok(snapshot) = &loaded {
                         prs.clone_from(&snapshot.prs);
+                        // A read as another login is not kept in this account's place.
+                        if cache
+                            .as_ref()
+                            .is_some_and(|cache| !cache.is_for(&snapshot.viewer))
+                        {
+                            cache = None;
+                        }
+                        if let Some(cache) = &mut cache {
+                            cache.prs = Some(snapshot.clone());
+                            changed = true;
+                        }
                     }
                     if !emit(Event::Loaded(loaded)) {
                         return;
@@ -102,6 +126,10 @@ impl Worker {
                     let loaded = github::fetch_issues(&repo).map_err(|e| format!("{e:#}"));
                     if let Ok(read) = &loaded {
                         issues.clone_from(&read.issues);
+                        if let Some(cache) = &mut cache {
+                            cache.issues = Some(read.clone());
+                            changed = true;
+                        }
                     }
                     if !emit(Event::Issues(loaded)) {
                         return;
@@ -110,9 +138,17 @@ impl Worker {
                 if read_units {
                     emit(Event::Fetching);
                     let read = read_merged(&repo, &units, &records_watch.path, &prs, &issues);
+                    if let (Ok(read), Some(cache)) = (&read, &mut cache) {
+                        cache.merged = Some(read.clone());
+                        changed = true;
+                    }
                     if !emit(Event::Merged(read.map_err(|e| format!("{e:#}")))) {
                         return;
                     }
+                }
+                // Lists that cannot be kept cost the next start only its head start.
+                if changed && let Some(cache) = &cache {
+                    let _ = cache.write();
                 }
                 if let Some(records) = records_watch.changed()
                     && !emit(Event::Records(records))

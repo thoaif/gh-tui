@@ -47,6 +47,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Block;
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::cache::Cached;
 use crate::config::{Config, ReadWhen};
 use crate::fields::{Item, Kind as ItemKind, Registry};
 use crate::model::{Found, IssueRef, Issues, Merged, MergedPr, Snapshot};
@@ -68,13 +69,17 @@ use theme::Palette;
 /// Runs the TUI in the controlling terminal until the user quits.
 pub fn run(repo: String, config: &Config, config_path: Option<PathBuf>) -> Result<()> {
     let records_path = records::path(&repo)?;
+    // Before the terminal is set up, so that Ctrl-C still stops a `gh` that hangs.
+    let cache = crate::cache::dir()
+        .zip(crate::github::account())
+        .map(|(dir, account)| Cached::open(&dir, account, &repo));
     let mut app = App::new(repo, config, records_path)?;
     app.set_config_path(config_path);
     if let Some(dir) = crate::config::dir() {
         let (plugins, problems) = plugins::load(&dir.join("plugins"), &config.plugin);
         app.use_plugins(plugins, problems);
     }
-    in_terminal(&mut app, App::start)
+    in_terminal(&mut app, |app| app.start(cache))
 }
 
 /// Shows `found` on its page, alone, in the controlling terminal until the user closes it:
@@ -244,6 +249,15 @@ enum Hit {
     Nothing,
 }
 
+/// Where lists of pull requests and issues come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// A read of GitHub in this session.
+    GitHub,
+    /// The cache, which an earlier session's reads filled.
+    Cache,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Tone {
     Good,
@@ -302,6 +316,8 @@ pub struct App {
 
     viewer: String,
     fetched_at: Option<Timestamp>,
+    /// The pull requests shown were read from GitHub in this session, not from the cache.
+    prs_live: bool,
     rate_remaining: Option<u32>,
     rows: Vec<Row>,
     stacks: Vec<Stack>,
@@ -312,6 +328,10 @@ pub struct App {
     /// The open issues, once read.
     issue_rows: Vec<IssueRow>,
     issues_read: Option<Timestamp>,
+    /// The issues shown were read from GitHub in this session, not from the cache.
+    issues_live: bool,
+    /// The issues from the cache, until a view asks for issues.
+    cached_issues: Option<Issues>,
     /// False when the repository has issues turned off.
     issues_enabled: bool,
     /// The worker has been asked to read issues.
@@ -322,6 +342,7 @@ pub struct App {
 
     unit_settings: UnitSettings,
     merged: Vec<MergedPr>,
+    merged_read: Option<Timestamp>,
     linked: Vec<IssueRef>,
     units_asked: bool,
     units: Vec<Unit>,
@@ -425,6 +446,7 @@ impl App {
             config_path: None,
             viewer: String::new(),
             fetched_at: None,
+            prs_live: false,
             rate_remaining: None,
             rows: Vec::new(),
             stacks: Vec::new(),
@@ -432,12 +454,15 @@ impl App {
             error: None,
             issue_rows: Vec::new(),
             issues_read: None,
+            issues_live: false,
+            cached_issues: None,
             issues_enabled: true,
             issues_asked: false,
             quiet_days: config.quiet_days,
             issue_wanted_for: None,
             unit_settings: config.units,
             merged: Vec::new(),
+            merged_read: None,
             linked: Vec::new(),
             units_asked: false,
             units: Vec::new(),
@@ -497,23 +522,48 @@ impl App {
         self.palette = Palette::new(self.theme, true);
     }
 
+    /// Shows the lists `cached` holds, before any read only, until this session's reads of
+    /// GitHub replace them. The issues wait until a view asks for issues.
+    /// `docs/adr/0022-the-tui-starts-on-the-lists-it-read-last.md` says what rows from the
+    /// cache leave alone.
+    pub fn load_cached(&mut self, cached: Cached) {
+        if self.fetched_at.is_some() || self.issues_read.is_some() {
+            return;
+        }
+        if let Some(snapshot) = cached.prs {
+            self.show_prs(snapshot, Origin::Cache);
+        }
+        if let Some((merged, linked)) = cached.merged {
+            self.show_merged(merged, linked, Origin::Cache);
+        }
+        self.cached_issues = cached.issues;
+        if self.issues_asked {
+            self.ask_for_issues();
+        }
+    }
+
     /// Shows `snapshot`. The worker calls this through an event, and a headless render
     /// calls it directly.
     pub fn load(&mut self, snapshot: Snapshot) {
+        self.show_prs(snapshot, Origin::GitHub);
+    }
+
+    fn show_prs(&mut self, snapshot: Snapshot, origin: Origin) {
+        let chosen = self.here().selected;
         let shown: HashMap<u64, Seen> = self.watched(ItemKind::Pr).into_iter().collect();
         self.viewer.clone_from(&snapshot.viewer);
         self.rows = units::rows(&snapshot, &self.rules);
         self.stacks = rules::stacks(&self.rows);
-        let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
-        let current = self.watched(ItemKind::Pr);
-        let changes = self.observe(Kind::Pr, &open, &current);
-        self.tell(moved(&shown, &current, &changes, &self.records));
-        self.fetched_at = Some(snapshot.fetched_at);
-        self.rate_remaining = snapshot.rate_remaining;
-        if self.forget_closed(ItemKind::Pr) {
-            self.detail_open = false;
-            self.editor = None;
+        if origin == Origin::GitHub {
+            let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
+            let current = self.watched(ItemKind::Pr);
+            let changes = self.observe(Kind::Pr, &open, &current);
+            self.tell(moved(&shown, &current, &changes, &self.records));
+            self.rate_remaining = snapshot.rate_remaining;
+            self.prs_live = true;
         }
+        self.fetched_at = Some(snapshot.fetched_at);
+        self.forget_closed(ItemKind::Pr);
         if let Some(confirm) = &self.confirm
             && !confirm.issue
             && self.row(confirm.number).is_none()
@@ -522,8 +572,7 @@ impl App {
             self.toast("The pull request is no longer open".to_owned(), Tone::Bad);
         }
         self.regroup();
-        self.keep_selection_listed();
-        self.read_what_is_open();
+        self.keep_chosen_listed(chosen);
         for index in 0..self.plugins.len() {
             self.show_plugin(index);
         }
@@ -532,18 +581,27 @@ impl App {
     /// Shows the open `issues`. The worker calls this through an event, and a headless
     /// render calls it directly.
     pub fn load_issues(&mut self, issues: Issues) {
+        self.issues_asked = true;
+        self.cached_issues = None;
+        self.show_issues(issues, Origin::GitHub);
+    }
+
+    fn show_issues(&mut self, issues: Issues, origin: Origin) {
+        let mut chosen = self.here().selected;
         let shown: HashMap<u64, Seen> = self.watched(ItemKind::Issue).into_iter().collect();
         self.issue_rows = rules::issue_rows(&issues, self.now(), self.quiet_days);
-        let current = self.watched(ItemKind::Issue);
-        let open: Vec<u64> = current.iter().map(|(number, _)| *number).collect();
-        let changes = self.observe(Kind::Issue, &open, &current);
-        self.tell(moved(&shown, &current, &changes, &self.records));
+        if origin == Origin::GitHub {
+            let current = self.watched(ItemKind::Issue);
+            let open: Vec<u64> = current.iter().map(|(number, _)| *number).collect();
+            let changes = self.observe(Kind::Issue, &open, &current);
+            self.tell(moved(&shown, &current, &changes, &self.records));
+            if issues.rate_remaining.is_some() {
+                self.rate_remaining = issues.rate_remaining;
+            }
+            self.issues_live = true;
+        }
         self.issues_read = Some(issues.fetched_at);
         self.issues_enabled = issues.enabled;
-        self.issues_asked = true;
-        if issues.rate_remaining.is_some() {
-            self.rate_remaining = issues.rate_remaining;
-        }
         self.forget_closed(ItemKind::Issue);
         if let Some(confirm) = &self.confirm
             && confirm.issue
@@ -555,9 +613,9 @@ impl App {
         self.regroup();
         if let Some(number) = self.issue_wanted_for.take() {
             self.go_to_issue(number);
+            chosen = self.here().selected;
         }
-        self.keep_selection_listed();
-        self.read_what_is_open();
+        self.keep_chosen_listed(chosen);
         for index in 0..self.plugins.len() {
             if self.plugins[index].plugin.acts_on(Kind::Issue) {
                 self.show_plugin(index);
@@ -566,15 +624,20 @@ impl App {
     }
 
     pub fn load_merged(&mut self, merged: Merged, linked: Vec<IssueRef>) {
+        self.units_asked = true;
+        self.show_merged(merged, linked, Origin::GitHub);
+    }
+
+    fn show_merged(&mut self, merged: Merged, linked: Vec<IssueRef>, origin: Origin) {
+        let chosen = self.here().selected;
         self.merged = merged.prs;
-        if merged.rate_remaining.is_some() {
+        self.merged_read = Some(merged.fetched_at);
+        if origin == Origin::GitHub && merged.rate_remaining.is_some() {
             self.rate_remaining = merged.rate_remaining;
         }
         self.linked = linked;
-        self.units_asked = true;
         self.regroup();
-        self.keep_selection_listed();
-        self.read_what_is_open();
+        self.keep_chosen_listed(chosen);
     }
 
     fn regroup(&mut self) {
@@ -681,13 +744,32 @@ impl App {
         });
     }
 
-    fn read_what_is_open(&mut self) {
-        let open = match &self.page {
+    /// Keeps the selection on a listed row after a read, then reads what is open. The
+    /// details close when the read moved the selection off `chosen`.
+    fn keep_chosen_listed(&mut self, chosen: Option<Id>) {
+        self.keep_selection_listed();
+        if self.here().selected != chosen {
+            self.detail_open = false;
+        }
+        self.read_what_is_open();
+    }
+
+    /// The item whose page or details are open.
+    fn open_item(&self) -> Option<Id> {
+        match &self.page {
             Some(page) => Some(page.on),
             None if self.detail_open => self.here().selected.filter(|&id| self.exists(id)),
             None => None,
-        };
+        }
+    }
+
+    fn read_what_is_open(&mut self) {
+        let open = self.open_item();
         if open == self.opened {
+            return;
+        }
+        // What is open on rows from the cache is read once GitHub's rows come.
+        if open.is_some_and(|id| !self.is_live(id)) {
             return;
         }
         self.opened = open;
@@ -696,6 +778,15 @@ impl App {
             && self.is_unread(id)
         {
             self.mark(id, true);
+        }
+    }
+
+    /// The rows `id` is shown from were read from GitHub in this session.
+    fn is_live(&self, id: Id) -> bool {
+        match id.kind {
+            ItemKind::Pr => self.prs_live,
+            ItemKind::Issue => self.issues_live,
+            ItemKind::Unit => self.prs_live && self.issues_live,
         }
     }
 
@@ -752,6 +843,10 @@ impl App {
         if self.inbox_numbers(id).is_empty() {
             self.toast(format!("Nothing of #{number} is open"), Tone::Info);
         } else if self.mark(id, read) {
+            // What is open stays as marked, also when GitHub's rows replace cached ones.
+            if self.open_item() == Some(id) {
+                self.opened = Some(id);
+            }
             let now = if read { "read" } else { "unread" };
             self.toast(format!("Marked #{number} {now}"), Tone::Info);
         } else {
@@ -804,7 +899,7 @@ impl App {
                 failing: None,
                 preview_failed: false,
             });
-            if self.fetched_at.is_some() {
+            if self.prs_live || self.issues_live {
                 self.show_plugin(index);
             }
         }
@@ -829,13 +924,17 @@ impl App {
         self.quit
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, cache: Option<Cached>) {
         self.live = true;
+        if let Some(cache) = &cache {
+            self.load_cached(cache.clone());
+        }
         self.worker = Some(Worker::spawn(
             self.repo.clone(),
             self.records_path.clone(),
             self.refresh_every,
             self.unit_settings,
+            cache,
             || {},
         ));
         self.fetching = true;
@@ -925,7 +1024,7 @@ impl App {
         for answer in answers {
             self.answer(answer);
         }
-        if self.fetched_at.is_some() {
+        if self.prs_live || self.issues_live {
             for index in 0..self.plugins.len() {
                 let installed = &self.plugins[index];
                 let due = installed
@@ -940,55 +1039,61 @@ impl App {
         let Some(worker) = &self.worker else { return };
         let events: Vec<worker::Event> = worker.events().collect();
         for event in events {
-            match event {
-                worker::Event::Fetching => self.fetching = true,
-                worker::Event::Loaded(loaded) => {
-                    self.fetching = false;
-                    match loaded {
-                        Ok(snapshot) => {
-                            self.error = None;
-                            self.load(snapshot);
-                        }
-                        Err(e) => self.error = Some(format!("Could not read GitHub: {e}")),
+            self.take_event(event);
+        }
+    }
+
+    /// Takes one event from the worker. [`App::take_events`] calls this, and a headless
+    /// render can call it with the events the worker would send.
+    pub fn take_event(&mut self, event: worker::Event) {
+        match event {
+            worker::Event::Fetching => self.fetching = true,
+            worker::Event::Loaded(loaded) => {
+                self.fetching = false;
+                match loaded {
+                    Ok(snapshot) => {
+                        self.error = None;
+                        self.load(snapshot);
                     }
+                    Err(e) => self.error = Some(format!("Could not read GitHub: {e}")),
                 }
-                worker::Event::Records(Ok(records)) => {
-                    // A plugin whose data was written from outside draws again.
-                    let changed: Vec<usize> = (0..self.plugins.len())
-                        .filter(|&index| {
-                            let name = &self.plugins[index].plugin.name;
-                            records.plugins.get(name) != self.records.plugins.get(name)
-                        })
-                        .collect();
-                    self.records = records;
-                    self.regroup();
-                    self.keep_selection_listed();
-                    for index in changed {
-                        self.show_plugin(index);
-                    }
-                }
-                worker::Event::Issues(loaded) => {
-                    self.fetching = false;
-                    match loaded {
-                        Ok(issues) => {
-                            self.error = None;
-                            self.load_issues(issues);
-                        }
-                        Err(e) => self.error = Some(format!("Could not read the issues: {e}")),
-                    }
-                }
-                worker::Event::Merged(loaded) => {
-                    self.fetching = false;
-                    match loaded {
-                        Ok((merged, linked)) => self.load_merged(merged, linked),
-                        Err(e) => {
-                            self.error = Some(format!("Could not read what merged lately: {e}"));
-                        }
-                    }
-                }
-                worker::Event::Records(Err(e)) => self.error = Some(e),
-                worker::Event::Assigned(number, assigned) => self.assigned(number, assigned),
             }
+            worker::Event::Records(Ok(records)) => {
+                // A plugin whose data was written from outside draws again.
+                let changed: Vec<usize> = (0..self.plugins.len())
+                    .filter(|&index| {
+                        let name = &self.plugins[index].plugin.name;
+                        records.plugins.get(name) != self.records.plugins.get(name)
+                    })
+                    .collect();
+                self.records = records;
+                self.regroup();
+                self.keep_selection_listed();
+                for index in changed {
+                    self.show_plugin(index);
+                }
+            }
+            worker::Event::Issues(loaded) => {
+                self.fetching = false;
+                match loaded {
+                    Ok(issues) => {
+                        self.error = None;
+                        self.load_issues(issues);
+                    }
+                    Err(e) => self.error = Some(format!("Could not read the issues: {e}")),
+                }
+            }
+            worker::Event::Merged(loaded) => {
+                self.fetching = false;
+                match loaded {
+                    Ok((merged, linked)) => self.load_merged(merged, linked),
+                    Err(e) => {
+                        self.error = Some(format!("Could not read what merged lately: {e}"));
+                    }
+                }
+            }
+            worker::Event::Records(Err(e)) => self.error = Some(e),
+            worker::Event::Assigned(number, assigned) => self.assigned(number, assigned),
         }
     }
 
@@ -1294,6 +1399,9 @@ impl App {
     }
 
     fn ask_for_issues(&mut self) {
+        if let Some(issues) = self.cached_issues.take() {
+            self.show_issues(issues, Origin::Cache);
+        }
         if !self.issues_asked
             && let Some(worker) = &self.worker
         {
@@ -1691,15 +1799,18 @@ impl App {
         picker.loaded(tag, items.map(|reply| reply.items));
     }
 
-    /// Asks plugin `index` what to draw for every open item it acts on.
+    /// Asks plugin `index` what to draw for every open item it acts on, of those GitHub gave
+    /// in this session.
     fn show_plugin(&mut self, index: usize) {
+        if !self.prs_live && !self.issues_live {
+            return;
+        }
         self.plugins[index].shown_at = Some(Instant::now());
         let plugin = &self.plugins[index].plugin;
-        let prs = self.rows.iter().filter(|_| plugin.acts_on(Kind::Pr));
-        let issues = self
-            .issue_rows
-            .iter()
-            .filter(|_| plugin.acts_on(Kind::Issue));
+        let with_prs = self.prs_live && plugin.acts_on(Kind::Pr);
+        let with_issues = self.issues_live && plugin.acts_on(Kind::Issue);
+        let prs = self.rows.iter().filter(|_| with_prs);
+        let issues = self.issue_rows.iter().filter(|_| with_issues);
         let numbers: Vec<u64> = prs
             .map(|row| row.pr.number)
             .chain(issues.map(|row| row.issue.number))
@@ -1995,16 +2106,18 @@ impl App {
         self.detail_open = true;
     }
 
-    /// The title of what `editor` writes about, and what a note written now reads.
-    fn editor_context(&self, editor: &Editor) -> Option<(String, Vec<Span<'static>>)> {
+    /// The title of what `editor` writes about, and what a note written now reads. When
+    /// the item closed while the note was being written, the title says so.
+    fn editor_context(&self, editor: &Editor) -> (String, Vec<Span<'static>>) {
         let p = &self.palette;
-        if editor.issue {
-            let row = self.issue_row(editor.number)?;
-            Some((row.issue.title.clone(), editor::issue_basis_words(row, p)))
+        let context = if editor.issue {
+            let row = self.issue_row(editor.number);
+            row.map(|row| (row.issue.title.clone(), editor::issue_basis_words(row, p)))
         } else {
-            let row = self.row(editor.number)?;
-            Some((row.pr.title.clone(), editor::basis_words(row, p)))
-        }
+            let row = self.row(editor.number);
+            row.map(|row| (row.pr.title.clone(), editor::basis_words(row, p)))
+        };
+        context.unwrap_or_else(|| (format!("#{} is no longer open", editor.number), Vec::new()))
     }
 
     /// The title and the assignees of what `confirm` asks about.
@@ -2564,9 +2677,8 @@ impl App {
         let p = self.palette;
         if self.help_open {
             self.help(frame, area);
-        } else if let Some(editor) = &self.editor
-            && let Some((title, about)) = self.editor_context(editor)
-        {
+        } else if let Some(editor) = &self.editor {
+            let (title, about) = self.editor_context(editor);
             let mut hits = Vec::new();
             editor.render(frame, area, &p, &title, about, &mut hits);
             self.hits.push((area, Hit::Nothing));
@@ -2749,6 +2861,39 @@ mod tests {
             toast(&app).unwrap(),
             "Could not assign you to #105: gh: Not Found (HTTP 404)"
         );
+    }
+
+    #[test]
+    fn cached_issues_wait_until_a_view_asks_for_issues_and_never_follow_a_read() {
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let pages = include_str!("../../tests/fixtures/issues.json");
+        let issues = crate::github::parse_issues("acme/rocket", pages, now).unwrap();
+        let records =
+            std::env::temp_dir().join(format!("gh-tui-unit-cached-{}.json", std::process::id()));
+        let mut app = App::new("acme/rocket".to_owned(), &Config::default(), records).unwrap();
+        app.set_headless(now);
+        let account = crate::cache::Account::new("github.com", "ann");
+        let mut cached = Cached::open(std::path::Path::new("/nonexistent"), account, "acme/rocket");
+        cached.issues = Some(issues.clone());
+        app.load_cached(cached.clone());
+        assert!(app.issue_rows.is_empty(), "no view asked for issues yet");
+        app.ask_for_issues();
+        assert_eq!(app.issue_rows.len(), issues.issues.len());
+
+        let mut app = App::new(
+            "acme/rocket".to_owned(),
+            &Config::default(),
+            app.records_path,
+        )
+        .unwrap();
+        app.set_headless(now);
+        app.load_cached(cached);
+        let mut read = issues;
+        read.issues.truncate(1);
+        app.load_issues(read);
+        app.ask_for_issues();
+        assert_eq!(app.issue_rows.len(), 1, "GitHub's issues stay");
+        let _ = std::fs::remove_file(&app.records_path);
     }
 
     #[test]

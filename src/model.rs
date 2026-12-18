@@ -2,8 +2,9 @@
 //! and one read by its number. Nothing here is decided by this program.
 
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     /// `OWNER/NAME`.
     pub repo: String,
@@ -16,7 +17,7 @@ pub struct Snapshot {
     pub prs: Vec<Pr>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pr {
     pub number: u64,
     pub title: String,
@@ -48,14 +49,14 @@ pub struct Pr {
     pub closes: Vec<IssueRef>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Decision {
     Approved,
     ChangesRequested,
     ReviewRequired,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReviewState {
     Approved,
     ChangesRequested,
@@ -84,7 +85,7 @@ impl ReviewState {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Review {
     pub author: String,
     pub state: ReviewState,
@@ -92,7 +93,7 @@ pub struct Review {
     pub at: Option<Timestamp>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Comment {
     pub author: String,
     pub is_bot: bool,
@@ -101,7 +102,7 @@ pub struct Comment {
 
 /// Review threads. `resolved` and `answered` count among the `seen` threads, which are
 /// all of them unless there are more than the query asks for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Threads {
     pub total: u32,
     pub seen: u32,
@@ -110,7 +111,7 @@ pub struct Threads {
     pub answered: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Checks {
     Success,
     Failure,
@@ -129,7 +130,7 @@ impl Checks {
 
 /// The open issues of the repository. They are read by a query of their own, the first
 /// time the Issues tab opens, and with every read after that.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Issues {
     pub fetched_at: Timestamp,
     pub rate_remaining: Option<u32>,
@@ -139,7 +140,7 @@ pub struct Issues {
     pub issues: Vec<Issue>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Issue {
     pub number: u64,
     pub title: String,
@@ -164,7 +165,7 @@ pub struct Issue {
     pub fixes: Vec<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueComment {
     pub author: String,
     /// GitHub calls the author an owner, member or collaborator of the repository.
@@ -175,7 +176,7 @@ pub struct IssueComment {
 
 /// The pull requests merged lately, read by a query of their own. The issues they closed
 /// are closed by now, so they are not among the open issues.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Merged {
     pub fetched_at: Timestamp,
     pub rate_remaining: Option<u32>,
@@ -183,7 +184,7 @@ pub struct Merged {
     pub prs: Vec<MergedPr>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MergedPr {
     pub number: u64,
     pub title: String,
@@ -199,7 +200,7 @@ pub struct MergedPr {
 }
 
 /// An issue that a pull request or a link names, which may be closed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueRef {
     pub number: u64,
     pub title: String,

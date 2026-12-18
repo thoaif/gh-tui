@@ -1,6 +1,7 @@
 //! The bars around the list: the title bar, the tabs and filter chips, the status strip,
 //! the status tiles and the key bar, and the popup that lists the keys.
 
+use jiff::Timestamp;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Style};
@@ -95,24 +96,43 @@ impl App {
         let left_width = spans_width(&left);
         frame.render_widget(Line::from(left), area);
 
-        let mut right = Vec::new();
-        if self.fetching {
-            let text = format!("{} reading GitHub", super::spinner(self.started));
-            right.push(Span::styled(text, p.yellow));
-        } else if let Some(at) = self.fetched_at {
-            right.push(Span::styled(
-                format!("read {} ago", ago(at, self.now())),
-                p.overlay1,
-            ));
-            if let Some(left) = self.rate_remaining.filter(|_| area.width >= 96) {
-                right.push(Span::styled(
-                    format!("   {left} API points left"),
-                    p.overlay0,
-                ));
-            }
-        }
-        let width = spans_width(&right) as u16;
-        if width > 0 && left_width as u16 + width + 3 <= area.width {
+        // A narrower terminal drops the spinner's words, then the spinner, and keeps the age.
+        let age = self.read_at().map(|at| {
+            let text = format!("read {} ago", ago(at, self.now()));
+            Span::styled(text, p.overlay1)
+        });
+        let spinner = super::spinner(self.started);
+        let gap = if age.is_some() { "   " } else { "" };
+        let (more, less) = if self.fetching {
+            let reading = format!("{gap}{spinner} reading GitHub");
+            let short = if age.is_some() {
+                format!(" {spinner}")
+            } else {
+                reading.clone()
+            };
+            (
+                Some(Span::styled(reading, p.yellow)),
+                Some(Span::styled(short, p.yellow)),
+            )
+        } else {
+            let points = self
+                .rate_remaining
+                .filter(|_| area.width >= 96 && age.is_some());
+            let points = points.map(|left| format!("   {left} API points left"));
+            (points.map(|text| Span::styled(text, p.overlay0)), None)
+        };
+        let fits = |spans: &[Span]| {
+            let width = spans_width(spans) as u16;
+            width > 0 && left_width as u16 + width + 3 <= area.width
+        };
+        let long: Vec<Span> = age.iter().cloned().chain(more).collect();
+        let short: Vec<Span> = age.iter().cloned().chain(less).collect();
+        let alone: Vec<Span> = age.into_iter().collect();
+        let right = [long, short, alone]
+            .into_iter()
+            .find(|spans| fits(spans.as_slice()));
+        if let Some(right) = right {
+            let width = spans_width(&right) as u16;
             let at = Rect {
                 x: area.right() - width - 1,
                 width,
@@ -120,6 +140,16 @@ impl App {
             };
             frame.render_widget(Line::from(right), at);
         }
+    }
+
+    /// When the oldest of the lists the tab shows was read, by this session or by one whose
+    /// reads the cache kept.
+    fn read_at(&self) -> Option<Timestamp> {
+        let tab = self.here();
+        let prs = self.fetched_at.filter(|_| tab.prs || tab.units);
+        let issues = self.issues_read.filter(|_| tab.issues || tab.units);
+        let merged = self.merged_read.filter(|_| tab.units);
+        [prs, issues, merged].into_iter().flatten().min()
     }
 
     pub(super) fn tabs_row(
