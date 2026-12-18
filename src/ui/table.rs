@@ -180,7 +180,7 @@ pub(super) fn columns(view: &View, fields: &Registry, prs_only: bool) -> Vec<Col
 fn layout(columns: &[&Column], natural: &[usize], room: usize) -> Vec<(usize, usize)> {
     let size = |i: usize| match columns[i].width {
         Width::Fixed(size) => size,
-        Width::Fit { least, most } => natural[i].clamp(least, most),
+        Width::Fit { least, most } => natural[i].clamp(least.min(most), most),
         Width::Rest(least) => least,
     };
     let rest = |i: usize| matches!(columns[i].width, Width::Rest(_));
@@ -577,8 +577,7 @@ impl App {
             }
             Value::Select(id) => vec![Span::styled(option_name(field, &id), p.subtext1)],
             Value::Tags(tags) => vec![Span::styled(tags.join(", "), p.subtext0)],
-            // A count of nothing leaves its cell empty, so the counts stand out.
-            Value::Number(0) if field.ty == Type::Number => Vec::new(),
+            Value::Number(0) if field.ty == Type::Number && !field.is_plugin_value() => Vec::new(),
             Value::Number(n) => vec![Span::styled(n.to_string(), p.overlay1)],
             Value::Time(at) => vec![Span::styled(ago(at, cx.now), p.overlay1)],
             Value::YesNo(yes) => vec![Span::styled(if yes { "yes" } else { "no" }, p.subtext1)],

@@ -108,6 +108,8 @@ pub struct Extra {
 #[derive(Debug)]
 pub struct Field {
     pub key: String,
+    /// This field reads a plugin, directly or through another rule.
+    pub live: bool,
     pub name: String,
     pub options: Vec<OptionConfig>,
     pub choices: Vec<Choice>,
@@ -507,6 +509,10 @@ impl Compiled {
 
 impl Computed {
     pub fn new(config: &Config, repo: Option<&str>) -> Self {
+        Self::compile(config, repo, None)
+    }
+
+    pub(crate) fn compile(config: &Config, repo: Option<&str>, plugins: Option<Registry>) -> Self {
         let mut tables: BTreeMap<&str, (&FieldConfig, String)> = config
             .field
             .iter()
@@ -581,13 +587,27 @@ impl Computed {
             assert!(dropped, "the shipped rules read each other in no loop");
         };
 
-        let mut registry = Registry::builtin([]).with_stored(&stored);
+        let offline = plugins.is_none();
+        let mut registry = plugins
+            .unwrap_or_else(|| Registry::builtin([]))
+            .with_stored(&stored);
         let mut shipped = Registry::builtin([])
             .with_stored(&stored::defined(BTreeMap::new()).unwrap_or_default());
         let mut fields = Vec::new();
         for key in order {
             let mut compiled = None;
-            for plan in candidates.remove(&key).unwrap_or_default() {
+            let plans = candidates.remove(&key).unwrap_or_default();
+            let live = plans.iter().flat_map(|plan| &plan.reads).any(|read| {
+                fields::plugin_value(read)
+                    || registry
+                        .get(read)
+                        .and_then(fields::Field::computed)
+                        .is_some_and(|field| field.live)
+            });
+            for mut plan in plans {
+                if offline && live {
+                    plan.rules.clear();
+                }
                 match compile(&key, plan, &registry) {
                     Ok(field) => {
                         compiled = Some(field);
@@ -602,7 +622,8 @@ impl Computed {
             {
                 compiled = compile(&key, plan, &shipped).ok();
             }
-            if let Some(field) = compiled {
+            if let Some(mut field) = compiled {
+                field.live = live;
                 let field = Arc::new(field);
                 registry = registry.with_computed([&field]);
                 shipped = shipped.with_computed([&field]);
@@ -973,7 +994,7 @@ fn checked(key: &str, mut plan: Plan, keys: &BTreeSet<&str>) -> Result<Plan, Why
         };
         if plan.people {
             let copied = key_of(then).field().to_ascii_lowercase();
-            if keys.contains(copied.as_str()) {
+            if keys.contains(copied.as_str()) || fields::plugin_value(&copied) {
                 plan.reads.insert(copied);
             }
         } else if !plan.choices.iter().any(|choice| choice.id == *then) {
@@ -995,7 +1016,7 @@ fn checked(key: &str, mut plan: Plan, keys: &BTreeSet<&str>) -> Result<Plan, Why
                 )
                 .into());
             }
-            if keys.contains(name.as_str()) {
+            if keys.contains(name.as_str()) || fields::plugin_value(&name) {
                 plan.reads.insert(name);
             }
         }
@@ -1042,6 +1063,7 @@ fn compile(key: &str, plan: Plan, registry: &Registry) -> Result<Field, Why> {
     }
     Ok(Field {
         key: key.to_owned(),
+        live: false,
         name: plan.name,
         options: plan.options,
         choices: plan.choices,
@@ -1129,8 +1151,9 @@ fn unreadable(filter: &Filter, registry: &Registry) -> Option<(Range<usize>, Str
                 Test::Field(key, _) | Test::Has(key) | Test::Yes(key) => key,
                 _ => return None,
             };
-            let name = key.field();
-            if name.to_ascii_lowercase().starts_with("plugin.") {
+            let mut name = key.field();
+            name.make_ascii_lowercase();
+            if name.starts_with("plugin.") && !fields::plugin_value(&name) {
                 let message = format!(
                     "Rules cannot read {}, because gh-tui list runs no plugins.",
                     key.name

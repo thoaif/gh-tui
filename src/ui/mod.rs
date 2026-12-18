@@ -27,7 +27,7 @@ mod unit;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -552,7 +552,26 @@ impl App {
         let chosen = self.here().selected;
         let shown: HashMap<u64, Seen> = self.watched(ItemKind::Pr).into_iter().collect();
         self.viewer.clone_from(&snapshot.viewer);
-        self.rows = units::rows(&snapshot, &self.rules);
+        let rows = units::rows(&snapshot, &self.rules);
+        if self.plugins.iter().any(|p| !p.plugin.fields.is_empty()) {
+            let heads: HashMap<_, _> = rows
+                .iter()
+                .map(|row| (row.pr.number, &row.pr.head_oid))
+                .collect();
+            for row in &self.rows {
+                if heads.get(&row.pr.number).copied() == Some(&row.pr.head_oid) {
+                    continue;
+                }
+                for plugin in self
+                    .plugins
+                    .iter_mut()
+                    .filter(|p| !p.plugin.fields.is_empty())
+                {
+                    plugin.shown.remove(&row.pr.number);
+                }
+            }
+        }
+        self.rows = rows;
         self.stacks = rules::stacks(&self.rows);
         if origin == Origin::GitHub {
             let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
@@ -858,12 +877,22 @@ impl App {
     /// `problems` are what kept other plugins out. All of them show in the error row.
     pub fn use_plugins(&mut self, plugins: Vec<Plugin>, problems: Vec<String>) {
         self.problems.extend(problems);
-        for plugin in plugins {
-            let index = self.plugins.len();
+        let first = self.plugins.len();
+        self.plugins
+            .extend(plugins.into_iter().map(|plugin| Installed {
+                plugin,
+                shown: BTreeMap::new(),
+                shown_at: None,
+                failing: None,
+                preview_failed: false,
+            }));
+        self.compile_fields();
+        for index in first..self.plugins.len() {
+            let plugin = &self.plugins[index].plugin;
             let views: Vec<&Tab> = self
                 .tabs
                 .iter()
-                .filter(|tab| works_in(&plugin, tab))
+                .filter(|tab| works_in(plugin, tab))
                 .collect();
             for key in &plugin.keys {
                 let code = KeyCode::Char(key.key);
@@ -892,28 +921,23 @@ impl App {
                     None => self.plugin_keys.push((index, key.clone())),
                 }
             }
-            self.plugins.push(Installed {
-                plugin,
-                shown: BTreeMap::new(),
-                shown_at: None,
-                failing: None,
-                preview_failed: false,
-            });
             if self.prs_live || self.issues_live {
                 self.show_plugin(index);
             }
         }
-        self.compile_fields();
     }
 
     fn compile_fields(&mut self) {
-        self.fields = Registry::new(
-            self.plugins
-                .iter()
-                .map(|installed| (installed.plugin.name.as_str(), installed.plugin.heading)),
-        )
-        .with_stored(&self.stored)
-        .with_computed(self.rules.computed.fields());
+        let plugins = || self.plugins.iter().map(|installed| &installed.plugin);
+        self.rules.computed = crate::computed::Computed::compile(
+            &self.config,
+            Some(&self.repo),
+            Some(Registry::builtin([]).with_plugins(plugins())),
+        );
+        self.fields = Registry::new(plugins().map(|plugin| (plugin.name.as_str(), plugin.heading)))
+            .with_plugins(plugins())
+            .with_stored(&self.stored)
+            .with_computed(self.rules.computed.fields());
         for tab in &mut self.tabs {
             tab.compile(&self.fields);
         }
@@ -1743,11 +1767,18 @@ impl App {
         &mut self,
         index: usize,
         action: &str,
-        about: About,
+        mut about: About,
         picked: Option<&serde_json::Value>,
     ) {
         let mut items = self.sent(index, &about.numbers);
         items.focus = about.focus;
+        if action == plugins::SHOW && !self.plugins[index].plugin.fields.is_empty() {
+            about.heads = items
+                .prs
+                .iter()
+                .map(|(row, _, _)| (row.pr.number, row.pr.head_oid.clone()))
+                .collect();
+        }
         let input = plugins::request(&self.repo, action, &items, picked, None);
         if action != plugins::SHOW {
             let asking = asking(&self.plugins[index].plugin.name);
@@ -1845,7 +1876,7 @@ impl App {
                 let focus = focus.filter(|focus| numbers.contains(focus));
                 About {
                     focus: focus.or(numbers.first().copied()),
-                    numbers,
+                    ..About::from(numbers)
                 }
             };
             if about.numbers.is_empty() {
@@ -1868,8 +1899,8 @@ impl App {
             return;
         }
         let about = About {
-            numbers: vec![id.number],
             focus: plugin.whole_units.then_some(id.number),
+            ..About::from(vec![id.number])
         };
         self.call_plugin(index, &action, about, None);
     }
@@ -1923,7 +1954,10 @@ impl App {
             .pick_focus
             .take()
             .filter(|focus| numbers.contains(focus));
-        let about = About { numbers, focus };
+        let about = About {
+            focus,
+            ..About::from(numbers)
+        };
         self.call_plugin(plugin, &action, about, Some(&value));
     }
 
@@ -1960,8 +1994,8 @@ impl App {
         let Reply {
             message,
             tone,
-            data,
-            show: shown,
+            mut data,
+            show: mut shown,
             pick,
             items: _,
             reader,
@@ -1979,12 +2013,32 @@ impl App {
                 return;
             }
         };
+        if show && !self.plugins[index].plugin.fields.is_empty() {
+            let sent: HashSet<_> = about.numbers.iter().copied().collect();
+            let prs = self
+                .rows
+                .iter()
+                .filter(|row| about.heads.get(&row.pr.number) == Some(&row.pr.head_oid));
+            let issues = self
+                .issue_rows
+                .iter()
+                .map(|row| row.issue.number)
+                .filter(|n| sent.contains(n));
+            let current: HashSet<_> = prs.map(|row| row.pr.number).chain(issues).collect();
+            shown.retain(|number, _| current.contains(number));
+            data.retain(|number, _| current.contains(number));
+        }
         let installed = &mut self.plugins[index];
         if show {
             installed.failing = None;
             installed.shown = shown;
         } else {
-            installed.shown.extend(shown);
+            for (number, mut entry) in shown {
+                if let Some(previous) = installed.shown.get_mut(&number) {
+                    entry.fields = std::mem::take(&mut previous.fields);
+                }
+                installed.shown.insert(number, entry);
+            }
         }
         let changed: Vec<(u64, serde_json::Value)> = data
             .into_iter()
@@ -2542,7 +2596,12 @@ impl App {
         frame.render_widget(Block::new().style(Style::new().bg(p.base).fg(p.text)), area);
         if !self.alone {
             self.regroup();
+            let chosen = self.here().selected;
             self.keep_selection_listed();
+            if self.page.is_none() && self.here().selected != chosen {
+                self.detail_open = false;
+                self.opened = None;
+            }
         }
         if self.alone || self.page.is_some() {
             self.render_page(frame, area);
@@ -2565,6 +2624,7 @@ impl App {
             .problems()
             .iter()
             .map(|problem| problem.text.as_str())
+            .chain(self.here().problem.as_deref())
             .chain(self.problems.iter().map(String::as_str))
             .collect();
         let problem = self

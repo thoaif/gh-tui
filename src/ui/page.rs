@@ -538,12 +538,12 @@ impl App {
             let numbers: Vec<u64> = ids.filter(|&id| acts_on(id)).map(|id| id.number).collect();
             let focus = Some(open.number).filter(|focus| numbers.contains(focus));
             let focus = focus.or(numbers.first().copied());
-            return (!numbers.is_empty()).then_some(About { numbers, focus });
+            return (!numbers.is_empty()).then_some(About {
+                focus,
+                ..About::from(numbers)
+            });
         }
-        acts_on(open).then(|| About {
-            numbers: vec![open.number],
-            focus: None,
-        })
+        acts_on(open).then(|| About::from(vec![open.number]))
     }
 
     /// Takes the files a plugin answered with: the files of the open page, when it is
