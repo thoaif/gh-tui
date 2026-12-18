@@ -393,6 +393,20 @@ fn query(
     filter: Option<&str>,
     registry: &Registry,
 ) -> Result<Option<Query>> {
+    let available = |key: &str| -> Result<()> {
+        if key.to_ascii_lowercase().starts_with("plugin.")
+            || registry
+                .get(key)
+                .and_then(fields::Field::computed)
+                .is_some_and(|field| field.live)
+        {
+            bail!("{key} needs a live plugin. Open this view or filter in the TUI.");
+        }
+        Ok(())
+    };
+    if let Some(sort) = view.and_then(|view| view.sort.as_ref()) {
+        available(&sort.field)?;
+    }
     let mut parts = Vec::new();
     for text in view
         .map(|view| view.filter.as_str())
@@ -401,6 +415,9 @@ fn query(
     {
         let show = |e: filter::Error| anyhow!("{}", e.show(text));
         let part = filter::parse(text).map_err(show)?;
+        for key in part.keys() {
+            available(&key.field())?;
+        }
         Query::compile(&part, registry).map_err(show)?;
         parts.push(part);
     }
@@ -567,6 +584,9 @@ fn preview(repo: String, config: &Config, number: u64) -> Result<()> {
 
 fn explain(repo: &str, config: &Config, number: u64, key: &str) -> Result<()> {
     let rules = config.rules(repo);
+    if rules.computed.get(key).is_some_and(|field| field.live) {
+        bail!("{key} needs a live plugin. Open the item in the TUI.");
+    }
     if rules.computed.get(key).is_none() {
         let keys: Vec<&str> = rules
             .computed
@@ -1120,6 +1140,43 @@ mod tests {
         );
         assert_eq!(reads(true, Some("label:bug")), (false, true, false));
         assert_eq!(reads(false, Some("is:pr is:issue")), (true, false, false));
+    }
+
+    #[test]
+    fn list_refuses_live_filters_and_sorts_even_through_unit_rules() {
+        let config: Config = toml::from_str(
+            r#"
+            [field.report]
+            options = ["bad"]
+            rules = [{ when = "plugin.tests.result:failed", then = "bad" }]
+            [field.attention]
+            on = "unit"
+            options = ["now"]
+            rules = [{ when = "pr.report:bad", then = "now" }]
+            [view.broken]
+            filter = "is:unit attention:now"
+            [view.failures]
+            filter = "is:pr"
+            sort = "-plugin.tests.failures"
+        "#,
+        )
+        .unwrap();
+        let repo = "acme/rocket";
+        let registry = registry(&config, &config.rules(repo), repo).unwrap();
+        assert!(query(None, Some("is:pr"), &registry).is_ok());
+        for filter in [
+            "plugin.tests.result:failed",
+            "pr.REPORT:bad",
+            "-has:attention",
+        ] {
+            let reason = query(None, Some(filter), &registry).unwrap_err();
+            assert!(reason.to_string().contains("plugin"), "{reason}");
+        }
+        for name in ["broken", "failures"] {
+            let view = find_view(&config, repo, name).unwrap();
+            let reason = query(Some(&view), None, &registry).unwrap_err();
+            assert!(reason.to_string().contains("TUI"), "{reason}");
+        }
     }
 
     #[test]

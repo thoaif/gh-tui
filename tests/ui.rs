@@ -812,6 +812,395 @@ esac"#,
 }
 
 #[test]
+fn list_and_the_tui_share_status_but_never_store_a_live_report() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    let dir = reports("live-list");
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+        [field.report]
+        options = ["bad"]
+        rules = [{ when = "plugin.tests.result:failed", then = "bad" }]
+        [view.failures]
+        filter = "is:pr report:bad"
+    "#,
+    )
+    .unwrap();
+    let config = Config::load(Some(&path)).unwrap();
+    let records = dir.join("gh-tui/acme/rocket.json");
+    let mut app = App::new("acme/rocket".into(), &config, records.clone()).unwrap();
+    let (plugins, problems) = plugins::load(&dir, &config.plugin);
+    app.use_plugins(plugins, problems);
+    app.load(fixture_pulls());
+    let before = Records::load(&records).unwrap();
+    assert_eq!(before.inbox[&102].seen["status"], "review_requested");
+    let gh = dir.join("gh");
+    std::fs::write(&gh, "#!/bin/sh\ncat tests/fixtures/rocket.json\n").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut list = Command::new(env!("CARGO_BIN_EXE_gh-tui"));
+    list.env(
+        "PATH",
+        std::env::join_paths(
+            std::iter::once(dir.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap(),
+    )
+    .env("XDG_DATA_HOME", &dir)
+    .args(["-R", "acme/rocket", "--config"])
+    .arg(&path)
+    .args(["list", "--json"]);
+    for reply in [
+        "{\"show\":{\"102\":{\"fields\":{\"result\":\"passed\"}}}}",
+        "{}",
+    ] {
+        std::fs::write(dir.join("tests/reply"), reply).unwrap();
+        app.load(fixture_pulls());
+        let output = list.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(Records::load(&records).unwrap(), before);
+    }
+    let output = list.args(["--view", "failures"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("live plugin"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn show_every_updates_unit_rules_tiles_and_selection_without_changing_the_inbox() {
+    let dir = reports("live-units");
+    let config = config(
+        r#"
+        [views]
+        order = ["triage"]
+        [field.alert]
+        on = "unit"
+        options = ["broken"]
+        rules = [{ when = "pr.plugin.tests.result:failed pr.draft:no issue.plugin.tests.running:yes", then = "broken" }]
+        [view.triage]
+        filter = "is:unit alert:broken"
+        columns = ["refs", "title", "alert"]
+        tiles = "alert"
+        badge = "pr.plugin.tests.failures:>=10"
+    "#,
+    );
+    gh_tui::views::check(&config).unwrap();
+    let mut screen = Screen::opening("live-units", 98, 24, None, None, &config);
+    let before = Records::load(&screen.records).unwrap();
+    let (mut plugins, problems) = plugins::load(&dir, &config.plugin);
+    plugins[0].show_every = Some(std::time::Duration::ZERO);
+    screen.app.use_plugins(plugins, problems);
+    screen.draw();
+    assert_eq!(unit_keys(&screen), [95], "{}", screen.text());
+    assert!(
+        screen.has("1 broken") && screen.has("Triage 1"),
+        "{}",
+        screen.text()
+    );
+    let reply = dir.join("tests/reply");
+    for (fields, broken) in [
+        (serde_json::json!({"result":"passed"}), false),
+        (serde_json::json!({"result":"failed"}), true),
+        (serde_json::json!({}), false),
+    ] {
+        let show = serde_json::json!({"show": {
+            "102": {"fields": fields}, "95": {"fields": {"running": true}}
+        }});
+        std::fs::write(&reply, show.to_string()).unwrap();
+        screen.app.take_events();
+        screen.draw();
+        assert!(!screen.has("Triage 1"), "the omitted count was cleared");
+        if broken {
+            assert_eq!(unit_keys(&screen), [95]);
+            assert!(screen.has("▌"), "the row is selected when it returns");
+        } else {
+            assert!(
+                unit_keys(&screen).is_empty() && screen.has("0 broken"),
+                "{}",
+                screen.text()
+            );
+        }
+    }
+    screen.read(fixture_pulls());
+    assert_eq!(Records::load(&screen.records).unwrap(), before);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_push_drops_the_old_report_and_its_late_reply_even_if_the_new_show_fails() {
+    let dir = reports("live-push");
+    let folder = dir.join("tests");
+    let config = config(
+        r#"
+        [views]
+        order = ["reports"]
+        [view.reports]
+        filter = "has:plugin.tests.summary"
+        columns = ["number", "plugin.tests.summary"]
+    "#,
+    );
+    let mut screen = Screen::opening("live-push", 132, 22, Some(&dir), None, &config);
+    assert!(screen.has("12 failures"));
+    std::fs::write(
+        folder.join("reports.sh"),
+        r#"
+        cd "$GH_TUI_PLUGIN_DIR"
+        cat > request
+        if grep -q new-commit request; then echo 'report offline' >&2; exit 1; fi
+        touch started
+        while [ ! -e release ]; do sleep 0.01; done
+        echo '{"data":{"102":"old pass"},"show":{"102":{"fields":{"summary":"old pass"}},
+                       "101":{"fields":{"summary":"unchanged"}},
+                       "95":{"fields":{"summary":"issue report"}}}}'
+    "#,
+    )
+    .unwrap();
+    screen.app.start_plugins();
+    screen.read(fixture_pulls());
+    let started = std::time::Instant::now();
+    while !folder.join("started").exists() {
+        assert!(started.elapsed().as_secs() < 5);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let mut next = fixture_pulls();
+    next.prs[1].head_oid = "new-commit".into();
+    screen.read(next);
+    std::fs::write(folder.join("release"), "").unwrap();
+    assert!(
+        !screen.has("12 failures"),
+        "clear the previous head at once"
+    );
+    while !screen.has("report offline") {
+        assert!(started.elapsed().as_secs() < 5, "{}", screen.text());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        screen.app.take_events();
+        screen.draw();
+        assert!(!screen.has("old pass"), "{}", screen.text());
+    }
+    assert!(
+        screen.has("unchanged") && screen.has("issue report"),
+        "{}",
+        screen.text()
+    );
+    assert_eq!(
+        Records::load(&screen.records)
+            .unwrap()
+            .plugin_data("tests", 102),
+        None
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_missing_report_plugin_names_the_field_and_leaves_other_tabs_usable() {
+    let config = config(
+        r#"
+        [views]
+        order = ["failures", "issues"]
+        [view.failures]
+        filter = "is:pr plugin.tests.result:failed"
+    "#,
+    );
+    let mut screen = Screen::opening("no-reports", 88, 18, None, None, &config);
+    assert!(screen.has("plugin.tests.result"), "{}", screen.text());
+    screen.press(KeyCode::Tab);
+    assert!(screen.has(" 15 of 15 "), "{}", screen.text());
+}
+
+#[test]
+fn a_refresh_keeps_the_selection_when_another_plugin_now_matches_the_row() {
+    let dir = reports("live-batch");
+    let other = dir.join("z");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::copy(dir.join("tests/reports.sh"), other.join("reports.sh")).unwrap();
+    std::fs::write(
+        other.join("plugin.json"),
+        r#"{
+        "protocol": 1, "name": "z", "run": ["sh", "./reports.sh"],
+        "fields": {"running": {"type":"yes/no"}}
+    }"#,
+    )
+    .unwrap();
+    let config = config(
+        r#"
+        [views]
+        order = ["reports"]
+        [field.alert]
+        options = ["check"]
+        rules = [
+            { when = "plugin.tests.result:failed", then = "check" },
+            { when = "is:plugin.z.running", then = "check" },
+        ]
+        [view.reports]
+        filter = "is:pr alert:check"
+        columns = ["number", "title"]
+        sort = "number"
+    "#,
+    );
+    std::fs::write(other.join("reply"), "{}").unwrap();
+    let mut screen = Screen::opening("live-batch", 100, 18, None, None, &config);
+    let (mut plugins, problems) = plugins::load(&dir, &config.plugin);
+    for plugin in &mut plugins {
+        plugin.show_every = Some(std::time::Duration::ZERO);
+    }
+    screen.app.use_plugins(plugins, problems);
+    screen.draw();
+    assert!(screen.selected().contains("101"), "{}", screen.text());
+    std::fs::write(
+        dir.join("tests/reply"),
+        r#"{"show":{"102":{"fields":{"result":"failed"}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        other.join("reply"),
+        r#"{"show":{"101":{"fields":{"running":true}}}}"#,
+    )
+    .unwrap();
+    screen.app.take_events();
+    screen.draw();
+    assert!(screen.selected().contains("101"), "{}", screen.text());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bad_report_fields_explain_the_error_on_their_own_tab() {
+    let dir = reports("live-badges");
+    let config = config(
+        r#"
+        [views]
+        order = ["badges", "tiles", "ranking", "summary", "issues"]
+        [view.badges]
+        filter = "is:pr"
+        badge = "plugin.tests.result:failde"
+        [view.tiles]
+        filter = "is:pr"
+        tiles = "plugin.tests.failures"
+        [view.ranking]
+        filter = "is:pr"
+        sort = "-plugin.tests.failurs"
+        [view.summary]
+        filter = "is:pr"
+        columns = ["number", "plugin.tests.sumary"]
+    "#,
+    );
+    gh_tui::views::check(&config).unwrap();
+    let mut screen = Screen::opening("live-badges", 98, 18, Some(&dir), None, &config);
+    for reason in [
+        "failde",
+        "plugin.tests.failures",
+        "plugin.tests.failurs",
+        "plugin.tests.sumary",
+    ] {
+        assert!(screen.has(reason), "expected {reason} in {}", screen.text());
+        screen.press(KeyCode::Tab);
+    }
+    assert!(!screen.has("plugin.tests."), "{}", screen.text());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn live_plugin_fields_filter_sort_and_draw_alongside_marks() {
+    let dir = reports("live-table");
+    let config = config(
+        r#"
+        [views]
+        order = ["failures", "passing"]
+        [view.failures]
+        filter = "is:pr plugin.tests.result:failed plugin.tests.failures:>1"
+        columns = ["number", "plugin.*", "plugin.tests.failures", "plugin.tests.summary"]
+        sort = "-plugin.tests.failures"
+        tiles = ["plugin.tests.result", "plugin.tests.running"]
+        badge = "is:plugin.tests.running"
+        [view.passing]
+        filter = "is:pr plugin.tests.result:passed"
+        columns = ["number", "plugin.tests.failures"]
+    "#,
+    );
+    gh_tui::views::check(&config).unwrap();
+    let mut screen = Screen::opening("live-table", 146, 26, Some(&dir), None, &config);
+    assert!(screen.has("Failures 1"), "{}", screen.text());
+    assert!(screen.has(" 2 of 2 "), "{}", screen.text());
+    assert!(screen.find("12 failures").1 < screen.find(" 2 failures").1);
+    assert!(screen.has("102  !"), "{}", screen.text());
+    assert_eq!(screen.text().matches("Summary").count(), 1);
+    assert!(screen.has("Running"));
+    screen.keys("3");
+    assert!(
+        screen.has(" 1 of 2 ") && screen.has("12 failures"),
+        "{}",
+        screen.text()
+    );
+    screen.keys("h");
+    assert!(
+        screen.has("12 failures"),
+        "a key's mark update keeps the fields"
+    );
+    let request: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("tests/request")).unwrap()).unwrap();
+    assert_eq!(request["prs"][0]["pr"]["number"], 102);
+    assert_eq!(
+        request["prs"][0]["pr"]["head_oid"],
+        fixture_pulls().prs[1].head_oid
+    );
+    screen.press(KeyCode::Tab);
+    assert!(
+        screen.selected().split_whitespace().any(|cell| cell == "0"),
+        "{}",
+        screen.text()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn reports(name: &str) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let dir = std::env::temp_dir().join(format!(
+        "gh-tui-ui-{name}-{}-{}",
+        std::process::id(),
+        jiff::Timestamp::now().as_nanosecond()
+    ));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let folder = dir.join("tests");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(
+        folder.join("plugin.json"),
+        r#"{
+        "protocol": 1, "name": "tests", "run": ["sh", "./reports.sh"],
+        "kinds": ["pr", "issue"],
+        "keys": [{"key":"h","action":"open","help":"Open the report"}],
+        "fields": {
+            "result": {"type":"select","options":["failed","passed"]},
+            "failures": {"type":"number","name":"Failed tests"},
+            "running": {"type":"yes/no"}, "summary": {"type":"text"}
+        }
+    }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("reports.sh"),
+        r#"
+        cd "$GH_TUI_PLUGIN_DIR"
+        cat > request
+        if [ "$1" = show ]; then cat reply; else echo '{"show":{"102":{"mark":"+"}}}'; fi
+    "#,
+    )
+    .unwrap();
+    std::fs::write(folder.join("reply"), r#"{"show":{
+        "101":{"fields":{"result":"failed","failures":2,"summary":"2 failures"}},
+        "102":{"mark":"!","fields":{"result":"failed","failures":12,"summary":"12 failures","running":true}},
+        "103":{"fields":{"result":"passed","failures":0}},
+        "95":{"fields":{"running":true}}
+    }}"#).unwrap();
+    dir
+}
+
+#[test]
 fn a_plugin_is_sent_the_settings_the_config_gives_it_with_each_call() {
     let dir = plugin_for_both("plugin-settings");
     let config = config(

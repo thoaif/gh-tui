@@ -378,7 +378,7 @@ last read it, the latest change first, and its tab says how many there are.
   `labels`, or a field of your own. The default is `["status"]`. The bottom row gives the
   name of another field before its values: `● #106 Labels none → urgent`. A field added to
   the list starts as read. Fields that come from the inbox itself, `was` and `changed`, and
-  a plugin's marks cannot be in it.
+  plugin marks, live plugin fields and rules that depend on them cannot be in it.
 
 `gh-tui list` reads GitHub too, and marks what changed in the same way, so a script sees
 what the TUI sees. A TUI that is open still tells of a change that `list` saw first.
@@ -568,7 +568,9 @@ Error: status has no option reviewd. Its options are not_reviewed, review_reques
                ^^^^^^^
 ```
 
-`list` runs no plugins, so its filters cannot read a plugin's marks.
+`list` runs no plugins. A filter or sort that needs a plugin, even through a rule, gives
+an error before `list` reads GitHub or changes the inbox. A plugin used only for the TUI's
+columns, badges or tiles does not stop `list --view` from listing the same items.
 
 ## Views
 
@@ -622,8 +624,9 @@ hidden = false
   names no kind lists pull requests and issues.
 - A field that does not exist, in `filter`, `columns`, `sort`, `tiles` or `badge`, stops
   gh-tui with the list of the fields, and a filter that does not parse with a pointer to
-  the problem. A plugin's field, `plugin.NAME`, is not checked, because plugins load after
-  the config. A view whose filter names a plugin that is not there says so in place of its
+  the problem. The TUI checks filters on plugin marks (`plugin.NAME`) and
+  [live fields](docs/plugins.md#live-fields) (`plugin.NAME.KEY`) when it loads the plugins.
+  A view whose filter names a plugin that is not there says so in place of its
   list. Hiding every view is an error too.
 
 The keys and the tiles add conditions on top of a view's filter, for as long as you want

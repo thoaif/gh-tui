@@ -40,7 +40,8 @@ issue, and the other way round.
 | `responded` | yes/no | pull requests | Since the last request for changes, the author has pushed a commit and replied, in a comment or in a review thread. `no` when nobody asked for changes. |
 | `changes_by` | people | pull requests | Who made the last request for changes. It stays after they approve. |
 | `checks` | select | pull requests | `passing`, `failing` or `running`. |
-| `plugin.NAME` | text | pull requests | The mark the plugin NAME shows. |
+| `plugin.NAME` | text | both | The mark the plugin NAME shows. |
+| `plugin.NAME.KEY` | declared by NAME | both | A [live value](plugins.md#live-fields) from the last successful `show` for this head. |
 | `fixes` | refs | issues | The open pull requests that will close it. Also `fix`. |
 | `comments` | number | issues | How many comments it has. |
 | `quiet` | yes/no | issues | No comment or change for `quiet_days`. |
@@ -365,6 +366,12 @@ Rules can read any field, `status` and other fields worked out by rules included
 works out each field after the fields its rules read. Rules that read each other, as when
 an extra rule of `status` reads `move`, which reads `status`, are a loop, and an error.
 
+Rules can read [live plugin fields](plugins.md#live-fields), including
+`pr.plugin.tests.result` and `issue.plugin.tests.running` on a unit. A rule that reads one,
+even through another field, runs only in the TUI. The config refuses such a field in
+`[unread] fields` or with a `manual` setting, including `status`. Use a separate field for
+what a plugin tells you.
+
 Rules read the records file too: `notes`, `note` and the fields you set, so a value set
 with `gh-tui set` can change a status, and `@me` is the login gh-tui is signed in as. Three
 things they cannot read:
@@ -372,8 +379,7 @@ things they cannot read:
 - The inbox: `was`, `changed` and `is:unread`. Whether an item is unread follows the values
   the rules give, so a rule that read it could change its own answer each time you read the
   item.
-- A plugin's marks, which `gh-tui list` does not have. The TUI and `list` would give
-  different statuses, and each would mark the other's unread.
+- A plugin's one-character mark. On a unit the stage can decide whose mark to show.
 - `manual`, which says whether a value set by hand goes over the rules.
 
 ### When rules are broken

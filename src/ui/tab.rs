@@ -79,6 +79,7 @@ pub(super) struct Tab {
     pub view: View,
     pub saved: Result<Query, String>,
     pub badge: Option<Query>,
+    pub problem: Option<String>,
     pub prs: bool,
     pub issues: bool,
     pub units: bool,
@@ -100,6 +101,7 @@ impl Tab {
             view,
             saved: Err(String::new()),
             badge: None,
+            problem: None,
             prs: false,
             issues: false,
             units: false,
@@ -121,11 +123,16 @@ impl Tab {
         let can = |kind| self.saved.as_ref().is_ok_and(|query| query.can_match(kind));
         (self.prs, self.issues) = (can(Kind::Pr), can(Kind::Issue));
         self.units = self.saved.as_ref().is_ok_and(Query::only_units);
-        self.badge = self
+        self.problem = self
             .view
-            .badge
-            .as_ref()
-            .and_then(|badge| Query::new(badge, registry).ok());
+            .check_plugins(registry)
+            .err()
+            .map(|error| error.to_string());
+        self.badge = self.view.badge.as_ref().and_then(|badge| {
+            Query::new(badge, registry)
+                .inspect_err(|error| self.problem = Some(format!("badge: {}", error.message)))
+                .ok()
+        });
         let kinds = Kinds {
             prs: self.prs,
             issues: self.issues,

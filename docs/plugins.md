@@ -6,6 +6,7 @@ A plugin is a program that gh-tui runs. It can:
 - ask which of a list of items to use, in a searchable popup gh-tui draws, which can open
   at once and fill in as slower sources answer,
 - draw one character in each pull request's row of a table, and in Stacks,
+- supply [live fields](#live-fields) for views and rules,
 - draw one row in each pull request's details, with up to 12 rows under it,
 - add files to an item's page, one to a tab, beside its conversation and its details,
 - keep a little JSON about each pull request, which gh-tui stores and hands back,
@@ -49,6 +50,7 @@ A plugin that cannot be loaded is left out, and why is shown in red under the ta
 | `run` | The command. Parts that start with `./` or `../` are paths in the plugin's folder; a first part without a `/` is found on `PATH`. |
 | `heading` | One character over the plugin's column in the list. The default is the first letter of the name. |
 | `show_every` | Seconds between `show` calls, besides the ones gh-tui makes when something changes. Leave it out unless what you show changes without gh-tui knowing. |
+| `fields` | The [live fields](#live-fields) the plugin supplies, by key. |
 | `kinds` | The kinds of item it acts on: `pr`, `issue` or both. The default is `["pr"]`. See [Issues](#issues). |
 | `whole_units` | `true` sends a key pressed on a unit of work every part of the unit. The default is `false`. See [Units of work](#units-of-work). |
 | `preview` | An action, often one a key runs too, whose reply's files join an item's page when it opens. See [Files on an item's page](#files-on-an-items-page). |
@@ -129,6 +131,7 @@ writes a request as JSON to stdin, closes it, and reads a reply as JSON from std
         "author": "ann",
         "base": "main",
         "head": "feature/101",
+        "head_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa65",
         "draft": false,
         "status": "Not Reviewed",
         "updated_at": "2026-12-07T16:20:00Z",
@@ -139,6 +142,9 @@ writes a request as JSON to stdin, closes it, and reads a reply as JSON from std
   ]
 }
 ```
+
+`head` is the branch name. `head_oid` is the full commit ID at its tip. Both come in every
+request about a pull request.
 
 `data` is what the plugin keeps about that pull request, or `null`. `settings`, which the
 example leaves out, is the plugin's settings from the config. `status` is the name of
@@ -240,6 +246,7 @@ What to draw for one item:
 | Field | Meaning |
 |---|---|
 | `mark` | One character one cell wide, in the plugin's column. Any character will do: statuses have no glyphs, so a mark is never taken for one. |
+| `fields` | The item's [live values](#live-fields), only in a reply to the `show` action. |
 | `color` | The mark's color, by Catppuccin name, so that it suits both themes: `rosewater`, `pink`, `mauve`, `red`, `peach`, `yellow`, `green`, `teal`, `sky`, `blue`, `lavender`, `text`, `subtext` or `overlay`. The default is `text`. |
 | `line` | The plugin's row in the details. It is cut to fit, and line breaks become spaces. |
 | `rows` | Up to 12 rows under that one, each with a `text`, an optional `detail` drawn fainter at the right, and an optional `color`, one of the mark's. Each row is cut to fit. |
@@ -256,6 +263,71 @@ An item with no mark, no line and no rows has no row in the details. Colors do n
 hold up for color-blind readers, so give each meaning its own mark, not only its own color.
 
 A reply that breaks these rules is refused as a whole, and the key bar says why.
+
+## Live fields
+
+Say a test report gives the commit it tested, a result and a count. Declare the fields in
+`plugin.json`. The plugin name supplies the prefix `plugin.tests.` in the config.
+
+```json
+{
+  "protocol": 1, "name": "tests", "run": ["./report"], "show_every": 15,
+  "fields": {
+    "result":   { "type": "select", "options": ["failed", "passed", "running"] },
+    "failures": { "type": "number", "name": "Failed" },
+    "summary":  { "type": "text" }
+  }
+}
+```
+
+In `report`, compare the report's commit ID to `pr.head_oid`. Leave out the pull request
+if they differ. For a matching report, the reply to `show` could be
+
+```json
+{ "show": { "101": { "fields": {
+  "result": "failed", "failures": 12, "summary": "12 in the parser"
+} } } }
+```
+
+This view puts the most failures first. The second view counts affected units, leaving
+out those with no open pull request ready for review.
+
+```toml
+[view.failures]
+filter = "is:pr plugin.tests.result:failed"
+sort = "-plugin.tests.failures"
+columns = ["number", "plugin.tests.failures", "plugin.tests.summary", "title"]
+badge = "plugin.tests.failures:>=10"
+
+[field.tests]
+on = "unit"
+options = ["broken"]
+rules = [{ when = "pr.plugin.tests.result:failed pr.draft:no", then = "broken" }]
+
+[view.triage]
+filter = "is:unit tests:broken"
+columns = ["refs", "title", "tests"]
+tiles = "tests"
+```
+
+Keys use the same characters as plugin names. `name` gives the column heading. A
+`select` takes one of the string IDs in its nonempty `options` list. A `number` takes a
+signed 64-bit integer, `yes/no` a JSON boolean, `text` a string and `tags` a list of strings.
+Use single-line text and tags without control characters. Empty text and empty lists count
+as absent. Tiles take `select` and `yes/no` fields. `plugin.*` still expands to marks only.
+
+Each successful `show`, including a timer refresh, replaces all the plugin's live values.
+Omit an item or key to clear it. A key action can update a mark without changing the
+fields. A failed call, an undeclared key or a value of the wrong type (including `null`)
+leaves the last successful values in place. When gh-tui sees a new head it drops the old
+report immediately and ignores late replies for that pull request. Issues work the same
+way without the commit check. Use `issue.plugin.NAME.KEY` to read one from a unit.
+
+Live fields stay in memory. A field that depends on one, even through other rules, cannot
+be watched for unread changes or take values by hand. This includes `status`. Keep using
+`data` for anything the plugin needs to save. `gh-tui list` runs no plugins and refuses
+filters and sorts that need them, including those in `--view`. It ignores the TUI's column,
+badge and tile settings. In `list --units`, a live stage or next move is blank.
 
 ## Picks
 

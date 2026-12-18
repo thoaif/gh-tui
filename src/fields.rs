@@ -1,7 +1,7 @@
 //! Fields: what a column, a filter, a sort key or a tile count reads from an item. A field
 //! has a key, a name, a type, and a way to get its value from an item. The [`Registry`]
 //! holds the built-in fields, which cover every column of the two tables and what the
-//! status rules read, one field for the marks of each plugin, and the fields of your own.
+//! status rules read, plugin marks and live fields, and the fields of your own.
 //! Nothing here draws.
 
 use std::collections::BTreeMap;
@@ -11,13 +11,19 @@ use jiff::Timestamp;
 
 use crate::computed;
 use crate::model::{Checks, Decision, MergedPr, ReviewState};
-use crate::plugins::Shown;
+use crate::plugins::{Plugin, Shown};
 use crate::records::{self, Records, Seen, Standing};
 use crate::rules::{ChangesAsked, IssueRow, Row};
 use crate::stored::{self, StoredField};
 use crate::units::Parts;
 
 const PLUGIN: &str = "plugin.";
+
+/// A declared value (`plugin.NAME.KEY`), as distinct from the mark (`plugin.NAME`).
+pub(crate) fn plugin_value(key: &str) -> bool {
+    key.split_once('.')
+        .is_some_and(|(prefix, name)| prefix.eq_ignore_ascii_case("plugin") && name.contains('.'))
+}
 
 const MANUAL: &str = "manual";
 
@@ -226,6 +232,10 @@ pub struct Field {
 #[derive(Clone, Debug)]
 enum Source {
     Builtin(fn(Item, &Context) -> Option<Value>),
+    Plugin {
+        plugin: String,
+        key: String,
+    },
     Mark {
         plugin: String,
         /// Says which part's mark a unit shows.
@@ -242,6 +252,13 @@ impl Field {
     pub fn value(&self, item: Item, cx: &Context) -> Option<Value> {
         let value = match &self.source {
             Source::Builtin(get) => get(item, cx),
+            Source::Plugin { plugin, key } => {
+                if matches!(item, Item::Unit(_) | Item::Merged(_)) {
+                    return None;
+                }
+                let (_, shown) = cx.marks.iter().find(|(name, _)| name == plugin)?;
+                stored::value(&self.ty, shown.get(&item.number())?.fields.get(key)?)
+            }
             Source::Mark { .. } => Some(Value::Text(self.shown(item, cx)?.1.mark?.to_string())),
             Source::Stored => self.stored(item, cx),
             Source::Computed(field) => field.read(item, cx),
@@ -253,11 +270,21 @@ impl Field {
     pub fn plugin(&self) -> Option<&str> {
         match &self.source {
             Source::Mark { plugin, .. } => Some(plugin),
-            Source::Builtin(_) | Source::Stored | Source::Computed(_) | Source::Manual(_) => None,
+            _ => None,
         }
     }
 
-    /// For a plugin's field: what the plugin shows for `item`, with the number of the item
+    pub(crate) fn is_plugin_value(&self) -> bool {
+        matches!(self.source, Source::Plugin { .. })
+    }
+
+    /// Before loading manifests, views register a placeholder mark for each plugin key.
+    /// A real mark never has a dot in its plugin name.
+    pub(crate) fn pending_plugin(&self) -> bool {
+        self.plugin().is_some_and(|name| name.contains('.'))
+    }
+
+    /// For a plugin's mark: what the plugin shows for `item`, with the number of the item
     /// it shows it for. A unit shows the mark of the pull request that gives it its stage,
     /// else of its issue, else of another of its pull requests.
     pub fn shown<'c>(&self, item: Item, cx: &Context<'c>) -> Option<(u64, &'c Shown)> {
@@ -293,7 +320,7 @@ impl Field {
     pub fn computed(&self) -> Option<&computed::Field> {
         match &self.source {
             Source::Computed(field) => Some(field),
-            Source::Builtin(_) | Source::Mark { .. } | Source::Stored | Source::Manual(_) => None,
+            _ => None,
         }
     }
 
@@ -353,6 +380,24 @@ impl Registry {
         fields.push(by_hand());
         fields.extend(marks(plugins, None));
         Self { fields }
+    }
+
+    pub(crate) fn with_plugins<'p>(mut self, plugins: impl Iterator<Item = &'p Plugin>) -> Self {
+        for plugin in plugins {
+            self.fields
+                .extend(plugin.fields.iter().map(|(key, def)| Field {
+                    key: format!("{PLUGIN}{}.{key}", plugin.name),
+                    aliases: &[],
+                    name: def.name.clone(),
+                    ty: def.ty.clone(),
+                    only: None,
+                    source: Source::Plugin {
+                        plugin: plugin.name.clone(),
+                        key: key.clone(),
+                    },
+                }));
+        }
+        self
     }
 
     pub fn with_stored(mut self, stored: &[StoredField]) -> Self {
