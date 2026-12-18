@@ -16,12 +16,18 @@ use serde_json::{Value, json};
 
 /// Answers as herdr 0.9.5 does, from the JSON files beside it, and writes each call to
 /// `calls`. Like herdr, it writes an error to stderr and fails. With no `tabs.json`, it
-/// prints nothing, as when herdr is not running. With `--machine ID`, it answers from the
+/// prints nothing, as when herdr is not running. `pane read PANE` prints `read-PANE.txt`,
+/// with `-` for the `:` in the pane's ID. `pane run` writes its number of arguments and its
+/// last one to `runs`, and hangs when there is a file `run-hangs`. A file `slow-tab-list`
+/// holds the seconds `tab list` waits before it answers, and likewise for other calls. With
+/// `--machine ID`, it
+/// answers from the
 /// folder `ID`, and hangs when that folder has a file `hang`. With no folder `ID`, it says
 /// that it does not know the machine, as herdr does, in plain text.
 const HERDR: &str = r#"#!/usr/bin/env bash
 dir=$(dirname "$0")
 echo "$*" >>"$dir/calls"
+[[ -e $dir/slow-$1-$2 ]] && sleep "$(cat "$dir/slow-$1-$2")"
 if [[ $1 == --machine ]]; then
   if [[ ! -d $dir/$2 ]]; then
     echo "error: unknown machine '$2'; use \`herdr machine list\`" >&2
@@ -50,7 +56,11 @@ case "$1 $2" in
   "agent list") cat "$dir/agents.json" 2>/dev/null ;;
   "agent focus") jq --arg id "$3" '{result: {agent: (.result.agents[] | select(.pane_id == $id))}}' "$dir/agents.json" ;;
   "tab create") cat "$dir/created.json" 2>/dev/null ;;
-  "pane run") [[ ! -e $dir/run-fails ]] ;;
+  "pane run")
+    echo "$#|${@: -1}" >>"$dir/runs"
+    [[ -e $dir/run-hangs ]] && exec sleep 30
+    [[ ! -e $dir/run-fails ]] ;;
+  "pane read") cat "$dir/read-${3//:/-}.txt" 2>/dev/null ;;
   "tab focus") echo '{"result": {}}' ;;
   *)
     echo '{"error": {"message": "the fake herdr does not know this"}}' >&2
@@ -136,6 +146,36 @@ impl Herdr {
     /// What the fake herdr was asked, one call to a line.
     fn calls(&self) -> String {
         std::fs::read_to_string(self.root.join("bin/calls")).unwrap_or_default()
+    }
+
+    /// Each `pane run` on this machine, or on saved machine `machine`, as its number of
+    /// arguments and its last one.
+    fn runs(&self, machine: &str) -> Vec<String> {
+        std::fs::read_to_string(self.root.join("bin").join(machine).join("runs"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The lines of the file the plugin keeps the reviews of acme/rocket in.
+    fn reviews(&self) -> Vec<Value> {
+        let path = self
+            .root
+            .join("data/gh-tui/herdr/acme%2Frocket.reviews.jsonl");
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// Puts `lines` in that file in place of what it holds.
+    fn keep_reviews(&self, lines: &[Value]) {
+        let dir = self.root.join("data/gh-tui/herdr");
+        std::fs::create_dir_all(&dir).unwrap();
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(dir.join("acme%2Frocket.reviews.jsonl"), text).unwrap();
     }
 
     /// What the fake ssh was asked to run, one call to a line.
@@ -1167,4 +1207,661 @@ fn an_issue_finds_distinct_sessions_in_its_pr_tab_before_the_pr_list_arrives() {
     assert_ne!(items[0].label, items[1].label);
     input["issues"][0]["issue"]["closed_by"] = json!([]);
     assert!(herdr.run("conversations", input).pick.is_none());
+}
+
+/// Saves machine `m1`, labelled `lab`, with workspace `w1`, `ground`.
+fn saved_lab(herdr: &Herdr) {
+    herdr.write(
+        "machines.json",
+        json!([{"id": "m1", "label": "lab", "enabled": true, "target": "lab"}]),
+    );
+    herdr.write(
+        "m1/workspaces.json",
+        json!({"result": {"workspaces": [{"workspace_id": "w1", "label": "ground"}]}}),
+    );
+}
+
+/// A request about pull request #`number` of acme/rocket, with the data the plugin keeps
+/// about it and `settings` from the config.
+fn pr_request(action: &str, number: u64, data: Value, settings: Value) -> Value {
+    let mut input = request(action, &[]);
+    input["prs"] = json!([{"pr": {"number": number,
+                                  "url": format!("https://github.com/acme/rocket/pull/{number}")},
+                           "data": data}]);
+    if !settings.is_null() {
+        input["settings"] = settings;
+    }
+    input
+}
+
+fn review(agent: &str, skill: &str) -> Value {
+    json!({"review": {"agent": agent, "skill": skill}})
+}
+
+/// Makes the next `tab create`, on this machine or on saved machine `machine`, answer with
+/// tab `w4:t9` and its root pane `w4:p8`.
+fn creates(herdr: &Herdr, machine: &str) {
+    let file = if machine.is_empty() {
+        "created.json".to_owned()
+    } else {
+        format!("{machine}/created.json")
+    };
+    herdr.write(
+        &file,
+        json!({"result": {"tab": {"tab_id": "w4:t9", "label": "#123 review"},
+                          "root_pane": {"pane_id": "w4:p8", "tab_id": "w4:t9"}}}),
+    );
+}
+
+const PR: &str = "https://github.com/acme/rocket/pull/123";
+
+#[test]
+fn review_asks_for_a_workspace_then_starts_the_skill_on_the_pull_request_in_a_new_tab() {
+    let Some(herdr) = Herdr::new("review") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    herdr.tabs(json!([tab("w1:t1", "#123")]));
+    herdr.panes(json!([pane("w1:t1", &rocket)]));
+    let settings = review("claude", "rust-review");
+    let reply = herdr.run("review", pr_request("review", 123, Value::Null, settings));
+    let pick = reply.pick.expect("a pick");
+    assert_eq!(pick.title, "Workspace for a review of #123");
+    assert_eq!(pick.action, "start");
+    let items: Vec<(&str, &str)> = pick
+        .items
+        .iter()
+        .map(|item| (item.label.as_str(), item.detail.as_str()))
+        .collect();
+    assert_eq!(
+        items,
+        [("rocket", "local")],
+        "workspaces only, no tab to use"
+    );
+    assert!(!herdr.calls().contains("tab create"));
+
+    for (agent, mention) in [("claude", "/rust-review"), ("codex", "$rust-review")] {
+        creates(&herdr, "");
+        let mut start = pr_request("start", 123, Value::Null, review(agent, "rust-review"));
+        start["picked"] = pick.items[0].value.clone();
+        let reply = herdr.run("start", start);
+        assert_eq!(
+            reply.message.as_deref(),
+            Some(format!("Started {agent} {mention} in herdr tab #123 review in rocket").as_str())
+        );
+        assert_eq!(reply.tone, Tone::Good);
+        assert_eq!(reply.data[&123], json!({"tab": "w4:t9"}), "h goes to it");
+        let reviews = herdr.reviews();
+        let kept = reviews.last().unwrap();
+        assert_eq!(
+            [
+                &kept["number"],
+                &kept["agent"],
+                &kept["skill"],
+                &kept["tab"],
+                &kept["pane"]
+            ],
+            [
+                &json!(123),
+                &json!(agent),
+                &json!("rust-review"),
+                &json!("w4:t9"),
+                &json!("w4:p8")
+            ]
+        );
+        assert_eq!(kept["machine"], "");
+        assert!(kept["at"].as_i64().unwrap() > 1_700_000_000);
+        let calls = herdr.calls();
+        let create = calls
+            .lines()
+            .rfind(|line| line.starts_with("tab create"))
+            .unwrap();
+        assert!(
+            create.starts_with("tab create --workspace w1 --label #123 review --no-focus "),
+            "{create}"
+        );
+        for env in [
+            "GH_TUI_REPO=acme/rocket",
+            "GH_TUI_KIND=pr",
+            "GH_TUI_NUMBER=123",
+            &format!("GH_TUI_URL={PR}"),
+        ] {
+            assert!(create.contains(&format!("--env {env} ")), "{create}");
+        }
+        assert_eq!(
+            herdr.runs("").last().unwrap(),
+            &format!("4|{agent} '{mention} {PR}'"),
+            "pane run, its pane and the command as one argument"
+        );
+    }
+}
+
+#[test]
+fn a_review_on_a_saved_machine_makes_its_tab_and_starts_the_agent_there() {
+    let Some(herdr) = Herdr::new("review-saved") else {
+        return;
+    };
+    saved_lab(&herdr);
+    let settings = review("codex", "rust-review");
+    let pick = herdr
+        .run(
+            "review",
+            pr_request("review", 123, Value::Null, settings.clone()),
+        )
+        .pick
+        .expect("a pick");
+    let loads: Vec<&str> = pick.load.iter().map(|load| load.label.as_str()).collect();
+    assert_eq!(loads, ["lab"]);
+    let mut load = pr_request("workspaces", 123, Value::Null, settings.clone());
+    load["load"] = pick.load[0].value.clone();
+    let loaded = herdr.run("workspaces", load);
+    assert_eq!(loaded.items[0].label, "ground");
+
+    creates(&herdr, "m1");
+    let mut start = pr_request("start", 123, Value::Null, settings);
+    start["picked"] = loaded.items[0].value.clone();
+    let reply = herdr.run("start", start);
+    assert_eq!(
+        reply.message.as_deref(),
+        Some("Started codex $rust-review in herdr tab #123 review in ground on lab")
+    );
+    assert_eq!(
+        reply.data[&123],
+        json!({"tab": "w4:t9", "machine": "m1", "machine_label": "lab"})
+    );
+    let kept = &herdr.reviews()[0];
+    assert_eq!(
+        [&kept["machine"], &kept["machine_label"]],
+        [&json!("m1"), &json!("lab")]
+    );
+    assert!(
+        herdr
+            .calls()
+            .contains("--machine m1 tab create --workspace w1 --label #123 review --no-focus"),
+        "{}",
+        herdr.calls()
+    );
+    assert_eq!(herdr.runs("m1"), [format!("4|codex '$rust-review {PR}'")]);
+    assert_eq!(herdr.runs(""), Vec::<String>::new());
+}
+
+#[test]
+fn a_review_that_could_change_the_command_or_is_not_set_asks_nothing_of_herdr() {
+    let Some(herdr) = Herdr::new("review-refused") else {
+        return;
+    };
+    creates(&herdr, "");
+    let picked = json!({"workspace": "w1", "workspace_label": "rocket"});
+    let cases = [
+        (Value::Null, "Set a review"),
+        (json!({"review": {"agent": "claude"}}), "skill"),
+        (review("gemini", "rust-review"), "claude or codex"),
+        (review("claude", "x'; touch /tmp/owned; '"), "skill"),
+        (review("claude", "$(id)"), "skill"),
+        (review("claude", "a\nb"), "skill"),
+        (review("claude", "/rust-review"), "skill"),
+        (json!({"review": {"agent": "claude", "skill": 5}}), "skill"),
+    ];
+    let mut bad_url = pr_request("review", 123, Value::Null, review("claude", "rust-review"));
+    bad_url["prs"][0]["pr"]["url"] = json!(format!("{PR};id"));
+    let mut issue = request("review", &[(88, Value::Null)]);
+    issue["settings"] = review("claude", "rust-review");
+    for action in ["review", "start"] {
+        for (settings, says) in &cases {
+            let mut input = pr_request(action, 123, Value::Null, settings.clone());
+            input["picked"] = picked.clone();
+            let reply = herdr.run(action, input);
+            let message = reply.message.unwrap_or_default();
+            assert!(message.contains(says), "{settings}: {message}");
+            assert_eq!(reply.tone, Tone::Bad, "{settings}");
+            assert_eq!(reply.pick, None);
+        }
+        for (input, says) in [(&bad_url, "pull request's link"), (&issue, "pull request")] {
+            let mut input = input.clone();
+            input["action"] = json!(action);
+            input["picked"] = picked.clone();
+            let reply = herdr.run(action, input);
+            let message = reply.message.unwrap_or_default();
+            assert!(message.contains(says), "{message}");
+            assert_eq!(reply.pick, None);
+        }
+    }
+    assert_eq!(herdr.calls(), "", "herdr was never asked");
+
+    // A newline at the end of the skill is dropped, and a link may name a port.
+    let mut start = pr_request("start", 123, Value::Null, review("claude", "rust-review\n"));
+    start["prs"][0]["pr"]["url"] = json!("https://git.acme.dev:8443/acme/rocket/pull/123");
+    start["picked"] = picked;
+    assert_eq!(herdr.run("start", start).tone, Tone::Good);
+    assert_eq!(
+        herdr.runs(""),
+        ["4|claude '/rust-review https://git.acme.dev:8443/acme/rocket/pull/123'"]
+    );
+}
+
+#[test]
+fn a_review_says_which_machine_made_no_tab_and_which_tab_it_could_not_start_in() {
+    let Some(herdr) = Herdr::new("review-fails") else {
+        return;
+    };
+    saved_lab(&herdr);
+    let mut start = pr_request("start", 123, Value::Null, review("claude", "rust-review"));
+    start["picked"] = json!({"workspace": "w1", "workspace_label": "ground",
+                             "machine": "m1", "machine_label": "lab"});
+    let reply = herdr.run("start", start.clone());
+    assert_eq!(reply.tone, Tone::Bad);
+    assert_eq!(
+        reply.message.as_deref(),
+        Some(
+            "herdr on lab did not answer, so no review was started. It may have made an empty tab #123 review."
+        )
+    );
+    assert!(reply.data.is_empty());
+    assert_eq!(herdr.reviews(), Vec::<Value>::new());
+    herdr.write(
+        "m1/created.json",
+        json!({"error": {"code": "workspace_not_found", "message": "workspace w1 not found"}}),
+    );
+    let reply = herdr.run("start", start.clone());
+    assert_eq!(
+        reply.message.as_deref(),
+        Some("herdr on lab made no tab: workspace w1 not found")
+    );
+
+    herdr.write(
+        "m1/created.json",
+        json!({"result": {"tab": {"tab_id": "w4:t9", "label": "#123 review"}}}),
+    );
+    let reply = herdr.run("start", start.clone());
+    assert_eq!(
+        reply.message.as_deref(),
+        Some(
+            "Made herdr tab #123 review in ground on lab, but herdr named no pane to start claude in"
+        )
+    );
+    assert_eq!(reply.data[&123]["tab"], "w4:t9");
+    assert_eq!(herdr.reviews(), Vec::<Value>::new(), "nothing was started");
+
+    creates(&herdr, "m1");
+    let unconfirmed = "Made herdr tab #123 review in ground on lab, but herdr did not confirm \
+                       it took the claude command. Check the tab before starting another.";
+    for file in ["m1/run-fails", "m1/run-hangs"] {
+        herdr.write(file, json!(true));
+        let began = Instant::now();
+        let reply = herdr.run("start", start.clone());
+        assert!(
+            began.elapsed() < Duration::from_millis(4800),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(reply.tone, Tone::Bad);
+        assert_eq!(reply.message.as_deref(), Some(unconfirmed));
+        assert_eq!(
+            reply.data[&123],
+            json!({"tab": "w4:t9", "machine": "m1", "machine_label": "lab"}),
+            "h can still go to the tab"
+        );
+        assert_eq!(
+            herdr.reviews().last().unwrap()["pane"],
+            "w4:p8",
+            "show finds out whether it started"
+        );
+        std::fs::remove_file(herdr.root.join("bin").join(file)).unwrap();
+    }
+}
+
+fn started(number: u64, tab: &str, pane: &str, at: i64) -> Value {
+    json!({"number": number, "agent": "claude", "skill": "rust-review", "machine": "",
+           "machine_label": "", "tab": tab, "pane": pane, "at": at})
+}
+
+#[test]
+fn a_second_review_waits_until_the_first_ones_tab_is_closed() {
+    let Some(herdr) = Herdr::new("review-twice") else {
+        return;
+    };
+    herdr.tabs(json!([
+        tab("w4:t9", "#123 review"),
+        tab("w4:t5", "#123 review")
+    ]));
+    herdr.keep_reviews(&[
+        started(123, "w4:t5", "w4:p4", 1_766_000_000),
+        started(124, "w4:t9", "w4:p8", 1_766_000_100),
+        started(123, "w4:t9", "w4:p8", 1_766_000_200),
+        json!("a line that is no review"),
+    ]);
+    let settings = review("claude", "rust-review");
+    let reply = herdr.run(
+        "review",
+        pr_request("review", 123, Value::Null, settings.clone()),
+    );
+    assert_eq!(
+        reply.message.as_deref(),
+        Some("A review of #123 is still open in herdr tab #123 review. Close it to start another.")
+    );
+    assert_eq!(reply.pick, None);
+    assert!(
+        herdr.calls().ends_with("tab get w4:t9\n"),
+        "the latest: {}",
+        herdr.calls()
+    );
+
+    herdr.tabs(json!([]));
+    let reply = herdr.run("review", pr_request("review", 123, Value::Null, settings));
+    assert!(reply.pick.is_some(), "{:?}", reply.message);
+}
+
+#[test]
+fn h_never_starts_a_review_on_an_open_or_a_closed_review_tab() {
+    let Some(herdr) = Herdr::new("review-h") else {
+        return;
+    };
+    herdr.tabs(json!([tab("w4:t9", "#123 review")]));
+    herdr.keep_reviews(&[started(123, "w4:t9", "w4:p8", 1_766_000_000)]);
+    let linked = json!({"tab": "w4:t9"});
+    let settings = review("claude", "rust-review");
+    let reply = herdr.run(
+        "go",
+        pr_request("go", 123, linked.clone(), settings.clone()),
+    );
+    assert_eq!(
+        reply.message.as_deref(),
+        Some("Went to herdr tab #123 review")
+    );
+
+    herdr.tabs(json!([]));
+    let pick = herdr
+        .run(
+            "go",
+            pr_request("go", 123, linked.clone(), settings.clone()),
+        )
+        .pick
+        .expect("a pick");
+    assert_eq!(pick.action, "create");
+    creates(&herdr, "");
+    let mut create = pr_request("create", 123, linked, settings);
+    create["picked"] = pick.items[0].value.clone();
+    let reply = herdr.run("create", create);
+    assert_eq!(reply.data[&123], json!({"tab": "w4:t9"}));
+    assert_eq!(herdr.runs(""), Vec::<String>::new(), "no command was typed");
+    assert!(!herdr.calls().contains("--no-focus"), "{}", herdr.calls());
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .try_into()
+        .unwrap()
+}
+
+/// The root pane of review tab `w4:t9`, with `agent` in it, or none, in `status`.
+fn review_pane(agent: Option<&str>, status: &str) -> Value {
+    json!({"tab_id": "w4:t9", "pane_id": "w4:p8", "cwd": "/", "foreground_cwd": "/",
+           "agent": agent, "agent_status": status})
+}
+
+impl Herdr {
+    /// Review tab `w4:t9` with tab `others` beside it, and its root pane, with `agent` in it,
+    /// or none, in `status`, on this machine.
+    fn review_tab(&self, agent: Option<&str>, status: &str, others: &[Value]) {
+        let mut review = tab("w4:t9", "#123 review");
+        review["agent_status"] = json!(status);
+        let mut tabs = vec![review];
+        tabs.extend_from_slice(others);
+        self.tabs(json!(tabs));
+        self.panes(json!([review_pane(agent, status)]));
+    }
+
+    /// What `show` draws for #123, linked to review tab `w4:t9` on this machine.
+    fn show_review(&self) -> gh_tui::plugins::Shown {
+        let input = pr_request("show", 123, json!({"tab": "w4:t9"}), Value::Null);
+        let mut reply = self.run("show", input);
+        reply.show.remove(&123).expect("a row for #123")
+    }
+
+    /// The lines show added to the reviews file, without the start lines.
+    fn seen(&self) -> Vec<Value> {
+        self.reviews()
+            .into_iter()
+            .filter(|line| line.get("tab").is_none())
+            .collect()
+    }
+
+    fn reads(&self) -> usize {
+        self.calls().matches("pane read").count()
+    }
+}
+
+#[test]
+fn show_says_a_review_that_has_not_started_did_not_and_why_until_its_agent_works() {
+    let Some(herdr) = Herdr::new("review-watch") else {
+        return;
+    };
+    herdr.review_tab(None, "unknown", &[]);
+    let at = now() - 5;
+    herdr.keep_reviews(&[started(123, "w4:t9", "w4:p8", at)]);
+    let shown = herdr.show_review();
+    assert_eq!(
+        shown.line,
+        "starting claude /rust-review · rocket › #123 review"
+    );
+    assert_eq!(herdr.reads(), 0, "too soon to tell");
+
+    let at = now() - 60;
+    herdr.keep_reviews(&[started(123, "w4:t9", "w4:p8", at)]);
+    std::fs::write(
+        herdr.root.join("bin/read-w4-p8.txt"),
+        format!(
+            "[me@box:~/rocket]$ claude '/rust-review {PR}'\n\
+             bash: claude: command not found\n[me@box:~/rocket]$ \n"
+        ),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let shown = herdr.show_review();
+        assert_eq!((shown.mark, shown.color), (Some('!'), Some(Hue::Red)));
+        assert_eq!(
+            shown.line,
+            "claude /rust-review did not start · rocket › #123 review"
+        );
+        assert_eq!(shown.rows[0].text, "bash: claude: command not found");
+        assert_eq!(shown.rows[0].color, Some(Hue::Red));
+    }
+    assert_eq!(herdr.reads(), 1, "read once, then kept");
+    assert!(
+        herdr
+            .calls()
+            .contains("pane read w4:p8 --source recent-unwrapped"),
+        "{}",
+        herdr.calls()
+    );
+    assert_eq!(
+        herdr.seen(),
+        [json!({"number": 123, "at": at, "failed": "bash: claude: command not found"})]
+    );
+
+    // Started by hand in the tab: the failure goes, and stays gone once the agent is idle.
+    herdr.review_tab(Some("claude"), "working", &[]);
+    let shown = herdr.show_review();
+    assert_eq!(shown.line, "agent working · rocket › #123 review");
+    assert!(shown.rows.is_empty(), "{:?}", shown.rows);
+    herdr.review_tab(Some("claude"), "idle", &[]);
+    assert_eq!(
+        herdr.show_review().line,
+        "agent idle · rocket › #123 review"
+    );
+    assert_eq!(herdr.reads(), 1);
+    assert_eq!(
+        herdr.seen()[1],
+        json!({"number": 123, "at": at, "began": true})
+    );
+    assert_eq!(herdr.seen().len(), 2);
+}
+
+#[test]
+fn show_tells_an_unknown_skill_from_a_question_and_leaves_a_blocked_or_old_review_alone() {
+    let Some(herdr) = Herdr::new("review-skill") else {
+        return;
+    };
+    let at = now() - 60;
+    herdr.keep_reviews(&[started(123, "w4:t9", "w4:p8", at)]);
+    herdr.review_tab(Some("claude"), "blocked", &[]);
+    let shown = herdr.show_review();
+    assert_eq!(shown.line, "agent waiting on you · rocket › #123 review");
+    assert_eq!(herdr.reads(), 0, "a question is no failure");
+
+    herdr.review_tab(Some("claude"), "idle", &[]);
+    std::fs::write(
+        herdr.root.join("bin/read-w4-p8.txt"),
+        format!(
+            "$ claude '/rust-review {PR}'\n\u{1b}[31m Claude Code\n❯ /rust-review {PR}\n\
+             ∷ Unknown command: /rust-review. Did you mean /rust-reviews?\u{7}\n\
+             ∷ Args from unknown skill: {PR}\n❯ \n"
+        ),
+    )
+    .unwrap();
+    let shown = herdr.show_review();
+    assert_eq!(shown.mark, Some('!'));
+    assert_eq!(
+        shown.rows[0].text,
+        "Unknown command: /rust-review. Did you mean /rust-reviews?"
+    );
+
+    // A screen herdr does not read as a question names no failure, and neither does the
+    // prompt typed, whatever the skill is called.
+    let mut quiet = started(123, "w4:t9", "w4:p8", at);
+    quiet["skill"] = json!("find-errors");
+    herdr.keep_reviews(&[quiet]);
+    std::fs::write(
+        herdr.root.join("bin/read-w4-p8.txt"),
+        format!(
+            "$ claude '/find-errors {PR}'\n❯ /find-errors {PR}\nHooks need review\n\
+             › 1. Review hooks\n  enter confirm · esc skip\n"
+        ),
+    )
+    .unwrap();
+    let shown = herdr.show_review();
+    assert_eq!((shown.mark, shown.color), (Some('○'), Some(Hue::Green)));
+    assert_eq!(
+        shown.line,
+        "claude was not seen running /find-errors · rocket › #123 review"
+    );
+    assert_eq!(
+        shown.rows[0].text,
+        "Its tab may be asking a question, or the skill ended at once."
+    );
+    assert_eq!(shown.rows[0].color, None);
+
+    // gh-tui was closed while it ran: an idle agent long after the start is not judged.
+    herdr.keep_reviews(&[started(123, "w4:t9", "w4:p8", now() - 1200)]);
+    let reads = herdr.reads();
+    assert_eq!(
+        herdr.show_review().line,
+        "agent idle · rocket › #123 review"
+    );
+    assert_eq!(herdr.reads(), reads);
+}
+
+#[test]
+fn show_watches_a_review_only_while_its_item_is_linked_to_its_tab_and_pane() {
+    let Some(herdr) = Herdr::new("review-link") else {
+        return;
+    };
+    let work = tab("w4:t5", "#123 work");
+    herdr.review_tab(None, "unknown", std::slice::from_ref(&work));
+    let at = now() - 60;
+    herdr.keep_reviews(&[started(123, "w4:t9", "w4:p8", at)]);
+    std::fs::write(herdr.root.join("bin/read-w4-p8.txt"), "command not found\n").unwrap();
+    for data in [Value::Null, json!({"tab": "w4:t5"})] {
+        let input = pr_request("show", 123, data, Value::Null);
+        let reply = herdr.run("show", input);
+        assert!(
+            reply
+                .show
+                .get(&123)
+                .is_none_or(|shown| shown.mark != Some('!')),
+            "{reply:?}"
+        );
+    }
+    let mut elsewhere = review_pane(None, "unknown");
+    elsewhere["tab_id"] = json!("w4:t5");
+    herdr.panes(json!([elsewhere]));
+    herdr.show_review();
+    assert_eq!(herdr.reads(), 0);
+    assert_eq!(herdr.reviews().len(), 1, "the review is kept as it was");
+
+    herdr.review_tab(None, "unknown", &[work]);
+    assert_eq!(herdr.show_review().mark, Some('!'));
+}
+
+#[test]
+fn show_reads_a_review_on_a_saved_machine_there() {
+    let Some(herdr) = Herdr::new("review-watch-saved") else {
+        return;
+    };
+    saved_lab(&herdr);
+    herdr.tabs(json!([]));
+    herdr.write(
+        "m1/tabs.json",
+        json!({"result": {"tabs": [tab("w4:t9", "#123 review")]}}),
+    );
+    herdr.write(
+        "m1/panes.json",
+        json!({"result": {"panes": [review_pane(Some("codex"), "idle")]}}),
+    );
+    std::fs::write(
+        herdr.root.join("bin/m1/read-w4-p8.txt"),
+        "Error: no skill named rust-review\n",
+    )
+    .unwrap();
+    let mut review = started(123, "w4:t9", "w4:p8", now() - 60);
+    review["agent"] = json!("codex");
+    review["machine"] = json!("m1");
+    review["machine_label"] = json!("lab");
+    herdr.keep_reviews(&[review]);
+    let input = pr_request(
+        "show",
+        123,
+        json!({"tab": "w4:t9", "machine": "m1", "machine_label": "lab"}),
+        Value::Null,
+    );
+    let shown = herdr.run("show", input).show.remove(&123).unwrap();
+    assert_eq!(
+        shown.line,
+        "codex $rust-review did not start · lab: ground › #123 review"
+    );
+    assert_eq!(shown.rows[0].text, "Error: no skill named rust-review");
+    assert!(
+        herdr.calls().contains("--machine m1 pane read w4:p8"),
+        "{}",
+        herdr.calls()
+    );
+}
+
+#[test]
+fn show_leaves_a_review_to_the_next_show_when_it_has_no_second_left() {
+    let Some(herdr) = Herdr::new("review-late") else {
+        return;
+    };
+    herdr.review_tab(None, "unknown", &[]);
+    herdr.keep_reviews(&[started(123, "w4:t9", "w4:p8", now() - 60)]);
+    std::fs::write(herdr.root.join("bin/read-w4-p8.txt"), "command not found\n").unwrap();
+    std::fs::write(herdr.root.join("bin/slow-machine-list"), "1.6").unwrap();
+    std::fs::write(herdr.root.join("bin/slow-tab-list"), "1.6").unwrap();
+    let began = Instant::now();
+    assert_eq!(
+        herdr.show_review().line,
+        "starting claude /rust-review · rocket › #123 review"
+    );
+    assert!(
+        began.elapsed() < Duration::from_millis(4900),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(herdr.reads(), 0);
+
+    std::fs::remove_file(herdr.root.join("bin/slow-tab-list")).unwrap();
+    assert_eq!(herdr.show_review().mark, Some('!'));
 }

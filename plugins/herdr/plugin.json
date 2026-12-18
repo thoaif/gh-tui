@@ -7,6 +7,7 @@
   "kinds": ["pr", "issue"],
   "keys": [
     { "key": "h", "action": "go", "help": "Go to the item's herdr tab" },
-    { "key": "A", "action": "conversations", "help": "Find or resume an agent conversation" }
+    { "key": "A", "action": "conversations", "help": "Find or resume an agent conversation" },
+    { "key": "S", "action": "review", "help": "Start the review set in the config in a new herdr tab" }
   ]
 }

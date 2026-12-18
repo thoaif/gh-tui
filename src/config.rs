@@ -96,13 +96,15 @@ pub enum ReadWhen {
 }
 
 /// What the config file changes about one plugin.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PluginSettings {
     /// False leaves the plugin out.
     pub enabled: bool,
     /// Keys by action name, in place of the ones the plugin's manifest gives.
     pub keys: BTreeMap<String, String>,
+    /// Settings of the plugin's own, which each request it is sent carries.
+    pub settings: Option<toml::Table>,
 }
 
 impl Default for PluginSettings {
@@ -110,6 +112,7 @@ impl Default for PluginSettings {
         Self {
             enabled: true,
             keys: BTreeMap::new(),
+            settings: None,
         }
     }
 }

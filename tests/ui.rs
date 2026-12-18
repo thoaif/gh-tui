@@ -145,7 +145,7 @@ impl Screen {
         let mut app = App::new("acme/rocket".to_owned(), config, records.clone()).unwrap();
         app.set_headless(now);
         if let Some(dir) = plugins {
-            let (plugins, problems) = plugins::load(dir, &BTreeMap::new());
+            let (plugins, problems) = plugins::load(dir, &config.plugin);
             app.use_plugins(plugins, problems);
         }
         app.load(fixture_pulls());
@@ -809,6 +809,29 @@ esac"#,
     )
     .unwrap();
     dir
+}
+
+#[test]
+fn a_plugin_is_sent_the_settings_the_config_gives_it_with_each_call() {
+    let dir = plugin_for_both("plugin-settings");
+    let config = config(
+        r#"[plugin.both.settings]
+        review = { agent = "codex", skill = "rust-review" }"#,
+    );
+    let mut screen = Screen::build_with("plugin-settings", 132, 36, Some(&dir), None, &config);
+    let settings = serde_json::json!({"review": {"agent": "codex", "skill": "rust-review"}});
+    let records = Records::load(&screen.records).unwrap();
+    let show = records.plugin_data("both", 2).unwrap();
+    assert_eq!(show["action"], "show");
+    assert_eq!(show["settings"], settings, "{show}");
+
+    screen.keys("h");
+    assert!(screen.has("Done: poke"), "{}", screen.text());
+    let records = Records::load(&screen.records).unwrap();
+    let key = records.plugin_data("both", 1).unwrap();
+    assert_eq!(key["action"], "poke");
+    assert_eq!(key["settings"], settings, "{key}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
