@@ -7,7 +7,7 @@ A plugin is a program that gh-tui runs. It can:
   at once and fill in as slower sources answer,
 - draw one character in each pull request's row of a table, and in Stacks,
 - draw one row in each pull request's details, with up to 12 rows under it,
-- open files in a reader over everything, one to a tab,
+- add files to an item's page, one to a tab, beside its conversation and its details,
 - keep a little JSON about each pull request, which gh-tui stores and hands back,
 - do the same for issues, when it asks for them, and be sent a whole unit of work.
 
@@ -51,6 +51,7 @@ A plugin that cannot be loaded is left out, and why is shown in red under the ta
 | `show_every` | Seconds between `show` calls, besides the ones gh-tui makes when something changes. Leave it out unless what you show changes without gh-tui knowing. |
 | `kinds` | The kinds of item it acts on: `pr`, `issue` or both. The default is `["pr"]`. See [Issues](#issues). |
 | `whole_units` | `true` sends a key pressed on a unit of work every part of the unit. The default is `false`. See [Units of work](#units-of-work). |
+| `preview` | An action, often one a key runs too, whose reply's files join an item's page when it opens. See [Files on an item's page](#files-on-an-items-page). |
 | `keys` | Each key is one character and runs one action. `help` is its line in the `?` list. |
 
 A key that gh-tui uses in a view where the plugin's keys work, or that an earlier plugin
@@ -222,7 +223,7 @@ Every field may be left out, and so may the whole reply.
 | `data` | By number of a pull request or an issue: JSON to keep in place of what was kept. `null` removes it. Items it leaves out keep their data. A `show` reply can have it too; gh-tui keeps it without asking for another `show`. |
 | `show` | By number: what to draw. A `show` reply replaces everything the plugin drew; another reply changes only the items it names. |
 | `pick` | A list to pick one item from. See [Picks](#picks). A `show` reply cannot have one. |
-| `reader` | Files to read, one to a tab. See [Readers](#readers). A `show` reply cannot have one, nor can a reply with a `pick`. |
+| `reader` | Files to read, one to a tab of the item's page. See [Files on an item's page](#files-on-an-items-page). A `show` reply cannot have one, nor can a reply with a `pick`. |
 | `items` | Only in the reply to a load. See [Loading more items](#loading-more-items). |
 
 What to draw for one item:
@@ -308,50 +309,63 @@ that fails, takes too long or replies with anything else shows as `✗ label did
 Give a load a time limit of its own when it can hang: the herdr plugin gives each machine 2
 seconds.
 
-## Readers
+## Files on an item's page
 
-A reply to a key or a pick can ask gh-tui to show files, one to a tab, in a reader over
-everything, as the preview shows an issue.
+`p` opens the page of a pull request, an issue or a unit of work: its conversation in the
+first tab, its details beside it, and a tab for each file plugins keep for it. A plugin
+gives files to the page in two ways:
+
+- **`preview` in the manifest.** When a page opens, gh-tui sends that action the request a
+  key of the plugin would send: the item, or with `whole_units` every open part of the unit
+  it acts on, with the part of the open tab as `focus`. The call runs in the background,
+  beside the plugin's other calls, with the same 5 seconds, and the page does not wait for
+  it. Its `reader` adds tabs; its `message`, `data`, `show` and `pick` are left, since the
+  page asked and not the person. A reply with no `reader` adds no tabs. A call that fails is
+  told once a session, and the page works on without the plugin's files.
+- **A key's reply.** A `reader` in the reply to a key or a pick opens the item's page on the
+  first file of the item the key acted on, or of the part in focus. On the page, it puts its
+  files in place of those the plugin gave before. A key of the plugin's `preview` action,
+  pressed on the page, goes to the first file it gave for the item of the open tab without
+  calling the plugin.
 
 ```json
 { "reader": {
   "title": "Notes on #93 and #114",
-  "open": 1,
   "tabs": [
-    { "label": "#93 triage", "path": "/home/you/notes/projects/acme/rocket/Issue-93/triage.md" },
-    { "label": "#114 rust-review-74b430d",
+    { "label": "triage", "number": 93,
+      "path": "/home/you/notes/projects/acme/rocket/Issue-93/triage.md" },
+    { "label": "rust-review-74b430d", "number": 114,
       "path": "/home/you/notes/projects/acme/rocket/PR-114/rust-review-74b430d.md" } ] } }
 ```
 
 | Field | Meaning |
 |---|---|
-| `title` | The reader's title. |
+| `title` | Not shown: the page's header names the item. Kept for older plugins. |
 | `tabs` | Up to 50 files, each with a `label` for its tab and an absolute `path`. |
-| `open` | The place of the tab it opens on, from 0. The default is the first. |
+| `tabs[].number` | The pull request or issue the file is kept for, which matters on a unit's page: each part's files follow its conversation. A file without one goes to the item the key acted on, or the part in focus. A file for an item that is not on the page is left out. |
+| `open` | Not used: the page opens on its conversation, or for a key on the first file. |
+
+Each plugin's files follow the item's conversation in the order the plugins load, and each
+plugin's in the order it gives them. The files a plugin gives when a page is open stay until
+the page is opened again.
+
+The details beside the page mark a plugin's row whose `text` is the `label` of one of the
+plugin's tabs for that item while that tab is open, and a click on the row opens the tab.
+Under such rows, a last row says so. Use the file's name for both, as notes-dir does.
 
 gh-tui reads a file when its tab first shows, and again when its modified time or size
-changes, keeping its place. A path ending in `.md` is rendered as Markdown, as the preview
-renders it, with a picture it links to by a path read from beside the file. Any other text
-shows as a code block coloured by its extension, or by its name when it has none, as a
+changes, keeping its place. A path ending in `.md` is rendered as Markdown, as the
+conversation is, with a picture it links to by a path read from beside the file. Any other
+text shows as a code block coloured by its extension, or by its name when it has none, as a
 `Makefile`. A file over 256 KB is shown without colours, and one over 1 MB shows its first
 1 MB and says where it was cut. A file is text when its first 8 KB has no NUL byte and reads
 as UTF-8. A file that is not text, or cannot be read, says so in its tab.
 
-| Key | Action |
-|---|---|
-| `Tab` `Shift+Tab` | The next file, or the one before, round the ends |
-| `1` to `9` | That file |
-| `j` `k` `Space` `PgUp` `PgDn` `g` `G` | Scroll. Each file keeps its place while the reader is open |
-| `t` | Light or dark |
-| `e` | Edit the file in `$VISUAL` or `$EDITOR`. gh-tui hands the terminal to the editor, and reads the file again when it exits |
-| `n` | Write a note on the item the key acted on |
-| `y` | Copy the file's path |
-| `o` | Open the file with the system's opener |
-| `Esc` `q` | Close the reader, as the plugin's own keys do |
-
-When the tabs do not all fit, the tab row slides to keep the open one on screen and counts
-the ones cut off at each end. A reader does not open while a note or a pick is open, and the
-key bar says so.
+On a file's tab, `e` edits it in `$VISUAL` or `$EDITOR` (gh-tui hands the terminal to the
+editor, and reads the file again when it exits), `y` copies its path, and `o` opens it with
+the system's opener, unless the file could run as a program: a `.desktop` file or one
+marked executable. The page's other keys are in the README. A file does not join a page
+while a note or a pick is open, and the key bar says so.
 
 ## Data from outside gh-tui
 

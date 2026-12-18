@@ -79,8 +79,8 @@ the tab of a pull request that closes it.
 
 ## Preview the tab's item in a popup
 
-Add a key to herdr's config, and in a tab named `#123` or `#123 parser` it shows #123 in
-gh-tui's preview, in a popup over the tab:
+Add a key to herdr's config, and in a tab named `#123` or `#123 parser` it shows #123's
+page in gh-tui, in a popup over the tab:
 
 ```toml
 [[keys.command]]
@@ -95,10 +95,12 @@ height = "90%"
 - It reads the item from the repository of the folder the tab's pane is in, the one its
   `origin` remote points at, as `gh-tui` run there would. The item can be open, closed or
   merged. A closed or merged one says how it ended where the status goes.
-- The keys are the preview's: `j`, `k`, `Space`, `g` and `G` scroll, `t` switches light
-  and dark, `z` unfolds, `o` opens it on GitHub and `y` copies its link. `q` or `Esc`
-  closes the popup.
-- It writes nothing: it takes no note and does not mark the item read.
+- The page shows the item's conversation and its details, worked out from the item alone.
+  It loads no plugins, so it has no notes.
+- The keys are the page's: `j`, `k`, `Space`, `g` and `G` scroll, `Enter` hides or shows the
+  details, `J` and `K` scroll them, `t` switches light and dark, `z` unfolds, `o` opens it on
+  GitHub and `y` copies its link. `q` or `Esc` closes the popup.
+- It writes nothing: it takes no note, sets no value and does not mark the item read.
 - When it has nothing to show, it says why and waits for a key: the tab is not named after
   an item, the pane's folder is gone, herdr did not answer, or gh-tui failed, as it does
   outside a checkout or for a number that names nothing.

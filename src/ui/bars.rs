@@ -580,10 +580,8 @@ impl App {
                 vec![("ctrl+s", "save", None), ("esc", "drop", None)],
                 Vec::new(),
             )
-        } else if let Some(hints) = self.preview_hints() {
-            (hints, Vec::new())
-        } else if let Some(hints) = self.reader_hints() {
-            (hints, Vec::new())
+        } else if let Some(hints) = self.page_hints() {
+            hints
         } else {
             let enter = (
                 "enter",
@@ -593,7 +591,7 @@ impl App {
             let mut hints: Vec<Hint> = vec![
                 ("j/k", "move", None),
                 enter,
-                ("p", "preview", Some(Action::Preview)),
+                ("p", "page", Some(Action::Preview)),
                 ("n", "note", Some(Action::Note)),
                 ("e", "edit", Some(Action::Edit)),
                 ("a", "assign", Some(Action::Assign)),
@@ -720,6 +718,9 @@ impl App {
 
 impl App {
     fn help_keys(&self) -> Vec<(String, String)> {
+        if self.page.is_some() {
+            return self.page_help_keys();
+        }
         let tab = self.here();
         let things = match (tab.prs, tab.issues) {
             _ if tab.units => "units",
@@ -786,7 +787,7 @@ impl App {
         if tab.units {
             keys.push(("[ ]".into(), "Focus the previous or next part".into()));
         }
-        keys.push(("p".into(), format!("Preview {one}, rendered")));
+        keys.push(("p".into(), format!("The page of {one}")));
         for (k, h) in [
             ("o", "Open in the browser"),
             ("y", "Copy the link"),

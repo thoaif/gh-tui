@@ -8,7 +8,8 @@
 #
 # gh-tui runs it with an action, and the items as JSON on stdin:
 #   show  mark each item whose folder has files, and list them in its details
-#   open  the N key: the text files of the item, or of every part of a unit, in tabs
+#   open  the N key, and the item's page: the text files of the item, or of every part
+#         of a unit, each with the number of the item it is kept for
 #
 # It reads the files on disk and never uses the network. It needs bash, jq, and GNU find
 # or bfs.
@@ -142,9 +143,8 @@ show() {
 }
 
 open_notes() {
-  local kind number dir focus several looked=()
+  local kind number dir focus looked=()
   focus=$(jq -r '.focus // empty' <<<"$input")
-  several=$(jq '((.issues // []) + .prs) | length > 1' <<<"$input")
   : >"$scratch/found"
   # The issues first, then the pull requests, as a unit lists its parts.
   while IFS=$'\t' read -r kind number dir; do
@@ -155,11 +155,10 @@ open_notes() {
     files "$dir" | jq -c --arg number "$number" --arg dir "$(pretty "$dir")" \
       '{number: $number, dir: $dir, files: map(select(.text))}' >>"$scratch/found"
   done < <(items issue issues; items pr prs)
-  jq -s --arg focus "$focus" --argjson several "$several" \
+  jq -s --arg focus "$focus" \
     --arg looked "$(printf '%s\n' "${looked[@]}")" "$AGO"'
     [.[] | .number as $number | .files[]
-     | {number: $number, label: ((if $several then "#\($number) " else "" end) + name_of),
-        path}] as $tabs
+     | {number: $number, label: name_of, path}] as $tabs
     | if ($tabs | length) == 0 then
         {tone: "info", message: (
           if length == 0 then "No notes folder: looked in \($looked | rtrimstr("\n") | split("\n") | join(" and "))"
@@ -169,7 +168,7 @@ open_notes() {
          | map("#\(.)") | join(" and ")) as $numbers
         | {reader: {
             title: "Notes on \($numbers)",
-            tabs: [$tabs[:50][] | {label, path}],
+            tabs: [$tabs[:50][] | {label, path, number: (.number | tonumber)}],
             open: ([$tabs[:50] | to_entries[] | select(.value.number == $focus) | .key]
                    | first // 0)}}
         + (if ($tabs | length) > 50

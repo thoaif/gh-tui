@@ -1,5 +1,5 @@
-//! The preview of an issue or a pull request: its text and its conversation, rendered as
-//! GitHub shows them, with pictures and Mermaid diagrams, in a popup over everything. It
+//! The conversation of an issue or a pull request, the first tab of its page: its text and
+//! its comments, rendered as GitHub shows them, with pictures and Mermaid diagrams. The page
 //! opens in the config's `preview_theme`, and `t` switches between Mocha and Latte for the
 //! session.
 //!
@@ -8,7 +8,7 @@
 //! threads and what bots wrote fold to one line each, and `z` unfolds them. A note on the
 //! pull request sits where its basis puts it in the timeline.
 //!
-//! The text is read when the preview opens. Pictures are fetched and diagrams drawn in the
+//! The text is read when the page opens. Pictures are fetched and diagrams drawn in the
 //! background, and each is kept for the session. A fetched picture is also kept in
 //! `~/.cache/gh-tui/pictures`, so it is fetched once.
 
@@ -22,20 +22,15 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Margin, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear};
 use ratatui_gfm::{DynamicImage, Item, Options, Page, Picker, ProtocolType, Source};
 
-use super::bars::Hint;
-use super::reader::Reader;
 use super::tab::Id;
 use super::text::{fit, truncate, wrap};
 use super::theme::{self, Palette};
-use super::{Action, App, Hit, ItemKind, ago, day};
-use crate::config::Theme;
+use super::{App, ItemKind, ago, day};
 use crate::github::{self, PictureLink};
 use crate::model::{
     Checks, Commit, Conversation, Found, FoundItem, IssueComment, ReviewPost, ReviewState,
@@ -45,8 +40,6 @@ use crate::records::{Record, basis};
 use crate::rules::{self, IssueRow, Row};
 use crate::units;
 
-/// The widest the popup gets. Below that it takes the whole width.
-const WIDEST: u16 = 108;
 /// A picture larger than this is not fetched.
 const MOST_BYTES: u64 = 20 << 20;
 /// How long a picture may take to come.
@@ -72,24 +65,47 @@ pub(super) fn panic_is_guarded() -> bool {
     GUARDED.with(Cell::get)
 }
 
-/// An open preview.
+/// The conversation of one item of a page.
 pub(super) struct Preview {
     subject: Subject,
-    /// Open in the TUI, which lists only open items. A preview of one item read by its
+    /// Open in the TUI, which lists only open items. A page of one item read by its
     /// number can be of one that is closed or merged.
     state: State,
-    /// Latte instead of Mocha.
-    light: bool,
     /// Resolved threads and what bots wrote are shown in full.
-    unfolded: bool,
+    pub(super) unfolded: bool,
     /// The first row shown.
-    top: usize,
+    pub(super) top: usize,
     page: Option<Built>,
-    /// How many rows the last frame showed, for paging.
-    rows: usize,
 }
 
 impl Preview {
+    /// Its page, when it is made, with the keys of its pictures.
+    pub(super) fn page(&mut self) -> Option<(&mut Page, &[String])> {
+        let built = self.page.as_mut()?;
+        Some((&mut built.page, built.keys.as_slice()))
+    }
+
+    /// The keys of the pictures of its page.
+    pub(super) fn picture_keys(&self) -> &[String] {
+        self.page
+            .as_ref()
+            .map_or(&[], |built| built.keys.as_slice())
+    }
+
+    /// True while its text is being read.
+    pub(super) fn reading(&self) -> bool {
+        self.subject.read().is_none()
+    }
+
+    pub(super) fn is_pull(&self) -> bool {
+        self.subject.is_pull()
+    }
+
+    /// How the item ended, as GitHub names and colours it: `None` while it is open.
+    pub(super) fn ended(&self) -> Option<(&'static str, &'static str)> {
+        how_it_ended(self.state, self.subject.is_pull())
+    }
+
     pub(super) fn number(&self) -> u64 {
         self.subject.number()
     }
@@ -106,6 +122,14 @@ impl Preview {
         match &self.subject {
             Subject::Issue { row, .. } => &row.issue.url,
             Subject::Pull { row, .. } => &row.pr.url,
+        }
+    }
+
+    /// The item's title.
+    pub(super) fn title(&self) -> &str {
+        match &self.subject {
+            Subject::Issue { row, .. } => &row.issue.title,
+            Subject::Pull { row, .. } => &row.pr.title,
         }
     }
 }
@@ -216,44 +240,31 @@ impl Pictures {
 }
 
 impl App {
-    /// Opens the preview of the selected issue or pull request and starts reading its
-    /// text.
-    pub(super) fn open_preview(&mut self) {
-        let Some(selected) = self.target() else {
-            return;
+    /// The conversation of item `id`, as the list has it, with its text being read.
+    pub(super) fn talk_of(&mut self, id: Id) -> Option<Preview> {
+        let subject = match id.kind {
+            ItemKind::Issue => Subject::Issue {
+                row: Box::new(self.issue_row(id.number)?.clone()),
+                thread: None,
+            },
+            ItemKind::Pr => Subject::Pull {
+                row: Box::new(self.row(id.number)?.clone()),
+                conversation: None,
+            },
+            ItemKind::Unit => return None,
         };
-        let subject = match selected.kind {
-            ItemKind::Issue => {
-                let Some(row) = self.selected_issue_row().cloned() else {
-                    return;
-                };
-                Subject::Issue {
-                    row: Box::new(row),
-                    thread: None,
-                }
-            }
-            _ => {
-                let Some(row) = self.selected_row().cloned() else {
-                    return;
-                };
-                Subject::Pull {
-                    row: Box::new(row),
-                    conversation: None,
-                }
-            }
-        };
-        self.show_preview(subject, State::Open);
+        Some(self.talk(subject, State::Open))
     }
 
-    /// Opens the preview of `found` alone, without the list: for `gh-tui preview`. The item
+    /// Opens the page of `found` alone, without the list: for `gh-tui preview`. The item
     /// is drawn as the list would draw it, with its status worked out from it alone, or how
-    /// it ended when it is not open. Closing the preview ends the app, and nothing it does
+    /// it ended when it is not open. Closing the page ends the app, and nothing it does
     /// writes the records file.
     pub fn preview_alone(&mut self, found: Found) {
         self.alone = true;
         self.read_on_open = false;
         self.viewer.clone_from(&found.viewer);
-        let subject = match found.item {
+        let (subject, id) = match found.item {
             FoundItem::Pr(pr) => {
                 let snapshot = Snapshot {
                     repo: self.repo.clone(),
@@ -265,21 +276,32 @@ impl App {
                 // As the list's rows are made, which keeps drafts and every base.
                 let row = units::rows(&snapshot, &self.rules).into_iter().next();
                 let row = row.expect("units::rows keeps every pull request");
-                Subject::Pull {
+                let id = Id::pr(row.pr.number);
+                // The details read the item from the list.
+                self.rows = vec![row.clone()];
+                let subject = Subject::Pull {
                     row: Box::new(row),
                     conversation: None,
-                }
+                };
+                (subject, id)
             }
-            FoundItem::Issue(issue) => Subject::Issue {
-                row: Box::new(rules::issue_row(&issue, self.now(), self.quiet_days)),
-                thread: None,
-            },
+            FoundItem::Issue(issue) => {
+                let row = rules::issue_row(&issue, self.now(), self.quiet_days);
+                let id = Id::issue(row.issue.number);
+                self.issue_rows = vec![row.clone()];
+                let subject = Subject::Issue {
+                    row: Box::new(row),
+                    thread: None,
+                };
+                (subject, id)
+            }
         };
-        self.show_preview(subject, found.state);
+        let talk = self.talk(subject, found.state);
+        self.show_page(id, vec![talk], None);
     }
 
-    /// Shows the preview of `subject` and starts reading its text.
-    fn show_preview(&mut self, mut subject: Subject, state: State) {
+    /// The conversation of `subject`, with its text being read.
+    fn talk(&mut self, mut subject: Subject, state: State) -> Preview {
         // Outside a terminal, as in a headless render, nothing is read in the background;
         // the text comes through `show_thread` or `show_conversation`.
         let headless = !self.live;
@@ -294,15 +316,6 @@ impl App {
             _ => {}
         }
         let (number, pull) = (subject.number(), subject.is_pull());
-        self.preview = Some(Preview {
-            subject,
-            state,
-            light: self.preview_light,
-            unfolded: false,
-            top: 0,
-            page: None,
-            rows: 0,
-        });
         if !headless {
             let send = self.pictures.send.clone();
             let repo = self.repo.clone();
@@ -319,10 +332,17 @@ impl App {
                 let _ = send.send(loaded);
             });
         }
+        Preview {
+            subject,
+            state,
+            unfolded: false,
+            top: 0,
+            page: None,
+        }
     }
 
     /// Gives issue `number` the text `thread`, as if it had been read: for a headless
-    /// render, whose previews read nothing themselves.
+    /// render, whose pages read nothing themselves.
     pub fn show_thread(&mut self, number: u64, thread: Thread) {
         self.pictures.given.insert(number, thread.clone());
         self.thread_read(number, Ok(thread));
@@ -343,29 +363,35 @@ impl App {
         self.pictures.picker = Some(picker);
     }
 
-    /// Gives the preview the picture the Markdown linked as `written`, as if it had been
+    /// Gives the page the picture the Markdown linked as `written`, as if it had been
     /// fetched. For a headless render.
     pub fn show_picture(&mut self, written: &str, image: DynamicImage) {
         self.picture_got(image_key(written), Ok(image));
     }
 
+    fn talks_mut(&mut self) -> impl Iterator<Item = &mut Preview> {
+        self.page.iter_mut().flat_map(|page| page.talks.iter_mut())
+    }
+
     fn thread_read(&mut self, number: u64, read: Result<Thread, String>) {
-        if let Some(preview) = &mut self.preview
-            && let Subject::Issue { row, thread } = &mut preview.subject
-            && row.issue.number == number
-        {
-            *thread = Some(read);
-            preview.page = None;
+        for talk in self.talks_mut() {
+            if let Subject::Issue { row, thread } = &mut talk.subject
+                && row.issue.number == number
+            {
+                *thread = Some(read.clone());
+                talk.page = None;
+            }
         }
     }
 
     fn conversation_read(&mut self, number: u64, read: Result<Conversation, String>) {
-        if let Some(preview) = &mut self.preview
-            && let Subject::Pull { row, conversation } = &mut preview.subject
-            && row.pr.number == number
-        {
-            *conversation = Some(read);
-            preview.page = None;
+        for talk in self.talks_mut() {
+            if let Subject::Pull { row, conversation } = &mut talk.subject
+                && row.pr.number == number
+            {
+                *conversation = Some(read.clone());
+                talk.page = None;
+            }
         }
     }
 
@@ -375,24 +401,21 @@ impl App {
             Err(why) => Got::Failed(why),
         };
         let picker = self.picker();
-        let preview = self.preview.as_mut().and_then(|p| p.page.as_mut());
-        let pages = preview
-            .map(|built| (&mut built.page, built.keys.as_slice()))
-            .into_iter()
-            .chain(self.reader.as_mut().into_iter().flat_map(Reader::pages));
-        for (page, keys) in pages {
-            for (index, _) in keys.iter().enumerate().filter(|(_, k)| **k == key) {
-                match &got {
-                    Got::Image(image) => page.show_image(index, image.clone(), &picker),
-                    Got::Failed(why) => page.show_failure(index, why),
-                    Got::Loading => {}
+        if let Some(page) = &mut self.page {
+            for (page, keys) in page.pages() {
+                for (index, _) in keys.iter().enumerate().filter(|(_, k)| **k == key) {
+                    match &got {
+                        Got::Image(image) => page.show_image(index, image.clone(), &picker),
+                        Got::Failed(why) => page.show_failure(index, why),
+                        Got::Loading => {}
+                    }
                 }
             }
         }
         self.pictures.got.insert(key, got);
     }
 
-    /// Takes what the preview's background work has sent.
+    /// Takes what the page's background work has sent.
     pub(super) fn take_preview_events(&mut self) {
         let loaded: Vec<Loaded> = self.pictures.receive.try_iter().collect();
         for loaded in loaded {
@@ -404,20 +427,6 @@ impl App {
         }
     }
 
-    /// True while the open preview waits for its text or a picture.
-    pub(super) fn preview_busy(&self) -> bool {
-        let Some(preview) = &self.preview else {
-            return false;
-        };
-        preview.subject.read().is_none()
-            || preview.page.as_ref().is_some_and(|built| {
-                built
-                    .keys
-                    .iter()
-                    .any(|key| matches!(self.pictures.got.get(key), Some(Got::Loading)))
-            })
-    }
-
     pub(super) fn picker(&self) -> Picker {
         self.pictures
             .picker
@@ -425,155 +434,23 @@ impl App {
             .unwrap_or_else(Picker::halfblocks)
     }
 
-    /// Takes a key while the preview is open.
-    pub(super) fn preview_key(&mut self, key: KeyEvent) {
-        let Some(preview) = &mut self.preview else {
-            return;
-        };
-        let page = preview.rows.saturating_sub(1).max(1) as isize;
-        // Alone, the preview writes nothing: no note, no read mark.
-        let alone = self.alone;
-        match key.code {
-            KeyCode::Char('n' | 'u') if alone => {}
-            KeyCode::Char('j') | KeyCode::Down => self.scroll_preview(1),
-            KeyCode::Char('k') | KeyCode::Up => self.scroll_preview(-1),
-            KeyCode::Char(' ') | KeyCode::PageDown => self.scroll_preview(page),
-            KeyCode::PageUp => self.scroll_preview(-page),
-            KeyCode::Char('g') | KeyCode::Home => preview.top = 0,
-            KeyCode::Char('G') | KeyCode::End => preview.top = usize::MAX,
-            KeyCode::Char('t') => self.act(Action::PreviewTheme),
-            KeyCode::Char('z') => self.act(Action::Unfold),
-            KeyCode::Char('n') => self.act(Action::Note),
-            KeyCode::Char('u') => self.act(Action::ToggleRead),
-            KeyCode::Char('o') => self.act(Action::Open),
-            KeyCode::Char('y') => self.act(Action::Copy),
-            KeyCode::Esc | KeyCode::Char('p' | 'q') => self.act(Action::ClosePreview),
-            _ => {}
-        }
-    }
-
-    pub(super) fn scroll_preview(&mut self, by: isize) {
-        if let Some(preview) = &mut self.preview {
-            preview.top = preview.top.saturating_add_signed(by);
-        }
-    }
-
-    pub(super) fn toggle_preview_theme(&mut self) {
-        if let Some(preview) = &mut self.preview {
-            preview.light = !preview.light;
-            self.preview_light = preview.light;
-        }
-    }
-
-    /// Unfolds a pull request's resolved threads and what bots wrote, or folds them again.
-    pub(super) fn toggle_unfolded(&mut self) {
-        if let Some(preview) = &mut self.preview
-            && preview.subject.is_pull()
-        {
-            preview.unfolded = !preview.unfolded;
-        }
-    }
-
-    /// The keys the key bar lists while the preview is open.
-    pub(super) fn preview_hints(&self) -> Option<Vec<Hint<'static>>> {
-        let preview = self.preview.as_ref()?;
-        let other = if preview.light { "dark" } else { "light" };
-        let fold = if preview.unfolded { "fold" } else { "unfold" };
-        let unfold = preview
-            .subject
-            .is_pull()
-            .then_some(("z", fold, Some(Action::Unfold)));
-        let note = (!self.alone).then_some(("n", "note", Some(Action::Note)));
-        Some(
-            [("j/k", "scroll", None), ("space", "page", None)]
-                .into_iter()
-                .chain(unfold)
-                .chain([("t", other, Some(Action::PreviewTheme))])
-                .chain(note)
-                .chain([
-                    ("o", "open", Some(Action::Open)),
-                    ("y", "copy link", Some(Action::Copy)),
-                    ("esc", "close", Some(Action::ClosePreview)),
-                ])
-                .collect(),
-        )
-    }
-
-    /// Draws the preview alone over `area`, with the repository above it and its keys
-    /// below: `gh-tui preview`. Once it closes the app ends, and the frame stays empty.
-    pub(super) fn render_alone(&mut self, frame: &mut Frame, area: Rect) {
-        if self.preview.is_none() {
-            return;
-        }
-        let top = Rect {
-            height: 1.min(area.height),
-            ..area
-        };
-        let repo = Line::styled(format!(" {}", self.repo), self.palette.overlay1);
-        frame.render_widget(repo, top);
-        self.render_preview(frame, area);
-        // After the preview, so that a click on a key acts rather than closing the preview
-        // as a click beside it does.
-        let keys = Rect {
-            y: area.bottom().saturating_sub(1),
-            height: 1.min(area.height),
-            ..area
-        };
-        self.key_bar(frame, keys);
-    }
-
-    /// Draws the open preview over `area`.
-    pub(super) fn render_preview(&mut self, frame: &mut Frame, area: Rect) {
-        let Some(light) = self.preview.as_ref().map(|p| p.light) else {
-            return;
-        };
-        let flavour = if light { Theme::Light } else { Theme::Dark };
-        let p = Palette::new(flavour, self.truecolor);
-        let width = if area.width >= WIDEST + 4 {
-            WIDEST
-        } else {
-            area.width
-        };
-        // From below the title bar to above the key bar.
-        let at = Rect {
-            x: area.x + (area.width - width) / 2,
-            y: area.y + 1.min(area.height),
-            width,
-            height: area.height.saturating_sub(2),
-        };
-        // A click beside the popup closes it.
-        self.hit(area, Hit::Act(Action::ClosePreview));
-        self.hit(at, Hit::Nothing);
-        frame.render_widget(Clear, at);
-        let (number, what) = self.preview.as_ref().map_or((0, "Issue"), |preview| {
-            let what = if preview.subject.is_pull() {
-                "Pull request"
-            } else {
-                "Issue"
-            };
-            (preview.subject.number(), what)
-        });
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(p.lavender))
-            .title(Line::styled(
-                format!(" {what} #{number} "),
-                Style::new().fg(p.text).bold(),
-            ))
-            .title_top(Line::styled(" esc ", p.overlay1).right_aligned())
-            .style(Style::new().bg(p.base).fg(p.text));
-        let inner = block.inner(at).inner(Margin::new(1, 0));
-        frame.render_widget(block, at);
-        if inner.width < 4 || inner.height < 1 {
-            return;
-        }
-        self.build_page(inner.width);
+    /// Draws conversation `part` of the page in `area`, or that its text is being read or
+    /// could not be. Gives its place and the last place it can scroll to.
+    pub(super) fn render_talk(
+        &mut self,
+        frame: &mut Frame,
+        part: usize,
+        area: Rect,
+        p: &Palette,
+        light: bool,
+    ) -> (usize, usize) {
+        self.build_talk(part, area.width, light);
         let spinner = super::spinner(self.started);
-        let Some(preview) = &mut self.preview else {
-            return;
+        let Some(talk) = self.page.as_mut().map(|page| &mut page.talks[part]) else {
+            return (0, 0);
         };
-        preview.rows = inner.height as usize;
-        let message = match preview.subject.read() {
+        let number = talk.number();
+        let message = match talk.subject.read() {
             None => Some(Line::styled(
                 format!("{spinner} Reading #{number} from GitHub…"),
                 p.overlay1,
@@ -586,64 +463,60 @@ impl App {
         };
         if let Some(message) = message {
             let middle = Rect {
-                y: inner.y + inner.height / 2,
+                y: area.y + area.height / 2,
                 height: 1,
-                ..inner
+                ..area
             };
             frame.render_widget(message.centered(), middle);
-            return;
+            return (0, 0);
         }
-        let Some(built) = &preview.page else {
-            return;
+        let Some(built) = &talk.page else {
+            return (0, 0);
         };
-        let most = built.page.height().saturating_sub(inner.height as usize);
-        preview.top = preview.top.min(most);
-        built.page.render(inner, frame.buffer_mut(), preview.top);
-        let marker = |text: &'static str| Line::styled(text, p.overlay1);
-        if preview.top > 0 {
-            let up = Rect::new(at.x + 2, at.bottom() - 1, 8.min(at.width), 1).intersection(at);
-            frame.render_widget(marker(" ↑ PgUp "), up);
-        }
-        if preview.top < most && at.width >= 24 {
-            let down = Rect::new(at.right() - 12, at.bottom() - 1, 8, 1).intersection(at);
-            frame.render_widget(marker(" ↓ PgDn "), down);
-        }
+        let most = built.page.height().saturating_sub(area.height as usize);
+        talk.top = talk.top.min(most);
+        built.page.render(area, frame.buffer_mut(), talk.top);
+        (talk.top, most)
     }
 
-    /// Makes the page for `width` and the flavour in use, unless it is made already, and
-    /// starts getting the pictures that are not got yet.
-    fn build_page(&mut self, width: u16) {
+    /// Makes conversation `part`'s page for `width` and the flavour in use, unless it is
+    /// made already, and starts getting the pictures that are not got yet.
+    fn build_talk(&mut self, part: usize, width: u16, light: bool) {
         let now = self.now();
-        let Some(preview) = &self.preview else {
+        let Some(talk) = self.page.as_ref().map(|page| &page.talks[part]) else {
             return;
         };
-        if preview.subject.read() != Some(Ok(())) {
+        if talk.subject.read() != Some(Ok(())) {
             return;
         }
         // A pull request's page shows its note, which can change while it is open.
-        let note = match &preview.subject {
+        let note = match &talk.subject {
             Subject::Pull { row, .. } => self.records.records.get(&row.pr.number).cloned(),
             Subject::Issue { .. } => None,
         };
         // So can its status, when the rules read the records file. An item that is not
         // open shows how it ended instead.
-        let item = match &preview.subject {
+        let item = match &talk.subject {
             Subject::Pull { row, .. } => crate::fields::Item::Pr(row),
             Subject::Issue { row, .. } => crate::fields::Item::Issue(row),
         };
-        let ended = how_it_ended(preview.state, preview.subject.is_pull());
+        let ended = how_it_ended(talk.state, talk.subject.is_pull());
         let status = self.status_id(item).filter(|_| ended.is_none());
-        if preview.page.as_ref().is_some_and(|built| {
+        if talk.page.as_ref().is_some_and(|built| {
             built.width == width
-                && built.light == preview.light
-                && built.unfolded == preview.unfolded
+                && built.light == light
+                && built.unfolded == talk.unfolded
                 && built.note == note
                 && built.status.as_deref() == status
         }) {
             return;
         }
-        let (light, unfolded) = (preview.light, preview.unfolded);
-        let flavour = if light { Theme::Light } else { Theme::Dark };
+        let unfolded = talk.unfolded;
+        let flavour = if light {
+            crate::config::Theme::Light
+        } else {
+            crate::config::Theme::Dark
+        };
         let p = Palette::new(flavour, self.truecolor);
         let gfm = gfm_theme(&p, !light, self.truecolor);
         let picker = self.picker();
@@ -670,21 +543,21 @@ impl App {
         };
         let status = status.map(str::to_owned);
         let mut jobs = Vec::new();
-        let items = match &preview.subject {
+        let items = match &talk.subject {
             Subject::Issue {
                 row,
                 thread: Some(Ok(thread)),
             } => issue_items(&pen, row, thread, &mut jobs),
             Subject::Pull {
                 row,
-                conversation: Some(Ok(talk)),
-            } => self.pull_items(&pen, row, talk, unfolded, &mut jobs),
+                conversation: Some(Ok(conversation)),
+            } => self.pull_items(&pen, row, conversation, unfolded, &mut jobs),
             _ => return,
         };
         let mut page = Page::new(items, width, &gfm);
         let keys = self.get_pictures(&mut page, jobs, width, &gfm);
-        if let Some(preview) = &mut self.preview {
-            preview.page = Some(Built {
+        if let Some(talk) = self.page.as_mut().map(|page| &mut page.talks[part]) {
+            talk.page = Some(Built {
                 width,
                 light,
                 unfolded,
@@ -1009,14 +882,11 @@ fn folded(pen: &Pen, by: &IssueComment, doing: Option<&str>, hint: &str) -> Item
     Item::Line(Line::from(fit(line, pen.width())))
 }
 
-/// The lines above a pull request's description: its title; who opened it, its branches
-/// and its size; its status, checks and the issues it closes.
+/// The lines above a pull request's description: who opened it, its branches and its size;
+/// its status, checks and the issues it closes. The page's header has its title.
 fn pull_header(pen: &Pen, row: &Row, talk: &Conversation, closes: &[u64]) -> Vec<Item> {
     let (p, width, pr) = (&pen.p, pen.width(), &row.pr);
-    let mut lines: Vec<Line<'static>> = wrap(&pr.title, width)
-        .into_iter()
-        .map(|line| Line::styled(line, Style::new().fg(p.text).bold()))
-        .collect();
+    let mut lines: Vec<Line<'static>> = Vec::new();
     let head = if pr.is_fork {
         format!("{}:{}", pr.author, pr.head)
     } else {
@@ -1405,14 +1275,12 @@ fn plain(line: &str) -> String {
         .to_owned()
 }
 
-/// The lines above the issue's text: its title, who opened it, its status and its fix.
+/// The lines above the issue's text: who opened it, its status and its fix. The page's
+/// header has its title.
 fn header(row: &IssueRow, pen: &Pen) -> Vec<Item> {
     let (width, p, now, viewer) = (pen.width(), &pen.p, pen.now, pen.viewer);
     let issue = &row.issue;
-    let mut lines: Vec<Line<'static>> = wrap(&issue.title, width)
-        .into_iter()
-        .map(|line| Line::styled(line, Style::new().fg(p.text).bold()))
-        .collect();
+    let mut lines: Vec<Line<'static>> = Vec::new();
     let comments = match issue.comment_count {
         0 => "no comments".to_owned(),
         1 => "1 comment".to_owned(),
@@ -1675,6 +1543,28 @@ pub(super) fn gfm_theme(p: &Palette, dark: bool, truecolor: bool) -> ratatui_gfm
         } else {
             theme::nearest
         },
+    }
+}
+
+#[cfg(test)]
+impl Preview {
+    /// The conversation of an issue numbered `number`, not read yet.
+    pub(super) fn for_test(number: u64, state: State) -> Self {
+        let now = "2026-12-08T09:00:00Z".parse().unwrap();
+        let pages = include_str!("../../tests/fixtures/issues.json");
+        let issues = github::parse_issues("acme/rocket", pages, now).unwrap();
+        let mut row = rules::issue_row(&issues.issues[0], now, 30);
+        row.issue.number = number;
+        Self {
+            subject: Subject::Issue {
+                row: Box::new(row),
+                thread: None,
+            },
+            state,
+            unfolded: false,
+            top: 0,
+            page: None,
+        }
     }
 }
 

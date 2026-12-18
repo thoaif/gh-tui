@@ -11,6 +11,7 @@ mod editor;
 mod hand;
 mod issues;
 mod list;
+mod page;
 mod picker;
 mod preview;
 mod reader;
@@ -23,6 +24,7 @@ mod theme;
 mod unit;
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -73,12 +75,12 @@ pub fn run(repo: String, config: &Config, config_path: Option<PathBuf>) -> Resul
     in_terminal(&mut app, App::start)
 }
 
-/// Shows `found` in the preview, alone, in the controlling terminal until the user closes
-/// it: `gh-tui preview`. No plugins are loaded, and the records file is only read.
+/// Shows `found` on its page, alone, in the controlling terminal until the user closes it:
+/// `gh-tui preview`. No plugins are loaded, and the records file is only read.
 pub fn run_preview(repo: String, config: &Config, found: Found) -> Result<()> {
     let records_path = records::path(&repo)?;
     let mut app = App::new(repo, config, records_path)?;
-    // Before the preview opens, so that its text is read in the background while the
+    // Before the page opens, so that its text is read in the background while the
     // terminal is asked how it shows pictures.
     app.live = true;
     app.preview_alone(found);
@@ -106,7 +108,7 @@ fn setup_input() -> bool {
     enable_input(enhanced);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // The preview catches a panic in what it renders and shows it as an error.
+        // The page catches a panic in what it renders and shows it as an error.
         if preview::panic_is_guarded() {
             return;
         }
@@ -170,22 +172,29 @@ enum Action {
     /// The next label of the issues, most used first.
     Label,
     Search,
+    /// Opens the item in the browser, or on the page, the open file.
     Open,
+    /// Copies the item's link, or on the page, the open file's path.
     Copy,
     Refresh,
     Note,
     /// Asks whether to assign the viewer to the selected pull request or issue.
     Assign,
-    /// Opens the selected pull request or issue, rendered.
+    /// Opens the page of the selected pull request, issue or unit.
     Preview,
-    /// Switches the preview, or the reader, between Mocha and Latte.
+    /// Switches the page between Mocha and Latte.
     PreviewTheme,
     /// Unfolds a pull request's resolved threads and what bots wrote, or folds them.
     Unfold,
-    ClosePreview,
-    /// Shows a file of the reader, by its place.
-    ReadTab(usize),
-    CloseReader,
+    ClosePage,
+    /// Shows a tab of the page.
+    PageTab(page::Open),
+    /// The next or the previous tab of the page.
+    PageStep(isize),
+    /// The conversation of the next or the previous part of the page.
+    PagePart(isize),
+    /// Shows or hides the details on the page.
+    PageDetails,
     /// Goes from an issue to the pull request that will close it.
     GoToFix,
     /// Goes from a pull request to the issue it will close.
@@ -211,6 +220,8 @@ struct Installed {
     shown_at: Option<Instant>,
     /// Why its last `show` failed, so that a failure that repeats is reported once.
     failing: Option<String>,
+    /// Its `preview` failed once, which is reported once a session.
+    preview_failed: bool,
 }
 
 /// What a click on one part of the screen does.
@@ -265,11 +276,11 @@ pub struct App {
     records_path: PathBuf,
     /// Started by `run`, so an `App` drawn without a terminal has none.
     worker: Option<Worker>,
-    /// Runs in a terminal, so the preview reads its text and pictures in the background
-    /// and the reader hands the terminal to the editor. Without it, as in a headless
-    /// render, nothing is read and the editor runs at once.
+    /// Runs in a terminal, so the page reads its text and pictures in the background and
+    /// hands the terminal to the editor. Without it, as in a headless render, nothing is
+    /// read and the editor runs at once.
     live: bool,
-    /// Shows one item's preview and nothing else, writes nothing, and ends when the preview
+    /// Shows one item's page and nothing else, writes nothing, and ends when the page
     /// closes: `gh-tui preview`.
     alone: bool,
     plugins: Vec<Installed>,
@@ -325,19 +336,23 @@ pub struct App {
     /// An assignment waiting for a yes.
     confirm: Option<Confirm>,
     rule: Option<rule::MakeRule>,
-    /// The preview of a pull request or an issue.
-    preview: Option<preview::Preview>,
-    /// The preview shows Latte, for the rest of the session.
+    /// The page of a pull request, an issue or a unit, in place of the list.
+    page: Option<page::Page>,
+    /// The page shows Latte, for the rest of the session.
     preview_light: bool,
-    /// Files a plugin asked to show, in tabs.
-    reader: Option<reader::Reader>,
+    /// The calls asking plugins for a page's files that are not answered yet: the tag each
+    /// answer comes back with, the plugin, and what the page was on.
+    preview_calls: Vec<(u64, usize, Id)>,
+    /// The rows of the details beside the page that name a tab, as the last frame drew
+    /// them, so that a click on one opens it.
+    tab_rows: RefCell<Vec<(Line<'static>, page::Open)>>,
     /// A file to hand the terminal to the editor for, before the next frame.
     editing: Option<PathBuf>,
-    /// The editor `e` runs in the reader, in place of `$VISUAL` or `$EDITOR`.
+    /// The editor `e` runs on a note, in place of `$VISUAL` or `$EDITOR`.
     editor_command: Option<String>,
     /// The part of a unit in focus that the open pick's plugin was sent with the unit.
     pick_focus: Option<u64>,
-    /// What the previews fetch and draw in the background, kept for the session.
+    /// What the pages fetch and draw in the background, kept for the session.
     pictures: preview::Pictures,
     /// The terminal shows 24-bit color.
     truecolor: bool,
@@ -346,12 +361,12 @@ pub struct App {
     help_open: bool,
     toast: Option<Toast>,
     unread_fields: Vec<String>,
-    /// Opening the details or the preview reads the item it shows.
+    /// Opening the details or the page reads the item it shows.
     read_on_open: bool,
     /// The bottom row tells what a read of GitHub changed.
     notify: bool,
     notice: Option<Notice>,
-    /// What the details or the preview showed after the last event.
+    /// What the details or the page showed after the last event.
     opened: Option<Id>,
     quit: bool,
     /// Text to put on the clipboard with OSC 52 after the next frame.
@@ -431,9 +446,10 @@ impl App {
             picker: None,
             confirm: None,
             rule: None,
-            preview: None,
+            page: None,
             preview_light: config.preview_theme == crate::config::Theme::Light,
-            reader: None,
+            preview_calls: Vec::new(),
+            tab_rows: RefCell::new(Vec::new()),
             editing: None,
             editor_command: None,
             pick_focus: None,
@@ -461,7 +477,7 @@ impl App {
         self.config_path = path;
     }
 
-    /// Runs `command` to edit a file in the reader, in place of `$VISUAL` or `$EDITOR`.
+    /// Runs `command` to edit a note file, in place of `$VISUAL` or `$EDITOR`.
     pub fn set_editor(&mut self, command: &str) {
         self.editor_command = Some(command.to_owned());
     }
@@ -659,8 +675,8 @@ impl App {
     }
 
     fn read_what_is_open(&mut self) {
-        let open = match &self.preview {
-            Some(preview) => Some(preview.id()),
+        let open = match &self.page {
+            Some(page) => Some(page.on),
             None if self.detail_open => self.here().selected.filter(|&id| self.exists(id)),
             None => None,
         };
@@ -719,7 +735,7 @@ impl App {
     }
 
     fn toggle_read(&mut self) {
-        let shown = self.preview.as_ref().map(preview::Preview::id);
+        let shown = self.page.as_ref().map(|page| page.on);
         let selected = self.here().selected.filter(|&id| self.exists(id));
         let Some(id) = shown.or(selected) else {
             return;
@@ -779,6 +795,7 @@ impl App {
                 shown: BTreeMap::new(),
                 shown_at: None,
                 failing: None,
+                preview_failed: false,
             });
             if self.fetched_at.is_some() {
                 self.show_plugin(index);
@@ -858,7 +875,7 @@ impl App {
             // plugin's answer soon after it comes.
             let plugins_busy = self.host.as_ref().is_some_and(Host::busy);
             let busy = self.fetching || self.toast.is_some() || plugins_busy;
-            let wait = if busy || self.preview_busy() || self.reader_busy() {
+            let wait = if busy || self.page_busy() {
                 Duration::from_millis(90)
             } else {
                 Duration::from_millis(500)
@@ -990,7 +1007,12 @@ impl App {
         }
     }
 
+    /// The item keys act on: the part of the page's open tab, else the selected item, or
+    /// the part in focus of the selected unit.
     fn target(&self) -> Option<Id> {
+        if let Some(page) = &self.page {
+            return Some(page.open_id());
+        }
         let id = self.here().selected?;
         if id.kind != ItemKind::Unit {
             return Some(id);
@@ -1466,11 +1488,12 @@ impl App {
         }
     }
 
-    /// The number and link of the item the preview shows, or else of the selected item.
-    /// A read of GitHub can move the selection while the preview stays.
+    /// The number and link of the item of the page's open tab, or else of the selected
+    /// item. A read of GitHub can close the item while its page stays.
     fn selected_link(&self) -> Option<(u64, String)> {
-        if let Some(preview) = &self.preview {
-            return Some((preview.number(), preview.url().to_owned()));
+        if let Some(page) = &self.page {
+            let talk = &page.talks[page.open_part()];
+            return Some((talk.number(), talk.url().to_owned()));
         }
         let id = self.target()?;
         let url = match self.item(id) {
@@ -1781,6 +1804,15 @@ impl App {
             tag,
             reply,
         } = answer;
+        if let Some(at) = self
+            .preview_calls
+            .iter()
+            .position(|&(asked, _, _)| asked == tag && tag != 0)
+        {
+            let (_, _, on) = self.preview_calls.remove(at);
+            self.preview_answered(index, on, &about, reply);
+            return;
+        }
         if tag != 0 {
             self.loaded(tag, reply);
             return;
@@ -1880,7 +1912,7 @@ impl App {
                     format!("Plugin {name} asked to show files, but {open} is open"),
                     Tone::Bad,
                 ),
-                None => self.open_reader(index, reader),
+                None => self.take_files(index, &about, reader),
             }
         }
         if let Some(pick) = pick {
@@ -2022,25 +2054,21 @@ impl App {
             Action::Target => self.cycle_target(),
             Action::Label => self.cycle_label(),
             Action::Search => self.searching = true,
+            Action::Open if self.open_file_tab().is_some() => self.open_file(),
             Action::Open => self.open_in_browser(),
+            Action::Copy if self.open_file_tab().is_some() => self.copy_path(),
             Action::Copy => self.copy_link(),
             Action::Refresh => self.refresh(),
             Action::Note => self.open_editor(),
             Action::Assign => self.ask_to_assign(),
-            Action::Preview => self.open_preview(),
-            Action::PreviewTheme if self.reader.is_some() => self.toggle_reader_theme(),
-            Action::PreviewTheme => self.toggle_preview_theme(),
+            Action::Preview => self.open_page(),
+            Action::PreviewTheme => self.toggle_page_theme(),
             Action::Unfold => self.toggle_unfolded(),
-            Action::ClosePreview => {
-                self.preview = None;
-                self.quit |= self.alone;
-            }
-            Action::ReadTab(at) => {
-                if let Some(reader) = &mut self.reader {
-                    reader.go(at);
-                }
-            }
-            Action::CloseReader => self.reader = None,
+            Action::ClosePage => self.close_page(),
+            Action::PageTab(tab) => self.go_to_tab(tab),
+            Action::PageStep(by) => self.step_page(by),
+            Action::PagePart(by) => self.step_page_part(by),
+            Action::PageDetails => self.toggle_page_details(),
             Action::GoToFix => self.go_to_fix(),
             Action::GoToIssue => {
                 if let Some(number) = self.selected_row().map(|row| row.pr.number) {
@@ -2049,6 +2077,8 @@ impl App {
             }
             Action::Focus(by) => self.move_focus(by),
             Action::ToggleRead => self.toggle_read(),
+            Action::Edit if self.open_file_tab().is_some() => self.edit_file(),
+            Action::Edit if self.alone => {}
             Action::Edit => self.open_fields(),
             Action::MakeRule => self.open_rule(),
             Action::Help => self.help_open = !self.help_open,
@@ -2144,15 +2174,15 @@ impl App {
             }
             return;
         }
-        if self.preview.is_some() {
-            if !ctrl && !alt {
-                self.preview_key(key);
+        if self.help_open {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
+                self.help_open = false;
             }
             return;
         }
-        if self.reader.is_some() {
+        if self.page.is_some() {
             if !ctrl && !alt {
-                self.reader_key(key);
+                self.page_key(key);
             }
             return;
         }
@@ -2179,12 +2209,6 @@ impl App {
                 self.set_search(search);
             }
             self.keep_selection_listed();
-            return;
-        }
-        if self.help_open {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
-                self.help_open = false;
-            }
             return;
         }
         if ctrl || alt {
@@ -2331,12 +2355,8 @@ impl App {
                 {
                     return;
                 }
-                if self.preview.is_some() {
-                    self.scroll_preview(if down { 3 } else { -3 });
-                    return;
-                }
-                if let Some(reader) = &mut self.reader {
-                    reader.scroll(if down { 3 } else { -3 });
+                if self.page.is_some() && !self.detail_area.is_some_and(|area| area.contains(at)) {
+                    self.scroll_page(if down { 3 } else { -3 });
                     return;
                 }
                 if self.detail_area.is_some_and(|area| area.contains(at)) {
@@ -2376,13 +2396,21 @@ impl App {
         let p = self.palette;
         let area = frame.area();
         frame.render_widget(Block::new().style(Style::new().bg(p.base).fg(p.text)), area);
-        if self.alone {
-            self.render_alone(frame, area);
-            return;
+        if !self.alone {
+            self.regroup();
+            self.keep_selection_listed();
         }
-        self.regroup();
-        self.keep_selection_listed();
+        if self.alone || self.page.is_some() {
+            self.render_page(frame, area);
+        } else {
+            self.render_list(frame, area);
+        }
+        self.popups(frame, area);
+    }
 
+    /// Draws the list of the open view, its tiles and its details.
+    fn render_list(&mut self, frame: &mut Frame, area: Rect) {
+        let p = self.palette;
         let counts = self.counts();
         let has_tiles = !self.here().tiles.is_empty();
         let tiles = area.width >= TILES_FROM;
@@ -2438,9 +2466,7 @@ impl App {
             || self.editor.is_some()
             || self.picker.is_some()
             || self.confirm.is_some()
-            || self.rule.is_some()
-            || self.preview.is_some()
-            || self.reader.is_some();
+            || self.rule.is_some();
         let focus = !popup && !over && !self.searching;
         let side_width = if side {
             (area.width * 36 / 100).clamp(40, 56)
@@ -2500,12 +2526,12 @@ impl App {
             self.details(frame, at, over);
         }
         self.key_bar(frame, keys);
-        if self.preview.is_some() {
-            self.render_preview(frame, area);
-        }
-        if self.reader.is_some() {
-            self.render_reader(frame, area);
-        }
+    }
+
+    /// Draws what is open over the list or the page: the list of keys, a note, a question,
+    /// a rule or a pick.
+    fn popups(&mut self, frame: &mut Frame, area: Rect) {
+        let p = self.palette;
         if self.help_open {
             self.help(frame, area);
         } else if let Some(editor) = &self.editor

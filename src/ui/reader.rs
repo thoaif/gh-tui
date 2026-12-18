@@ -1,10 +1,9 @@
-//! The reader: files a plugin names, one to a tab, in a popup over everything, as the
-//! preview shows an item. Markdown is rendered as the preview renders it, with the pictures
-//! it links to beside it read from its folder. Any other text shows as code coloured by its
-//! extension, and a file that is not text says so.
+//! The files a plugin names, one to a tab of an item's page. Markdown is rendered as the
+//! conversation is, with the pictures it links to beside it read from its folder. Any other
+//! text shows as code coloured by its extension, and a file that is not text says so.
 //!
 //! A file is read when its tab first shows, and again when its modified time or size
-//! changes, keeping its place. Each tab keeps its own place while the reader is open.
+//! changes, keeping its place. Each tab keeps its own place while the page is open.
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -12,53 +11,34 @@ use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Margin, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear};
 use ratatui_gfm::{Item, Options, Page, ProtocolType, Source};
 
-use super::bars::{Hint, put_line};
-use super::preview::{Got, Job, gfm_theme, guarded};
-use super::text::{truncate, width as text_width, wrap};
+use super::preview::{Job, gfm_theme, guarded};
+use super::text::{fit, wrap};
 use super::theme::Palette;
-use super::{Action, App, Hit, Tone};
-use crate::config::Theme;
+use super::{App, Tone};
 use crate::plugins;
 
-/// The widest the popup gets, as the preview's.
-const WIDEST: u16 = 108;
 /// How much of a file decides whether it is text, as git decides.
 const SNIFF: usize = 8 << 10;
 /// The most of a file that is shown.
 const MOST: u64 = 1 << 20;
 /// The most of a file that is not Markdown that is coloured.
 const COLOURED: usize = 256 << 10;
-/// The room the count of the tabs cut off at one end of the tab row takes.
-const CUT_OFF: usize = 5;
-/// The gap between two tabs in the tab row.
-const GAP: usize = 2;
 
-pub(super) struct Reader {
-    title: String,
-    tabs: Vec<Tab>,
-    open: usize,
-    /// Latte instead of Mocha.
-    light: bool,
-    /// The plugin that opened it, whose keys close it.
-    plugin: usize,
-    /// The first tab the tab row shows.
-    first: usize,
-    /// How many rows of the page the last frame showed, for paging.
-    rows: usize,
-}
-
-struct Tab {
-    label: String,
-    path: PathBuf,
+/// A file a plugin named, in a tab of an item's page.
+pub(super) struct FileTab {
+    pub(super) label: String,
+    pub(super) path: PathBuf,
+    /// The part of the page it is kept for, by place.
+    pub(super) part: usize,
+    /// The plugin that named it, by place.
+    pub(super) plugin: usize,
     /// The first row shown.
-    top: usize,
+    pub(super) top: usize,
     /// `None` until the tab first shows.
     file: Option<File>,
     page: Option<Built>,
@@ -90,124 +70,89 @@ struct Built {
     keys: Vec<String>,
 }
 
-impl Reader {
-    pub(super) fn new(plugin: usize, reader: plugins::Reader, light: bool) -> Self {
-        let tabs: Vec<Tab> = reader
-            .tabs
-            .into_iter()
-            .map(|tab| Tab {
-                label: tab.label,
-                path: tab.path,
-                top: 0,
-                file: None,
-                page: None,
-            })
-            .collect();
+impl FileTab {
+    pub(super) fn new(tab: plugins::ReaderTab, part: usize, plugin: usize) -> Self {
         Self {
-            title: reader.title,
-            open: reader.open.min(tabs.len().saturating_sub(1)),
-            tabs,
-            light,
+            label: tab.label,
+            path: tab.path,
+            part,
             plugin,
-            first: 0,
-            rows: 0,
+            top: 0,
+            file: None,
+            page: None,
         }
     }
 
-    /// Each page that is made, with the keys of its pictures.
-    pub(super) fn pages(&mut self) -> impl Iterator<Item = (&mut Page, &[String])> {
-        let built = self.tabs.iter_mut().filter_map(|tab| tab.page.as_mut());
-        built.map(|built| (&mut built.page, built.keys.as_slice()))
+    /// Its page, when it is made, with the keys of its pictures.
+    pub(super) fn page(&mut self) -> Option<(&mut Page, &[String])> {
+        let built = self.page.as_mut()?;
+        Some((&mut built.page, built.keys.as_slice()))
     }
 
-    fn tab(&self) -> &Tab {
-        &self.tabs[self.open]
+    /// The keys of the pictures of its page.
+    pub(super) fn picture_keys(&self) -> &[String] {
+        self.page
+            .as_ref()
+            .map_or(&[], |built| built.keys.as_slice())
     }
 
-    fn tab_mut(&mut self) -> &mut Tab {
-        &mut self.tabs[self.open]
+    /// Reads it again when it next shows, keeping its place.
+    pub(super) fn reread(&mut self) {
+        self.file = None;
+        self.page = None;
     }
 
-    fn path(&self) -> &Path {
-        &self.tab().path
-    }
-
-    pub(super) fn go(&mut self, to: usize) {
-        if to < self.tabs.len() {
-            self.open = to;
-        }
-    }
-
-    fn step(&mut self, by: isize) {
-        let count = self.tabs.len() as isize;
-        self.open = (self.open as isize + by).rem_euclid(count) as usize;
-    }
-
-    pub(super) fn scroll(&mut self, by: isize) {
-        let tab = self.tab_mut();
-        tab.top = tab.top.saturating_add_signed(by);
-    }
-
-    /// Reads the file at `path` again when it next shows, keeping its place.
-    fn reread(&mut self, path: &Path) {
-        for tab in self.tabs.iter_mut().filter(|tab| tab.path == path) {
-            tab.file = None;
-            tab.page = None;
-        }
-    }
-
-    /// Reads the open file when it has not been read, or has changed since.
-    fn refresh(&mut self) {
-        let tab = self.tab_mut();
-        let now = stamp(&tab.path);
-        if tab.file.as_ref().is_some_and(|file| file.stamp == now) {
+    /// Reads it when it has not been read, or has changed since.
+    pub(super) fn refresh(&mut self) {
+        let now = stamp(&self.path);
+        if self.file.as_ref().is_some_and(|file| file.stamp == now) {
             return;
         }
-        tab.file = Some(read(&tab.path, now));
-        tab.page = None;
+        self.file = Some(read(&self.path, now));
+        self.page = None;
     }
 
-    /// The tabs the tab row shows, from the first to the one before the last, in `width`
-    /// columns, with the open one among them. It slides only as far as it must.
-    fn shown_tabs(&mut self, width: usize) -> (usize, usize) {
-        let count = self.tabs.len();
-        let widths: Vec<usize> = (0..count)
-            .map(|i| text_width(&self.name(i)) + GAP)
-            .collect();
-        if widths.iter().sum::<usize>() <= width + GAP {
-            self.first = 0;
-            return (0, count);
-        }
-        let end_from = |first: usize| {
-            let room = width.saturating_sub(if first > 0 { CUT_OFF } else { 0 });
-            let mut used = 0;
-            let mut end = first;
-            while end < count {
-                let cut = if end + 1 < count { CUT_OFF } else { 0 };
-                if used + widths[end] > room.saturating_sub(cut) + GAP {
-                    break;
-                }
-                used += widths[end];
-                end += 1;
+    /// The line over its page: the folder it is in, its size and when it was written.
+    fn about(&self, now: jiff::Timestamp, width: usize, p: &Palette) -> Line<'static> {
+        let folder = self.path.parent().map(pretty).unwrap_or_default();
+        let mut spans = vec![Span::styled(format!("{folder}/"), p.subtext0)];
+        if let Some(stamp) = self.file.as_ref().and_then(|file| file.stamp) {
+            let mut said = size(stamp.len);
+            if let Some(at) = stamp
+                .modified
+                .and_then(|at| jiff::Timestamp::try_from(at).ok())
+            {
+                said.push_str(&format!(", written {} ago", super::ago(at, now)));
             }
-            end.max(first + 1)
-        };
-        let mut first = self.first.min(self.open);
-        while end_from(first) <= self.open {
-            first += 1;
+            spans.push(Span::styled(format!("  ·  {said}"), p.overlay1));
         }
-        self.first = first;
-        (first, end_from(first))
+        Line::from(fit(spans, width))
     }
+}
 
-    /// What tab `index` is called in the tab row: its key, when it has one, and its label.
-    fn name(&self, index: usize) -> String {
-        let label = &self.tabs[index].label;
-        if index < 9 {
-            format!("{} {label}", index + 1)
-        } else {
-            label.clone()
-        }
+/// Whether the system's opener could run the file at `path` as a program rather than show
+/// it: a desktop entry, or a file marked executable. Notes are written by agents that read
+/// what strangers wrote.
+fn runs(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    let entry = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("desktop"));
+    let executable = std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0);
+    entry || executable
+}
+
+/// `path` with the home folder as `~`.
+fn pretty(path: &Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home
+        .as_deref()
+        .and_then(|home| path.strip_prefix(home).ok())
+    {
+        Some(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.display()),
+        Some(_) => "~".to_owned(),
+        None => path.display().to_string(),
     }
 }
 
@@ -414,65 +359,30 @@ fn items(
 }
 
 impl App {
-    pub(super) fn open_reader(&mut self, plugin: usize, reader: plugins::Reader) {
-        self.preview = None;
-        self.help_open = false;
-        self.searching = false;
-        self.reader = Some(Reader::new(plugin, reader, self.preview_light));
+    /// The open tab's file, when the open tab of the page is a file.
+    pub(super) fn open_file_tab(&self) -> Option<&FileTab> {
+        self.page.as_ref()?.open_file()
     }
 
-    pub(super) fn reader_key(&mut self, key: KeyEvent) {
-        let Some(reader) = &mut self.reader else {
+    pub(super) fn copy_path(&mut self) {
+        let Some(tab) = self.open_file_tab() else {
             return;
         };
-        let page = reader.rows.saturating_sub(1).max(1) as isize;
-        let closes = |c: char| {
-            self.plugin_keys
-                .iter()
-                .any(|(index, key)| *index == reader.plugin && key.key == c)
-        };
-        match key.code {
-            KeyCode::Char('j') | KeyCode::Down => reader.scroll(1),
-            KeyCode::Char('k') | KeyCode::Up => reader.scroll(-1),
-            KeyCode::Char(' ') | KeyCode::PageDown => reader.scroll(page),
-            KeyCode::PageUp => reader.scroll(-page),
-            KeyCode::Char('g') | KeyCode::Home => reader.tab_mut().top = 0,
-            KeyCode::Char('G') | KeyCode::End => reader.tab_mut().top = usize::MAX,
-            KeyCode::Tab => reader.step(1),
-            KeyCode::BackTab => reader.step(-1),
-            KeyCode::Char(c @ '1'..='9') => reader.go(c as usize - '1' as usize),
-            KeyCode::Char('t') => self.act(Action::PreviewTheme),
-            KeyCode::Char('n') => self.act(Action::Note),
-            KeyCode::Char('e') => self.edit_file(),
-            KeyCode::Char('y') => self.copy_path(),
-            KeyCode::Char('o') => self.open_file(),
-            KeyCode::Esc | KeyCode::Char('q') => self.reader = None,
-            KeyCode::Char(c) if closes(c) => self.reader = None,
-            _ => {}
-        }
-    }
-
-    pub(super) fn toggle_reader_theme(&mut self) {
-        if let Some(reader) = &mut self.reader {
-            reader.light = !reader.light;
-            self.preview_light = reader.light;
-        }
-    }
-
-    fn copy_path(&mut self) {
-        let Some(reader) = &self.reader else {
-            return;
-        };
-        let label = reader.tab().label.clone();
-        self.clipboard = Some(reader.path().to_string_lossy().into_owned());
+        let label = tab.label.clone();
+        self.clipboard = Some(tab.path.to_string_lossy().into_owned());
         self.toast(format!("Copied the path of {label}"), Tone::Good);
     }
 
-    fn open_file(&mut self) {
-        let Some(reader) = &self.reader else {
+    pub(super) fn open_file(&mut self) {
+        let Some(tab) = self.open_file_tab() else {
             return;
         };
-        let (label, path) = (reader.tab().label.clone(), reader.path().to_owned());
+        let (label, path) = (tab.label.clone(), tab.path.clone());
+        if runs(&path) {
+            let why = format!("{label} could run as a program, so o leaves it. e edits it.");
+            self.toast(why, Tone::Bad);
+            return;
+        }
         match open_with_system(path.as_os_str()) {
             Ok(()) => self.toast(format!("Opened {label}"), Tone::Info),
             Err(e) => self.toast(e, Tone::Bad),
@@ -482,11 +392,11 @@ impl App {
     /// Edits the open file in `$VISUAL` or `$EDITOR`. The TUI hands the terminal over to the
     /// editor and takes it back when the editor exits. Without a terminal, as in a headless
     /// render, the editor runs at once.
-    fn edit_file(&mut self) {
-        let Some(reader) = &self.reader else {
+    pub(super) fn edit_file(&mut self) {
+        let Some(tab) = self.open_file_tab() else {
             return;
         };
-        let path = reader.path().to_owned();
+        let path = tab.path.clone();
         if self.live {
             self.editing = Some(path);
         } else {
@@ -521,108 +431,52 @@ impl App {
     /// Takes the end of an edit of `path`: reads the file again, or says why the editor
     /// failed.
     pub(super) fn edited(&mut self, path: &Path, edited: Result<(), String>) {
-        if let Some(reader) = &mut self.reader {
-            reader.reread(path);
+        if let Some(page) = &mut self.page {
+            for tab in page.files.iter_mut().filter(|tab| tab.path == path) {
+                tab.reread();
+            }
         }
         if let Err(e) = edited {
             self.toast(e, Tone::Bad);
         }
     }
 
-    /// True while the open file waits for a picture.
-    pub(super) fn reader_busy(&self) -> bool {
-        let Some(reader) = &self.reader else {
-            return false;
+    /// Draws file tab `index` in `area`: the line about it, a rule, and its page from its
+    /// place. Gives its place and the last place it can scroll to.
+    pub(super) fn render_file(
+        &mut self,
+        frame: &mut Frame,
+        index: usize,
+        area: Rect,
+        p: &Palette,
+        light: bool,
+    ) -> (usize, usize) {
+        let now = self.now();
+        let Some(tab) = self.page.as_mut().map(|page| &mut page.files[index]) else {
+            return (0, 0);
         };
-        reader.tab().page.as_ref().is_some_and(|built| {
-            built
-                .keys
-                .iter()
-                .any(|key| matches!(self.pictures.got.get(key), Some(Got::Loading)))
-        })
-    }
-
-    pub(super) fn reader_hints(&self) -> Option<Vec<Hint<'static>>> {
-        let reader = self.reader.as_ref()?;
-        let other = if reader.light { "dark" } else { "light" };
-        Some(vec![
-            ("j/k", "scroll", None),
-            ("tab", "next file", None),
-            ("1-9", "file", None),
-            ("t", other, Some(Action::PreviewTheme)),
-            ("e", "edit", None),
-            ("n", "note", Some(Action::Note)),
-            ("y", "copy path", None),
-            ("o", "open", None),
-            ("esc", "close", Some(Action::CloseReader)),
-        ])
-    }
-
-    pub(super) fn render_reader(&mut self, frame: &mut Frame, area: Rect) {
-        let Some(light) = self.reader.as_ref().map(|reader| reader.light) else {
-            return;
-        };
-        let flavour = if light { Theme::Light } else { Theme::Dark };
-        let p = Palette::new(flavour, self.truecolor);
-        let width = if area.width >= WIDEST + 4 {
-            WIDEST
-        } else {
-            area.width
-        };
-        // From below the title bar to above the key bar.
-        let at = Rect {
-            x: area.x + (area.width - width) / 2,
-            y: area.y + 1.min(area.height),
-            width,
-            height: area.height.saturating_sub(2),
-        };
-        // A click beside the popup closes it.
-        self.hit(area, Hit::Act(Action::CloseReader));
-        self.hit(at, Hit::Nothing);
-        frame.render_widget(Clear, at);
-        let title = self
-            .reader
-            .as_ref()
-            .map_or_else(String::new, |r| r.title.clone());
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(p.lavender))
-            .title(Line::styled(
-                format!(" {} ", truncate(&title, width.saturating_sub(10) as usize)),
-                Style::new().fg(p.text).bold(),
-            ))
-            .title_top(Line::styled(" esc ", p.overlay1).right_aligned())
-            .style(Style::new().bg(p.base).fg(p.text));
-        let inner = block.inner(at).inner(Margin::new(1, 0));
-        frame.render_widget(block, at);
-        if inner.width < 4 || inner.height < 3 {
-            return;
+        tab.refresh();
+        let width = area.width as usize;
+        let about = tab.about(now, width, p);
+        frame.render_widget(about, Rect { height: 1, ..area });
+        if area.height < 3 {
+            return (0, 0);
         }
-        let tabs = Rect { height: 1, ..inner };
-        self.tab_row(frame, tabs, &p);
         let rule = Rect {
-            y: inner.y + 1,
+            y: area.y + 1,
             height: 1,
-            ..inner
+            ..area
         };
-        frame.render_widget(
-            Line::styled("─".repeat(rule.width as usize), p.surface1),
-            rule,
-        );
+        frame.render_widget(Line::styled("━".repeat(width), p.surface1), rule);
         let body = Rect {
-            y: inner.y + 2,
-            height: inner.height - 2,
-            ..inner
+            y: area.y + 2,
+            height: area.height - 2,
+            ..area
         };
-        if let Some(reader) = &mut self.reader {
-            reader.refresh();
-            reader.rows = body.height as usize;
-        }
-        self.build_reader_page(body.width, &p, light);
-        let Some(reader) = &mut self.reader else {
-            return;
+        self.build_file(index, body.width, p, light);
+        let Some(tab) = self.page.as_mut().map(|page| &mut page.files[index]) else {
+            return (0, 0);
         };
-        let tab = &mut reader.tabs[reader.open];
         let why = match tab.file.as_ref().map(|file| (&file.text, file.stamp)) {
             Some((_, None)) => Some("The file is gone.".to_owned()),
             Some((Err(why), _)) => Some(why.clone()),
@@ -635,75 +489,23 @@ impl App {
                 ..body
             };
             frame.render_widget(Line::styled(why, p.overlay1).centered(), middle);
-            return;
+            return (0, 0);
         }
         let Some(built) = &tab.page else {
-            return;
+            return (0, 0);
         };
         let most = built.page.height().saturating_sub(body.height as usize);
         tab.top = tab.top.min(most);
         built.page.render(body, frame.buffer_mut(), tab.top);
-        let marker = |text: &'static str| Line::styled(text, p.overlay1);
-        if tab.top > 0 {
-            let up = Rect::new(at.x + 2, at.bottom() - 1, 8.min(at.width), 1).intersection(at);
-            frame.render_widget(marker(" ↑ PgUp "), up);
-        }
-        if tab.top < most && at.width >= 24 {
-            let down = Rect::new(at.right() - 12, at.bottom() - 1, 8, 1).intersection(at);
-            frame.render_widget(marker(" ↓ PgDn "), down);
-        }
+        (tab.top, most)
     }
 
-    /// The row of tabs, the open one marked, with how many are cut off at each end.
-    fn tab_row(&mut self, frame: &mut Frame, area: Rect, p: &Palette) {
-        let Some(reader) = &mut self.reader else {
-            return;
-        };
-        let (first, end) = reader.shown_tabs(area.width as usize);
-        let count = reader.tabs.len();
-        let names: Vec<(usize, String)> = (first..end).map(|i| (i, reader.name(i))).collect();
-        let open = reader.open;
-        let mut x = area.x;
-        if first > 0 {
-            let at = put_line(
-                frame,
-                area,
-                x,
-                Line::styled(format!("‹{first}"), p.overlay1),
-            );
-            x = at.right() + 1;
-        }
-        let mut hits = Vec::new();
-        for (i, name) in names {
-            let style = if i == open {
-                Style::new().fg(p.lavender).bg(p.surface0).bold()
-            } else {
-                Style::new().fg(p.subtext0)
-            };
-            let room = area.right().saturating_sub(x) as usize;
-            let cut = if end < count { CUT_OFF } else { 0 };
-            let name = truncate(&name, room.saturating_sub(cut).max(1));
-            let at = put_line(frame, area, x, Line::from(Span::styled(name, style)));
-            hits.push((at, Hit::Act(Action::ReadTab(i))));
-            x = at.right() + GAP as u16;
-        }
-        if end < count {
-            let more = format!("{}›", count - end);
-            let line = Line::styled(more, p.overlay1).right_aligned();
-            frame.render_widget(line, area);
-        }
-        for (at, hit) in hits {
-            self.hit(at, hit);
-        }
-    }
-
-    /// Makes the open tab's page for `width` and the flavour in use, unless it is made
+    /// Makes file tab `index`'s page for `width` and the flavour in use, unless it is made
     /// already, and starts getting the pictures that are not got yet.
-    fn build_reader_page(&mut self, width: u16, p: &Palette, light: bool) {
-        let Some(reader) = &self.reader else {
+    fn build_file(&mut self, index: usize, width: u16, p: &Palette, light: bool) {
+        let Some(tab) = self.page.as_ref().map(|page| &page.files[index]) else {
             return;
         };
-        let tab = reader.tab();
         let Some(Ok(text)) = tab.file.as_ref().map(|file| &file.text) else {
             return;
         };
@@ -725,8 +527,8 @@ impl App {
         let items = items(text, &tab.path, &options, pictures_shown, &mut jobs);
         let mut page = Page::new(items, width, &gfm);
         let keys = self.get_pictures(&mut page, jobs, width, &gfm);
-        if let Some(reader) = &mut self.reader {
-            reader.tab_mut().page = Some(Built {
+        if let Some(page_of_item) = &mut self.page {
+            page_of_item.files[index].page = Some(Built {
                 width,
                 light,
                 page,
@@ -809,42 +611,6 @@ mod tests {
             picture_job("http://example.com/d.png", path),
             Job::Never(_)
         ));
-    }
-
-    #[test]
-    fn the_tab_row_slides_to_keep_the_open_tab_and_counts_the_rest() {
-        let tabs = (0..12)
-            .map(|i| plugins::ReaderTab {
-                label: format!("file-{i:02}"),
-                path: PathBuf::from(format!("/n/file-{i:02}.md")),
-            })
-            .collect();
-        let reply = plugins::Reader {
-            title: "Notes".to_owned(),
-            tabs,
-            open: 0,
-        };
-        let mut reader = Reader::new(0, reply, false);
-        // "1 file-00" is 9 wide, with a gap of 2, and 5 is kept for "7›".
-        assert_eq!(reader.shown_tabs(60), (0, 5));
-        reader.go(5);
-        assert_eq!(
-            reader.shown_tabs(60),
-            (2, 6),
-            "far enough for it and \"‹2\""
-        );
-        reader.go(3);
-        assert_eq!(
-            reader.shown_tabs(60),
-            (2, 6),
-            "it stays while the tab shows"
-        );
-        reader.go(1);
-        assert_eq!(reader.shown_tabs(60), (1, 5));
-        reader.step(-2);
-        assert_eq!(reader.open, 11, "round the start");
-        assert_eq!(reader.shown_tabs(60), (7, 12), "past 9, a tab has no key");
-        assert_eq!(reader.shown_tabs(400), (0, 12), "all fit");
     }
 
     #[test]

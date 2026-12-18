@@ -34,7 +34,10 @@ impl App {
             );
         };
 
-        para(&mut lines, &issue.title, Style::new().fg(p.text).bold());
+        // The page's header has the title.
+        if self.page.is_none() {
+            para(&mut lines, &issue.title, Style::new().fg(p.text).bold());
+        }
         lines.push(Line::from(fit(
             vec![
                 Span::styled(format!("#{} by ", issue.number), p.overlay1),

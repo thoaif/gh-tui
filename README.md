@@ -4,8 +4,9 @@ Review status of a GitHub repository's open pull requests, in the terminal: whic
 review, which are waiting on a reviewer or on the author, and which are stacked on which.
 And for its open issues, whose move each one waits for. An issue and the pull requests that
 close it show as one line, a unit of work, with where it is in the workflow and whose move
-it is. A preview renders a pull request or an issue as GitHub shows it, pictures and
-Mermaid diagrams included, and a pull request's reviews and review threads with it.
+it is. An item's page renders a pull request or an issue as GitHub shows it, pictures and
+Mermaid diagrams included, and a pull request's reviews and review threads with it, beside
+its details and in tabs with the notes kept for it.
 
 It is a [ratatui](https://ratatui.rs) app in [Catppuccin](https://catppuccin.com) colors:
 Mocha in the dark theme, Latte in the light one.
@@ -55,7 +56,7 @@ the issues. `gh-tui list --filter QUERY` prints those that pass a [filter](#filt
 a view of units such as `work`.
 `gh-tui explain NUMBER` says why a pull request or an issue has its status, and
 `gh-tui rules suggest` suggests rules from the statuses you set by hand.
-`gh-tui preview NUMBER` shows one pull request or issue in the [preview](#preview), alone,
+`gh-tui preview NUMBER` shows one pull request or issue on its [page](#the-page), alone,
 whether it is open, closed or merged, and ends when you close it. A
 [herdr key](plugins/herdr/README.md#preview-the-tabs-item-in-a-popup) uses it to show the
 item a tab is named after in a popup.
@@ -159,15 +160,36 @@ rule of it, and `gh-tui rules suggest` looks for one in what you set. See
 [Values set by hand](docs/fields.md#values-set-by-hand) and
 [From values set by hand to rules](docs/fields.md#from-values-set-by-hand-to-rules).
 
-## Preview
+## The page
 
-`p` on an issue opens it at full height: its text, then every comment, as rendered Markdown,
-with headings, tables, task lists, alerts, colored code, and its pictures and Mermaid
-diagrams drawn as pictures. It opens in Catppuccin Mocha; `t` switches to Latte and back for
-the session, and `preview_theme` sets where it starts.
+`p` on a pull request or an issue, in any view, opens its page in place of the list. `Esc`,
+`q` or `p` go back to the list, on the same row. Under a header with its number and title:
 
-`p` on a pull request, or on the pull request in focus in a unit, opens it the same way:
-its description, its branches and size, then its conversation in GitHub's order.
+- **The tabs.** The first is its conversation. After it comes a tab for each file a plugin
+  keeps for it, such as [notes-dir](plugins/notes-dir)'s notes. `Tab`, `Shift+Tab` and `1`
+  to `9` go between them, and each keeps its place. With no files there is no tab row.
+- **The details**, as beside the list, but without the title, stay beside the open tab from
+  110 columns, so the status, the checks and the reviews are in view while a note is read.
+  A plugin's row that names a file's tab is marked while that tab is open, and a click on
+  it opens the tab. `J` and `K`, or the wheel over them, scroll them. `Enter` hides them to
+  read at full width. Below 110 columns they are hidden, and `Enter` shows them over the
+  page; `Esc` hides them before it leaves the page.
+- **Units.** In Work, My move and Reviewing, `p` on a unit opens one page for the whole unit.
+  Each open part has a tab for its conversation, followed by its files, the issue first, and
+  a heavier bar `┃` starts each part. The details are the unit's, and they follow the part
+  whose tab is open. `[` and `]` go to the other part's conversation.
+- **Keys follow the tab.** On the conversation, `z` unfolds, `e` sets a field by hand, `o`
+  opens the item on GitHub and `y` copies its link. On a file, `e` edits it in `$VISUAL` or
+  `$EDITOR`, `o` opens it with the system's opener and `y` copies its path. `n`, `u` and `t`
+  work on every tab, and act on the item of the open tab.
+
+The conversation of an issue is its text, then every comment, as rendered Markdown, with
+headings, tables, task lists, alerts, colored code, and its pictures and Mermaid diagrams
+drawn as pictures. It opens in Catppuccin Mocha; `t` switches to Latte and back for the
+session, and `preview_theme` sets where it starts.
+
+A pull request's conversation is its description, its branches and size, then its
+conversation in GitHub's order.
 
 - A review shows whether it approved, asked for changes or commented, its text, and under
   it each thread it started: the file and line, the last lines of the diff the thread is
@@ -178,14 +200,15 @@ its description, its branches and size, then its conversation in GitHub's order.
 - Each run of commits is one line: who pushed how many, and the newest one.
 - Your note sits where it was written. A stale one is yellow, what came after it is below,
   and a reply in an older thread is marked `new`. A current note comes last.
-- The changed files are not in the preview: `o` opens the pull request on GitHub.
+- The changed files are not on the page: `o` opens the pull request on GitHub.
 
-`gh-tui preview NUMBER` opens the preview of one pull request or issue on its own, and ends
+`gh-tui preview NUMBER` opens the page of one pull request or issue on its own, and ends
 when it closes. The item can be closed or merged, and then says how it ended where the
-status goes. An open one's status is worked out from that item alone. It writes nothing: no
-note, and it does not read the item.
+status goes. An open one's status and details are worked out from that item alone. It loads
+no plugins, so it has no files. It writes nothing: no note, no value set by hand, and it
+does not read the item.
 
-![The preview of issue #88 in kitty: its title and status, a heading, an attached chart and a Mermaid flowchart, all drawn as pictures](docs/screenshots/preview.png)
+![The page of issue #88 in kitty: its title in the header, its conversation with a heading, an attached chart and a Mermaid flowchart drawn as pictures, and its details beside it](docs/screenshots/preview.png)
 
 - Pictures use the terminal's graphics protocol: kitty's in kitty and Ghostty, Sixel in foot
   and others, iTerm2's in iTerm2 and WezTerm. Elsewhere they are drawn in half blocks, and a
@@ -234,7 +257,7 @@ gh-tui note 123 --clear
 and the latest review or comment that were read. When the pull request moves on, the note
 is shown as stale. A note is never dropped by itself.
 
-On an issue, `n` works where the issue is selected or in focus, or in the preview, and a new
+On an issue, `n` works where the issue is selected or in focus, or on its page, and a new
 comment makes the note stale. `list --issues --json` gives each issue's basis:
 
 ```
@@ -300,7 +323,7 @@ last read it, the latest change first, and its tab says how many there are.
 - A new pull request or issue is unread. While the inbox has no pull request yet, as on the
   first run, a read of GitHub reads them all, so nothing starts unread. The same goes for
   issues.
-- Opening the details or the preview reads the item it shows, once each time they open on
+- Opening the details or the page reads the item it shows, once each time they open on
   it. `u` marks the selected one read, or unread again, and that sticks while the details
   stay open on it. `gh-tui preview` reads nothing.
 - In the Inbox, a row you read stays, without its dot, until you leave the view, so the
@@ -580,7 +603,7 @@ gh-tui list --view issues --filter "label:bug" --json
 
 A plugin is a program that adds keys, asks you to pick from a list (a popup that you
 search as in fzf, and that fills in as slower sources answer), draws one character in each
-pull request's row and a few rows in its details, opens files in a reader with a tab for
+pull request's row and a few rows in its details, adds files to an item's page with a tab for
 each, and keeps a little JSON about each pull request. A plugin can ask for issues too, and
 then does the same for them, and for the whole of a unit of work. It is a folder in
 `~/.config/gh-tui/plugins/` with a `plugin.json`, in any language.
@@ -602,9 +625,9 @@ ln -s "$PWD/plugins/herdr" ~/.config/gh-tui/plugins/herdr
 [`plugins/notes-dir`](plugins/notes-dir) reads the notes kept for a pull request or an issue
 in `~/notes/projects/OWNER/NAME/PR-NUMBER/` or `Issue-NUMBER/`, such as an agent's reviews,
 patches and logs. Its `≡` column marks the items that have notes, their details list the
-files, and `N` opens them in a reader, one file to a tab: Markdown rendered as the preview
-renders it, and any other text coloured as code. On a unit of work, `N` opens the notes of
-every part, the issue's first.
+files, and the item's page has a tab for each: Markdown rendered as the conversation is,
+and any other text coloured as code. `N` opens the page on the first note. On a unit of work,
+the page has the notes of every part, the issue's first.
 
 ```
 ln -s "$PWD/plugins/notes-dir" ~/.config/gh-tui/plugins/notes-dir
@@ -640,7 +663,7 @@ A plugin runs as you. Read one before you install it.
 | `s` | Sort the view by one of its columns |
 | `i` | Go to the issue the pull request will close |
 | `f` | Go to the pull request that will close the issue |
-| `p` | Preview the pull request or issue, rendered (`j` `k` `Space` `PgUp` `PgDn` `g` `G` scroll, `z` unfolds a pull request's resolved threads and bots' comments, `t` light or dark, `n` note, `u` read or unread, `o` open, `y` copy the link, `Esc` closes) |
+| `p` | Open the [page](#the-page) of the pull request, the issue or the unit |
 | `r` | Read GitHub again |
 | `?` | The list of keys |
 | `q` or `Ctrl+C` | Quit |
@@ -655,10 +678,26 @@ asks for them. Its keys work in each view that shows a kind of item it acts on, 
 the selected item, or in a unit on the part in focus, or on every part when the plugin asks
 for whole units. On an item of another kind, the key bar says the plugin does not act on it.
 
-In a plugin's reader, `Tab` and `Shift+Tab` go to the next file and the one before, `1` to
-`9` to that file, `j` `k` `Space` `PgUp` `PgDn` `g` `G` scroll, `t` switches light and dark,
-`e` edits the file in `$VISUAL` or `$EDITOR`, `n` writes a note, `y` copies the file's path,
-`o` opens the file, and `Esc` closes it.
+On an item's page:
+
+| Key | Action |
+|---|---|
+| `Tab` `Shift+Tab` | The next tab, or the one before, round the ends |
+| `1` to `9` | That tab |
+| `j` `k` `Space` `PgUp` `PgDn` `g` `G` | Scroll the open tab |
+| `Enter` | Hide or show the details |
+| `J` `K` | Scroll the details |
+| `[` `]` | The conversation of the other part of a unit |
+| `z` | Unfold a pull request's resolved threads and bots' comments, or fold them |
+| `e` | On a file, edit it in `$VISUAL` or `$EDITOR`; on the conversation, set a field by hand |
+| `o` | On a file, open it with the system's opener; on the conversation, open it on GitHub |
+| `y` | On a file, copy its path; on the conversation, copy its link |
+| `n` `u` `t` | Note, read or unread, light or dark |
+| `Esc` `q` `p` | Back to the list |
+
+A plugin's keys work on the page too, on the item of the open tab, unless the page uses the
+key. The key of a plugin's `preview` action, such as notes-dir's `N`, goes to the first of
+its files kept for that item.
 
 `Ctrl+Enter` saves a note too in terminals with the kitty keyboard protocol, such as kitty,
 WezTerm, foot and Ghostty. Elsewhere a terminal sends it as a plain `Enter`.
@@ -675,7 +714,7 @@ bar, double-click a row to open it in the browser, and scroll the list or the pa
 refresh_minutes = 5
 # "dark" (the default, Catppuccin Mocha) or "light" (Catppuccin Latte).
 theme = "dark"
-# The theme a preview opens in. "dark" is the default.
+# The theme an item's page opens in. "dark" is the default.
 preview_theme = "dark"
 # An issue with no comment or change for this many days is quiet. 0 turns that off.
 quiet_days = 30
@@ -697,7 +736,7 @@ keys = { go = "H" }
 [unread]
 # The fields whose change makes an item unread. The default is ["status"].
 fields = ["status", "labels"]
-# What reads an item: "details" (the default), opening its details or its preview, or
+# What reads an item: "details" (the default), opening its details or its page, or
 # "key", only u.
 read_when = "details"
 # Say in the bottom row what a read of GitHub changed. true is the default.
@@ -756,7 +795,7 @@ then   = "changes_requested"
 
 One read of a repository with 60 open pull requests costs about 60 of GitHub's 5,000 API
 points an hour. Once a view that can show issues has opened, each read costs about 3 more
-per 50 open issues, and opening a preview about 1. Work shows units, which are made of
+per 50 open issues, and opening a page about 1 for each pull request or issue on it. Work shows units, which are made of
 issues, so gh-tui reads them from the start, and the pull requests merged within
 `keep_done`, for about 1 point more.
 
@@ -772,13 +811,13 @@ issues, so gh-tui reads them from the start, and the pull requests merged within
 - `y` puts the link on the clipboard with OSC 52, which most terminals take. Inside tmux
   it needs `set -g set-clipboard on`.
 - With more than 50 review threads on a pull request, the thread counts cover the first 50.
-- The issue rules see an issue's latest 30 comments, and an issue's preview its first 100.
-- A pull request's preview reads the latest 100 of its comments, reviews and commits, its
+- The issue rules see an issue's latest 30 comments, and an issue's page its first 100.
+- A pull request's page reads the latest 100 of its comments, reviews and commits, its
   first 50 review threads and the first 20 comments of each. It says how many earlier ones
   are only on GitHub.
 - Fix Open trusts GitHub's closing references. A pull request that only mentions the issue
   does not count, and one in another repository is not listed.
-- The preview does not show SVG pictures, `:emoji:` shortcodes or videos, and its links
+- The page does not show SVG pictures, `:emoji:` shortcodes or videos, and its links
   cannot be clicked.
 
 ## Development
@@ -793,7 +832,7 @@ cargo fmt --all --check
 status and one stack, `tests/fixtures/issues.json` one with an issue for every issue status,
 `tests/fixtures/merged.json` one with pull requests merged lately,
 `tests/fixtures/issue-88.json` the text and comments of one issue, and
-`tests/fixtures/pull-104.json` the conversation of one pull request, for their previews.
+`tests/fixtures/pull-104.json` the conversation of one pull request, for their pages.
 `tests/ui.rs` drives the TUI with keys and clicks through ratatui's `TestBackend` and reads
 the screen it draws. The `render` example draws it the same way and prints the frame, as
 text or, with `--ansi`, in color for a terminal. Its records file has notes, and an inbox
@@ -813,7 +852,7 @@ cargo run --example render -- --keys "j j j j j j j j Enter e Down Down Tab Ente
 ```
 
 The README's screenshots are such frames printed with `--ansi` in kitty, JetBrains Mono at
-16 pt. `--pictures` asks the terminal how it shows pictures, so that the preview's are drawn
+16 pt. `--pictures` asks the terminal how it shows pictures, so that the page's are drawn
 as kitty graphics rather than in half blocks:
 
 ```

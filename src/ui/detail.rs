@@ -55,7 +55,7 @@ impl App {
         let note: PanelAction = ("n".into(), note.into(), Action::Note);
         let open: PanelAction = ("o".into(), "open".into(), Action::Open);
         let copy: PanelAction = ("y".into(), "copy link".into(), Action::Copy);
-        let preview: PanelAction = ("p".into(), "preview".into(), Action::Preview);
+        let preview: PanelAction = ("p".into(), "page".into(), Action::Preview);
         let mut by_hand: Vec<PanelAction> = vec![("e".into(), "edit".into(), Action::Edit)];
         if self.item(id).is_some_and(|item| self.has_hand(item)) {
             by_hand.push(("R".into(), "rule".into(), Action::MakeRule));
@@ -105,6 +105,8 @@ impl App {
 
     /// A row for each plugin that draws something about item `number`: its mark, then its
     /// line, cut to fit, and under it the rows it draws, each with its detail at the right.
+    /// Beside a page that has the plugin's files for the item, a row whose text is a file's
+    /// tab is marked while that tab is open, and a click on it opens it.
     pub(super) fn plugin_lines(&self, number: u64, width: usize) -> Vec<Line<'static>> {
         let p = self.palette;
         let mut lines = Vec::new();
@@ -120,6 +122,10 @@ impl App {
             }
             spans.push(Span::styled(plain(&shown.line), p.text));
             lines.push(Line::from(fit(spans, width)));
+            if self.has_tabs(index, number) {
+                lines.extend(self.tab_lines(index, number, shown, width));
+                continue;
+            }
             let room = width.saturating_sub(LABEL);
             for row in &shown.rows {
                 let detail = truncate(&plain(&row.detail), room / 2);
@@ -136,6 +142,49 @@ impl App {
                 ]));
             }
         }
+        lines
+    }
+
+    /// The rows plugin `index` draws about part `number` of the page: those that name a
+    /// tab, marked while it is open, then how to open one.
+    fn tab_lines(
+        &self,
+        index: usize,
+        number: u64,
+        shown: &crate::plugins::Shown,
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        let p = self.palette;
+        let plain = |text: &str| text.replace(['\n', '\r', '\t'], " ").trim().to_owned();
+        let mut lines = Vec::new();
+        let room = width.saturating_sub(2);
+        for row in &shown.rows {
+            let tab = self.tab_of_row(index, number, &plain(&row.text));
+            let detail = truncate(&plain(&row.detail), room / 2);
+            let gap = if detail.is_empty() { 0 } else { 2 };
+            let text = truncate(
+                &plain(&row.text),
+                room.saturating_sub(text::width(&detail) + gap),
+            );
+            let pad = room.saturating_sub(text::width(&text) + text::width(&detail));
+            let open = tab.is_some_and(|(_, open)| open);
+            let color = match row.color {
+                _ if open => p.lavender,
+                Some(hue) => self.palette.hue(hue),
+                None => p.text,
+            };
+            let line = Line::from(vec![
+                Span::styled(if open { "▌ " } else { "  " }, p.lavender),
+                Span::styled(text, Style::new().fg(color)),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(detail, p.overlay1),
+            ]);
+            if let Some((tab, _)) = tab {
+                self.tab_rows.borrow_mut().push((line.clone(), tab));
+            }
+            lines.push(line);
+        }
+        lines.push(Line::styled("  tab or a click opens one", p.overlay0));
         lines
     }
 
@@ -172,6 +221,7 @@ impl App {
             height: inner.height - 2,
             ..inner.inner(Margin::new(1, 0))
         };
+        self.tab_rows.borrow_mut().clear();
         let (lines, focus) = lines(self, content.width as usize);
         let most = lines.len().saturating_sub(content.height as usize) as u16;
         if std::mem::take(&mut self.focus_moved)
@@ -180,18 +230,43 @@ impl App {
             self.detail_scroll = line as u16;
         }
         self.detail_scroll = self.detail_scroll.min(most);
+        let tab_rows = std::mem::take(&mut *self.tab_rows.borrow_mut());
+        let shown = (self.detail_scroll as usize)..(self.detail_scroll + content.height) as usize;
+        for (i, line) in lines.iter().enumerate().filter(|(i, _)| shown.contains(i)) {
+            if let Some((_, tab)) = tab_rows.iter().find(|(row, _)| row == line) {
+                let at = Rect {
+                    y: content.y + (i - shown.start) as u16,
+                    height: 1,
+                    ..content
+                };
+                self.hit(at, Hit::Act(Action::PageTab(*tab)));
+            }
+        }
         frame.render_widget(
             Paragraph::new(lines).scroll((self.detail_scroll, 0)),
             content,
         );
         let more = |text: &'static str| Line::styled(text, p.overlay1).right_aligned();
+        // On the page, J and K scroll the details, and the page down keys the open tab.
+        let (up, down) = if self.page.is_some() {
+            (" ↑ K ", " ↓ J ")
+        } else {
+            (" ↑ PgUp ", " ↓ PgDn ")
+        };
         if self.detail_scroll > 0 {
             let top = Rect {
                 y: area.y,
                 height: 1,
                 ..area.inner(Margin::new(2, 0))
             };
-            frame.render_widget(more(" ↑ PgUp ").left_aligned(), top);
+            // Beside the page, at the right, so that the title stays.
+            let up = more(up);
+            let up = if self.page.is_some() {
+                up
+            } else {
+                up.left_aligned()
+            };
+            frame.render_widget(up, top);
         }
         if self.detail_scroll < most {
             let bottom = Rect {
@@ -199,7 +274,7 @@ impl App {
                 height: 1,
                 ..area.inner(Margin::new(2, 0))
             };
-            frame.render_widget(more(" ↓ PgDn "), bottom);
+            frame.render_widget(more(down), bottom);
         }
 
         if over {
@@ -237,7 +312,10 @@ impl App {
             );
         };
 
-        para(&mut lines, &pr.title, Style::new().fg(p.text).bold());
+        // The page's header has the title.
+        if self.page.is_none() {
+            para(&mut lines, &pr.title, Style::new().fg(p.text).bold());
+        }
         let author_color = if pr.author == self.viewer {
             p.lavender
         } else {
@@ -344,6 +422,19 @@ impl App {
     /// someone did, the rule that the rules go by, and what the fields that rule reads hold.
     pub(super) fn status_lines(&self, item: Item, width: usize) -> Vec<Line<'static>> {
         let p = self.palette;
+        // A page alone can be of an item that is not open: it says how it ended, as its
+        // conversation does, rather than a status from rules made for open items.
+        let ended = self.page.as_ref().and_then(|page| {
+            let talk = page
+                .talks
+                .iter()
+                .find(|talk| talk.number() == item.number())?;
+            talk.ended()
+        });
+        if let Some((name, color)) = ended {
+            let color = p.named(color).unwrap_or(p.subtext1);
+            return vec![Line::styled(name, Style::new().fg(color).bold())];
+        }
         let field = self.status_field();
         let cx = self.context(&self.records);
         let mut lines = Vec::new();
