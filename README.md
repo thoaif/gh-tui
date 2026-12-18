@@ -649,8 +649,10 @@ then does the same for them, and for the whole of a unit of work. It is a folder
 [`plugins/herdr`](plugins/herdr) links a pull request or an issue to a
 [herdr](https://herdr.dev) tab: `h` goes to the tab, or asks which workspace to make one in,
 on any machine saved in herdr. A tab you name `#123` in a checkout of the repository is
-linked to #123 too. Its column shows what the agent there is doing. A tab it makes says in
-environment variables which item it is for, so an agent started there can be told.
+linked to #123 too. Its column shows what the agent there is doing. Press `A` to
+[find an agent conversation](plugins/herdr/README.md#find-an-agent-conversation)
+for the item, even after its tab closes. A tab the plugin makes says in environment
+variables which item it is for, so an agent started there can be told.
 
 ```
 mkdir -p ~/.config/gh-tui/plugins

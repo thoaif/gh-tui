@@ -15,6 +15,8 @@
 #               it are one piece of work and one of them has a tab, it offers that tab.
 #   workspaces  read one saved machine's workspaces, for that question
 #   create      make the tab in the workspace picked, or link the tab picked
+#   conversations  the A key: list this item's agent conversations and its linked items'
+#   open        focus the agent picked, or resume its conversation
 #   show        mark each item with what the agent in its tab is doing, and link each item
 #               with no open tab to the one tab named after it
 #
@@ -30,6 +32,7 @@
 # those on saved machines, and gh-tui on PATH for link, unlink, preview and the offer of
 # another item's tab.
 set -euo pipefail
+plugin=$(dirname "$0")
 
 # Seconds herdr has to answer, on this machine or a saved one. gh-tui stops this script,
 # and what it started, after 5.
@@ -38,12 +41,16 @@ WAIT=2
 # Runs herdr on this machine, or with --machine when $1 names one. herdr prints JSON, its
 # errors too. Nothing is printed when herdr cannot be reached in time.
 on() {
+  run_herdr "$@" || true
+}
+
+run_herdr() {
   local machine=$1
   shift
   if [[ -n $machine ]]; then
-    timeout -k 1 "$WAIT" herdr --machine "$machine" "$@" 2>/dev/null || true
+    timeout -k 1 "$WAIT" herdr --machine "$machine" "$@" 2>/dev/null
   else
-    timeout -k 1 "$WAIT" herdr "$@" 2>/dev/null || true
+    timeout -k 1 "$WAIT" herdr "$@" 2>/dev/null
   fi
 }
 
@@ -67,9 +74,9 @@ ITEM='def item($machine; $where):
            machine: (if $machine == "" then null else $machine end),
            machine_label: (if $machine == "" then null else $where end)}};'
 
-# Each item a request is about, as {number, data}.
-ITEMS='def items: (.prs[] | {number: .pr.number, data}),
-                  ((.issues // [])[] | {number: .issue.number, data});'
+# Each item a request is about, with its number and data.
+ITEMS='def items: (.prs[] | {number: .pr.number, item: .pr, data}),
+                  ((.issues // [])[] | {number: .issue.number, item: .issue, data});'
 
 # Whether an item from `items` needs a tab: it has none, or its tab's machine answered in
 # $state, as show reads it, and the tab is not there, so it was closed.
@@ -136,21 +143,21 @@ machine_state() {
        panes: (parsed($panes) | .result.panes? // []),
        workspaces: (parsed($workspaces) | .result.workspaces? // []
                     | map({key: .workspace_id, value: .label}) | from_entries),
-       target: (if $id == "" then "" else $machine.target end),
-       label: $machine.label}'
+       target: (if $id == "" then "" elif $machine.enabled then $machine.target else null end),
+       label: $machine.label}
+    | {($id): .}'
 }
 
 # The tabs named after an item in $2, a JSON array of numbers, with a pane in a checkout of
-# $1, on the machines in $3, by ID, as machine_state gives them. The result is
-# {"12": [{tab, label, workspace, machine, machine_label}]}, with machine "" for this one.
+# $1, on the machines in $scratch/state, by ID, as machine_state gives them. The result is
+# {"12": [{tab, label, workspace, machine, machine_label, folders}]}, with machine "" for this one.
 # A tab is named after #12 when its label is "#12" or starts with "#12" and white space. A
 # pane is in the checkout when its cwd or the cwd of the program in front is. The folders
 # are checked all at the same time.
 named_tabs() {
-  local repo=$1 wanted=$2 state=$3 candidates machine target folder i=0
-  # -n: the request on stdin was read already.
-  candidates=$(jq -nc --argjson wanted "$wanted" --argjson state "$state" '
-    [$state | to_entries[]
+  local repo=$1 wanted=$2 candidates machine target folder i=0
+  candidates=$(jq -c --argjson wanted "$wanted" '
+    [to_entries[]
      # A saved machine that herdr no longer lists has no target to reach it by.
      | select(.key == "" or (.value.target // "") != "")
      | .key as $machine | .value as $here
@@ -161,7 +168,7 @@ named_tabs() {
      | {number: $number, tab: $id, label, workspace: .workspace_id,
         machine: $machine, machine_label: $here.label, target: $here.target,
         folders: ([$here.panes[] | select(.tab_id == $id) | .cwd, .foreground_cwd
-                   | select(. != null)] | unique)}]')
+                   | select(. != null)] | unique)}]' "$scratch/state")
   while IFS=$'\x1f' read -r machine target folder; do
     {
       if in_repo "$target" "$folder" "$repo"; then
@@ -175,8 +182,8 @@ named_tabs() {
   cat "$scratch"/inside-* >"$scratch/inside" 2>/dev/null || true
   jq -c --slurpfile inside "$scratch/inside" '
     map(. as $tab
-        | select(any(.folders[]; {machine: $tab.machine, folder: .} | IN($inside[])))
-        | del(.folders, .target))
+        | .folders |= map(select({machine: $tab.machine, folder: .} | IN($inside[])))
+        | select(.folders != []) | del(.target))
     | group_by(.number)
     | map({key: (.[0].number | tostring), value: map(del(.number))})
     | from_entries' <<<"$candidates"
@@ -210,8 +217,9 @@ go_to_tab() {
   on "" pane list >"$scratch/panes" &
   on "" workspace list >"$scratch/workspaces" &
   wait
-  named=$(named_tabs "$(jq -r '.repo' <<<"$input")" "[$number]" \
-    "{\"\": $(machine_state "" '[]')}" | jq -c --arg number "$number" '.[$number] // []')
+  machine_state "" '[]' >"$scratch/state"
+  named=$(named_tabs "$(jq -r '.repo' <<<"$input")" "[$number]" |
+    jq -c --arg number "$number" '.[$number] // []')
   if [[ $(jq 'length' <<<"$named") == 1 ]]; then
     tab=$(jq -r '.[0].tab' <<<"$named")
     label=$(jq -r '.[0].label' <<<"$named")
@@ -366,8 +374,121 @@ create_tab() {
        + (if $machine == "" then {} else {machine: $machine, machine_label: $where} end))}}'
 }
 
+# Keep history apart from the tab link, which is replaced or cleared on relink/unlink.
+# The file holds one JSON object per discovery. Two viewers may append the same session.
+read_history() {
+  local name
+  name=$(jq -rn --arg repo "$1" '$repo | ascii_downcase | @uri')
+  history=${XDG_DATA_HOME:-$HOME/.local/share}/gh-tui/herdr/$name.jsonl
+  if [[ -f $history ]]; then
+    jq -Rc 'fromjson? | objects | select((.number | type) == "number"
+      and (.at | type) == "number" and (.id | type) == "string")' "$history" >"$scratch/history"
+  else
+    : >"$scratch/history"
+  fi
+}
+
+remember() {
+  jq -nc -L "$plugin" --slurpfile known "$scratch/history" --slurpfile state "$scratch/state" \
+    --slurpfile named "$scratch/named" '
+    include "conversations";
+    def key: [.number, identity] | tojson;
+    INDEX($known[]; key) as $seen
+    | [discovered($state[0]; $named[0]) | select($seen[key] == null)]
+    | unique_by(key)[]' >"$scratch/new"
+  if [[ -s $scratch/new ]]; then
+    (umask 077; mkdir -p "${history%/*}"; cat "$scratch/new" >>"$history")
+    cat "$scratch/new" >>"$scratch/history"
+  fi
+}
+
+pick_conversation() {
+  local input history
+  input=$(cat)
+  read_history "$(jq -r '.repo' <<<"$input")"
+  jq -L "$plugin" --slurpfile history "$scratch/history" 'include "conversations";'"$ONE"'
+    one.item as $item
+    | ($item | conversations($history | by_number)) as $all
+    | if $all == [] then
+        {message: "No conversations recorded for #\($item.number). Name a herdr tab #\($item.number) and start an agent."}
+      else
+        {pick: {title: "Agent conversations for #\($item.number)", action: "open",
+          items: [$all[:1000][] | {label: title,
+            detail: ((if .machine == "" then "" else "\(.machine_label) · " end)
+                     + (.at | strftime("%Y-%m-%d %H:%M UTC"))),
+            value: identity}]}}
+      end' <<<"$input"
+}
+
+open_conversation() {
+  local input repo history session machine target agent id agents pane cwd label command created tab
+  input=$(cat)
+  repo=$(jq -r '.repo' <<<"$input")
+  read_history "$repo"
+  session=$(jq -c -L "$plugin" --slurpfile history "$scratch/history" 'include "conversations";'"$ONE"'
+    .picked as $choice | one.item | conversations($history | by_number)[]
+    | select(identity == $choice)' <<<"$input")
+  [[ -n $session ]] || fail "This conversation is no longer linked to the item."
+  machine=$(jq -r '.machine' <<<"$session")
+  target=$(jq -r '.target // empty' <<<"$session")
+  agent=$(jq -r '.agent' <<<"$session")
+  id=$(jq -r '.id' <<<"$session")
+  cwd=$(jq -r '.cwd' <<<"$session")
+  if [[ -n $machine ]]; then
+    timeout -k 1 "$WAIT" herdr machine list --json 2>/dev/null |
+      jq -e --arg m "$machine" --arg t "$target" \
+        'any(.[]; .enabled and .id == $m and .target == $t)' >/dev/null ||
+      fail "The saved herdr machine changed or is unavailable."
+  fi
+
+  # Look again when Enter is pressed. Even the pane ID can have been reused.
+  agents=$(run_herdr "$machine" agent list | jq -ce '.result.agents | arrays') ||
+    fail "Could not check running agents. No conversation was started."
+  pane=$(jq -r -L "$plugin" --arg agent "$agent" --arg id "$id" '
+    include "conversations";
+    first(.[] | select(live_session == {$agent, $id}) | .pane_id) // empty' <<<"$agents")
+  if [[ -n $pane ]]; then
+    run_herdr "$machine" agent focus "$pane" | jq -e '.result.agent' >/dev/null ||
+      fail "Could not focus the $agent conversation. Try again."
+    jq -n --arg agent "$agent" '{message: "Focused the \($agent) conversation.", tone: "good"}'
+    return
+  fi
+  if jq -e --arg agent "$agent" --arg cwd "$cwd" '
+    any(.[]; .agent == $agent and (.foreground_cwd // .cwd) == $cwd
+      and (.agent_session.kind != "id" or .agent_session.agent != $agent
+           or (.agent_session.value // "") == ""))' >/dev/null <<<"$agents"; then
+    fail "A $agent agent in this checkout has no session ID. Check it before resuming."
+  fi
+
+  label=$(jq -r '.label' <<<"$session")
+  # pane run submits a shell command. Only literal commands and plain IDs may reach it.
+  case "$agent" in
+    claude) command="claude --resume" ;;
+    codex) command="codex resume" ;;
+    opencode) command="opencode --session" ;;
+    *) fail "Cannot resume $agent. Only a running conversation can be focused." ;;
+  esac
+  [[ $id =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || fail "Invalid $agent session ID."
+  # Recheck the checkout without the remote cache. Herdr may silently choose a parent
+  # directory if the worktree disappeared between the check and tab creation.
+  if [[ $cwd != /* ]] || ! KEPT="$scratch/fresh" in_repo "$target" "$cwd" "$repo"; then
+    fail "Cannot find the original checkout of $repo. No tab was opened."
+  fi
+  created=$(run_herdr "$machine" tab create --cwd "$cwd" --label "$label" --focus) ||
+    fail "Could not confirm a new herdr tab for $agent. Check herdr before retrying."
+  tab=$(jq -r '.result.tab.tab_id // empty' <<<"$created")
+  [[ -n $tab ]] || fail "Could not open a herdr tab for $agent."
+  pane=$(jq -r --arg cwd "$cwd" --arg tab "$tab" '
+    .result.root_pane | select(.cwd == $cwd and .tab_id == $tab) | .pane_id // empty' <<<"$created")
+  if [[ -z $pane ]] || ! run_herdr "$machine" pane run "$pane" "$command $id" >/dev/null; then
+    fail "Opened tab $tab but could not send the $agent resume command."
+  fi
+  jq -n --arg tab "$tab" --arg agent "$agent" \
+    '{message: "Sent the \($agent) resume command to tab \($tab).", tone: "good"}'
+}
+
 show() {
-  local input saved machines id wait suffix state='{}' wanted named style config
+  local input saved machines id wait suffix wanted style config repo history
   input=$(cat)
   saved=$(timeout -k 1 "$WAIT" herdr machine list --json 2>/dev/null || true)
   jq -e 'type == "array"' >/dev/null 2>&1 <<<"$saved" || saved='[]'
@@ -400,14 +521,14 @@ show() {
   done <<<"$machines"
   wait
   while IFS=$'\x1f' read -r id _; do
-    state=$(jq -cn --argjson state "$state" --arg id "$id" \
-      --argjson machine "$(machine_state "$id" "$saved")" '$state + {($id): $machine}')
-  done <<<"$machines"
-  # The items with no open tab, and the tabs named after them. An item with one is linked to
-  # it, and drawn with it at once.
-  wanted=$(jq -c --argjson state "$state" "$ITEMS$NEEDS"'
-    [items | select(needs_tab($state)) | .number]' <<<"$input")
-  named=$(named_tabs "$(jq -r '.repo' <<<"$input")" "$wanted" "$state")
+    machine_state "$id" "$saved"
+  done <<<"$machines" | jq -sc 'add' >"$scratch/state"
+  # A tab can gain a new agent long after it was linked.
+  repo=$(jq -r '.repo' <<<"$input")
+  wanted=$(jq -c "$ITEMS"'[items | .number, .item.closes[]?] | unique' <<<"$input")
+  named_tabs "$repo" "$wanted" >"$scratch/named"
+  read_history "$repo"
+  remember
   style=dots
   config=$(herdr --help 2>/dev/null | sed -n 's/^Config: //p' || true)
   if [[ -n $config ]] && grep -qE \
@@ -415,8 +536,8 @@ show() {
   then
     style=symbols
   fi
-  jq -n --argjson input "$input" --argjson state "$state" --argjson named "$named" \
-    --arg style "$style" "$ITEMS"'
+  jq -L "$plugin" --slurpfile states "$scratch/state" --slurpfile names "$scratch/named" \
+    --slurpfile history "$scratch/history" --arg style "$style" 'include "conversations";'"$ITEMS$NEEDS"'
     def agent($status):
       ({working: {dots: "●", symbols: "◐", color: "yellow", says: "agent working"},
         blocked: {dots: "●", symbols: "×", color: "red", says: "agent waiting on you"},
@@ -424,7 +545,12 @@ show() {
         idle: {dots: "○", symbols: "○", color: "green", says: "agent idle"}}[$status // ""]
        // {dots: "·", symbols: "·", color: "overlay", says: "no agent"})
       | {mark: .[$style], color, says};
-    ($named | with_entries(select(.value | length == 1) | .value |= (.[0]
+    . as $input
+    | $states[0] as $state
+    | ($history | by_number) as $history
+    | ([items | select(needs_tab($state)) | .number | tostring] as $wanted
+       | $names[0] | with_entries(select(.key | IN($wanted[])))) as $named
+    | ($named | with_entries(select(.value | length == 1) | .value |= (.[0]
       | {tab} + (if .machine == "" then {} else {machine, machine_label} end))))
       as $linked
     | {data: $linked, show: ([$input | items] | map(
@@ -434,6 +560,7 @@ show() {
       | ($data.machine // "") as $machine
       | ($data.machine_label // $machine) as $where
       | $state[$machine] as $here
+      | (.item | rows_for($history; $state)) as $rows
       | {key: $key, value: (
           if $count > 1 then
             {line: "\($count) tabs are named #\(.number). Rename all but one to link it."}
@@ -448,8 +575,8 @@ show() {
             | ($here.workspaces[$tab.workspace_id] // $tab.workspace_id) as $workspace
             | {mark: $agent.mark, color: $agent.color,
                line: "\($agent.says) · \(if $machine == "" then "" else "\($where): " end)\($workspace) › \($tab.label)"}
-          end)})
-      | from_entries)}'
+          end | if $rows == [] then . else .rows = $rows end)})
+      | from_entries)}' <<<"$input"
 }
 
 link_tab() {
@@ -519,6 +646,8 @@ case "${1:-}" in
   go) go_to_tab ;;
   workspaces) machine_workspaces ;;
   create) create_tab ;;
+  conversations) pick_conversation ;;
+  open) open_conversation ;;
   show) show ;;
   link) shift; link_tab "$@" ;;
   unlink) shift; unlink_tab "$@" ;;

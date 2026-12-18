@@ -4,8 +4,8 @@ Links a pull request or an issue to a [herdr](https://herdr.dev) tab, on this ma
 a machine saved in herdr. `h` goes to the item's tab. When it has none, `h` asks which
 workspace to make it in, on any machine, and makes a tab named `#123` there. A tab you name
 `#123` yourself, in a checkout of the repository, is linked too. The `⌂` column shows what
-the agent in the tab is doing. A herdr key can show the item a tab is named after in a
-popup over the tab.
+the agent in the tab is doing. `A` lists the item's agent conversations. A herdr key can
+show the item a tab is named after in a popup over the tab.
 
 | Mark | Symbols | Meaning |
 |---|---|---|
@@ -24,8 +24,8 @@ reads the config file that `herdr --help` names.
 The details have a row with the agent's state, the machine when it is not this one, the
 workspace and the tab's name.
 
-`h` works in every view: on the selected pull request or issue, and in a view of units of
-work, on the part in focus.
+`h` and `A` work in every list view. They act on the selected pull request or issue,
+or on the part in focus in a unit of work.
 
 ## Install
 
@@ -76,6 +76,59 @@ and the agent in it opens pull request #130, which closes #12. `h` on #130 then 
 "Use the tab of #12" first, above the workspaces. Picking it links #130 to that tab too.
 This needs `gh-tui` on your `PATH`. It works the other way round as well, from an issue to
 the tab of a pull request that closes it.
+
+## Find an agent conversation
+
+Name a tab `#12` or `#12 parser` and run an agent in a checkout of the repository.
+While gh-tui is open, it checks every 5 seconds for agents that report a session ID
+to herdr. It checks each agent's own folder, so a split pane working in a different
+repository stays out of #12's history. Several panes or tabs can contribute
+conversations, even though `h` goes to just one tab.
+
+Press `A` on #12 to search its conversations. If #130 closes #12, you can find
+them from #130 too. The issue also lists conversations from its open pull requests.
+The details show the three most recently discovered conversations, marked `live` or
+dated when first seen. The picker lists up to 1,000, newest first. Type to filter,
+press `Enter` to choose or `Esc` to cancel.
+
+- If the agent is running, gh-tui focuses its current pane on the original machine.
+- Otherwise, for Claude Code, Codex and OpenCode, it opens a new tab in the original
+  folder and sends `claude --resume ID`, `codex resume ID` or `opencode --session ID`.
+  The agent must still have the conversation. Check the new tab for any startup errors.
+- If gh-tui cannot check the running agents, the saved machine changed, or the
+  checkout is gone, it leaves the conversation alone.
+
+### If a conversation is missing
+
+Run `herdr agent list` on the agent's machine. Look for an `agent_session` with
+`kind` set to `id`. An agent can show as working without reporting an ID.
+Check `herdr integration status` and install the integration for the agent you use,
+for example `herdr integration install codex`. Start or resume the agent afterward.
+
+If you manage Codex hooks yourself, keep your existing hooks and add Herdr's command
+to `SessionStart`. With herdr 0.9.5 the entry in the `hooks.SessionStart` array of
+`~/.codex/hooks.json` looks like this.
+
+```json
+{
+  "hooks": [
+    { "type": "command", "command": "\"$HOME/.codex/herdr-agent-state.sh\" session" }
+  ]
+}
+```
+
+Review and trust the hook in Codex. The helper must be installed on that machine.
+gh-tui can only remember sessions it sees during a refresh.
+
+### Where the history lives
+
+The plugin stores the item number, agent, session ID, machine and SSH target, folder,
+tab label and discovery time locally in
+`$XDG_DATA_HOME/gh-tui/herdr/acme%2Frocket.jsonl` for `acme/rocket`.
+`XDG_DATA_HOME` defaults to `~/.local/share`. It never reads transcripts or sends
+the history to GitHub. Closing, renaming or unlinking a tab keeps the history.
+To forget a repository's history, close gh-tui and remove its file. A running
+agent in a matching tab can be discovered again.
 
 ## Preview the tab's item in a popup
 
@@ -175,7 +228,7 @@ Another way is a wrapper that passes the text as a flag:
     item. It has 1 second to answer, not 2. One that does not answer is left alone for a
     minute. gh-tui runs a plugin's calls one at a time, so this keeps a machine that is
     asleep from holding up `h`.
-  - For a tab named after an item with no open tab, it runs `git remote -v` in the folders
+  - For a tab named after an item, it runs `git remote -v` in the folders
     of the tab's panes, over `ssh` on a saved machine. All folders are checked at the same
     time. What a saved machine answers is kept in `~/.cache/gh-tui/herdr` for 10 minutes.
 - A tab is matched by its ID only. After herdr restarts, an ID can name another tab; the
