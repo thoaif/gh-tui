@@ -36,6 +36,10 @@ case "$1 $2" in
     jq --arg id "$3" '[.result.tabs[] | select(.tab_id == $id)] | first
       | if . == null then {error: {code: "tab_not_found", message: "tab \($id) not found"}}
         else {result: {tab: .}} end' "$dir/tabs.json" 2>/dev/null ;;
+  "agent list") cat "$dir/agents.json" 2>/dev/null ;;
+  "agent focus") jq --arg id "$3" '{result: {agent: (.result.agents[] | select(.pane_id == $id))}}' "$dir/agents.json" ;;
+  "tab create") cat "$dir/created.json" 2>/dev/null ;;
+  "pane run") [[ ! -e $dir/run-fails ]] ;;
   "tab focus") echo '{"result": {}}' ;;
   *) echo '{"error": {"message": "the fake herdr does not know this"}}' ;;
 esac
@@ -141,6 +145,7 @@ impl Herdr {
             .arg(action)
             .env("PATH", path)
             .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -196,6 +201,12 @@ fn request(action: &str, issues: &[(u64, Value)]) -> Value {
         })
         .collect();
     json!({"protocol": 1, "repo": "acme/rocket", "action": action, "prs": [], "issues": issues})
+}
+
+fn agent(tab: &str, cwd: &Path, name: &str, id: &str) -> Value {
+    json!({"tab_id": tab, "pane_id": "w1:p2", "cwd": cwd, "agent": name,
+           "agent_session": {"agent": name, "kind": "id", "value": id,
+                             "source": format!("herdr:{name}")}})
 }
 
 fn linked(reply: &Reply) -> Vec<u64> {
@@ -806,4 +817,272 @@ fn preview_fails_as_gh_tui_does_and_names_one_without_preview() {
         1,
         "the old one was not asked to preview"
     );
+}
+
+#[test]
+fn conversations_follow_the_agent_panes_checkout_and_survive_a_closed_tab() {
+    let Some(herdr) = Herdr::new("history") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    let other = herdr.checkout("other", "git@github.com:acme/other.git");
+    herdr.tabs(json!([tab("w1:t1", "#12 parser"), tab("w1:t2", "#12x")]));
+    let mut elsewhere = agent("w1:t1", &rocket, "claude", "elsewhere");
+    elsewhere["foreground_cwd"] = json!(other);
+    herdr.panes(json!([
+        agent("w1:t1", &rocket, "codex", "abc12345"),
+        agent("w1:t1", &other, "claude", "wrong"),
+        elsewhere,
+        agent("w1:t2", &rocket, "claude", "wrong-label"),
+        pane("w1:t1", &rocket),
+    ]));
+    let input = request("show", &[(12, json!({"tab":"w1:t1"}))]);
+    let first = herdr.run("show", input.clone());
+    assert!(first.data.is_empty(), "keep the existing link");
+    let rows = &first.show[&12].rows;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].text.contains("codex") && rows[0].text.contains("parser"));
+    assert!(rows[0].detail.contains("live"));
+    herdr.run("show", input.clone());
+    herdr.tabs(json!([]));
+    herdr.panes(json!([]));
+    let after = herdr.run("show", input.clone());
+    assert_eq!(after.show[&12].rows.len(), 1);
+    assert!(!after.show[&12].rows[0].detail.contains("live"));
+    let mut pr = json!({"protocol":1,"repo":"acme/rocket","action":"show","issues":[],
+                        "prs":[{"pr":{"number":130,"closes":[12]},"data":null}]});
+    assert_eq!(
+        herdr.run("show", pr.clone()).show[&130].rows,
+        after.show[&12].rows
+    );
+    pr["repo"] = json!("acme/other");
+    assert!(herdr.run("show", pr).show[&130].rows.is_empty());
+}
+
+#[test]
+fn picking_a_conversation_finds_its_current_pane_and_never_resumes_on_a_failed_lookup() {
+    let Some(herdr) = Herdr::new("pick-agent") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    let pick = request("conversations", &[(12, Value::Null)]);
+    let empty = herdr.run("conversations", pick.clone());
+    assert!(empty.pick.is_none());
+    assert!(empty.message.unwrap().contains("#12"));
+    herdr.tabs(json!([tab("w1:t1", "#12 parser")]));
+    let mut live = agent("w1:t1", &rocket, "claude", "abc12345");
+    herdr.panes(json!([live]));
+    herdr.run("show", request("show", &[(12, Value::Null)]));
+    let picker = herdr.run("conversations", pick).pick.unwrap();
+    assert_eq!(picker.items.len(), 1);
+    assert!(picker.items[0].label.contains("parser"));
+    let mut choice = request(&picker.action, &[(12, Value::Null)]);
+    choice["picked"] = picker.items[0].value.clone();
+    assert_eq!(herdr.run(&picker.action, choice.clone()).tone, Tone::Bad);
+    // A missing session ID is inconclusive, even when Herdr itself answered.
+    herdr.write(
+        "agents.json",
+        json!({"result":{"agents":[
+            {"agent":"claude", "cwd":rocket, "pane_id":"w1:p2"}
+        ]}}),
+    );
+    assert_eq!(herdr.run(&picker.action, choice.clone()).tone, Tone::Bad);
+    live["pane_id"] = json!("w3:p5");
+    herdr.write(
+        "agents.json",
+        json!({"result":{"agents":[
+            agent("w1:t1", &rocket, "claude", "another"), live
+        ]}}),
+    );
+    assert_eq!(herdr.run(&picker.action, choice.clone()).tone, Tone::Good);
+    choice["issues"][0]["issue"]["number"] = json!(13);
+    assert_eq!(herdr.run(&picker.action, choice).tone, Tone::Bad);
+    let calls = herdr.calls();
+    assert!(calls.contains("agent focus w3:p5"), "{calls}");
+    assert!(!calls.contains("tab create"));
+    assert!(!calls.contains("pane run"));
+}
+
+#[test]
+fn resume_uses_only_the_saved_checkout_a_known_command_and_the_new_root_pane() {
+    let Some(herdr) = Herdr::new("resume") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket one", "git@github.com:acme/rocket.git");
+    herdr.tabs(json!([tab("w1:t1", "#130 parser")]));
+    let id = "019b43f0-a31b-7263-85b3-f4badf0b045e";
+    let mut show = request("show", &[]);
+    show["prs"] = json!([{"pr":{"number":130,"closes":[12]}}]);
+    for (name, value) in [
+        ("claude", id),
+        ("codex", id),
+        ("opencode", "ses_123"),
+        ("codex", "abc; touch unwanted"),
+        ("unfamiliar", "abc"),
+    ] {
+        herdr.panes(json!([agent("w1:t1", &rocket, name, value)]));
+        herdr.run("show", show.clone());
+    }
+    herdr.tabs(json!([]));
+    herdr.panes(json!([]));
+    herdr.write("agents.json", json!({"result":{"agents":[]}}));
+    let mut input = request("conversations", &[(12, Value::Null)]);
+    input["issues"][0]["issue"]["closed_by"] = json!([130]);
+    let pick = herdr.run("conversations", input.clone()).pick.unwrap();
+    let open = |name: &str, value: &str| {
+        let mut choice = input.clone();
+        let item = pick
+            .items
+            .iter()
+            .find(|i| i.label.starts_with(name) && i.value["id"] == value)
+            .unwrap();
+        choice["picked"] = item.value.clone();
+        herdr.run(&pick.action, choice)
+    };
+    assert_eq!(open("codex", "abc; touch unwanted").tone, Tone::Bad);
+    assert_eq!(open("unfamiliar", "abc").tone, Tone::Bad);
+    assert!(!herdr.calls().contains("tab create"));
+    let created = |cwd: &Path| {
+        herdr.write(
+            "created.json",
+            json!({"result":{
+                "tab":{"tab_id":"w4:t9"},
+                "root_pane":{"pane_id":"w4:p8","tab_id":"w4:t9","cwd":cwd}
+            }}),
+        )
+    };
+    created(&herdr.root);
+    assert_eq!(open("codex", id).tone, Tone::Bad);
+    assert!(!herdr.calls().contains("pane run"));
+    created(&rocket);
+    for (name, value, command) in [
+        ("claude", id, "claude --resume"),
+        ("codex", id, "codex resume"),
+        ("opencode", "ses_123", "opencode --session"),
+    ] {
+        assert_eq!(open(name, value).tone, Tone::Good);
+        let calls = herdr.calls();
+        assert!(
+            calls.contains(&format!("--cwd {}", rocket.display())),
+            "{calls}"
+        );
+        assert!(
+            calls.contains(&format!("pane run w4:p8 {command} {value}\n")),
+            "{calls}"
+        );
+    }
+    herdr.write("run-fails", json!(true));
+    let failed = open("codex", id);
+    assert_eq!(failed.tone, Tone::Bad);
+    assert!(failed.message.unwrap().contains("w4:t9"));
+    let calls = herdr.calls().matches("tab create").count();
+    std::fs::rename(&rocket, herdr.root.join("moved")).unwrap();
+    assert_eq!(open("codex", id).tone, Tone::Bad);
+    assert_eq!(herdr.calls().matches("tab create").count(), calls);
+}
+
+#[test]
+fn saved_conversations_stay_on_the_original_machine_and_recheck_its_checkout() {
+    let Some(herdr) = Herdr::new("remote-agent") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    let issue = [(909, Value::Null)];
+    saved_machines(&herdr);
+    let agent = agent("w1:t1", &rocket, "opencode", "ses_123");
+    herdr.write(
+        "m1/tabs.json",
+        json!({"result":{"tabs":[tab("w1:t1", "#909")]}}),
+    );
+    herdr.write("m1/panes.json", json!({"result":{"panes":[agent]}}));
+    let shown = herdr.run("show", request("show", &issue));
+    assert!(shown.show[&909].rows[0].detail.contains("mac"));
+    let pick = herdr
+        .run("conversations", request("conversations", &issue))
+        .pick
+        .unwrap();
+    let mut choice = request(&pick.action, &issue);
+    choice["picked"] = pick.items[0].value.clone();
+    herdr.write("m1/agents.json", json!({"result":{"agents":[agent]}}));
+    assert_eq!(herdr.run("open", choice.clone()).tone, Tone::Good);
+    assert!(herdr.calls().contains("--machine m1 agent focus w1:p2"));
+    herdr.write("m1/agents.json", json!({"result":{"agents":[]}}));
+    herdr.write(
+        "m1/created.json",
+        json!({"result":{
+            "tab":{"tab_id":"w1:t4"},
+            "root_pane":{"tab_id":"w1:t4","pane_id":"w1:p5","cwd":rocket}
+        }}),
+    );
+    assert_eq!(herdr.run("open", choice.clone()).tone, Tone::Good);
+    assert!(
+        herdr
+            .calls()
+            .contains("--machine m1 pane run w1:p5 opencode --session ses_123")
+    );
+    std::fs::rename(&rocket, herdr.root.join("moved")).unwrap();
+    assert_eq!(herdr.run("open", choice.clone()).tone, Tone::Bad);
+    assert_eq!(herdr.calls().matches("tab create").count(), 1);
+    let checks = herdr.calls().matches("agent list").count();
+    herdr.write(
+        "machines.json",
+        json!([{"id":"m1", "target":"another", "enabled":true}]),
+    );
+    assert_eq!(herdr.run("open", choice).tone, Tone::Bad);
+    assert_eq!(herdr.calls().matches("agent list").count(), checks);
+}
+
+#[test]
+fn a_large_pane_list_does_not_hide_the_sessions_in_a_named_tab() {
+    let Some(herdr) = Herdr::new("many-panes") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    herdr.tabs(json!([tab("w1:t1", "#12")]));
+    let mut panes = vec![agent("w1:t1", &rocket, "codex", "one")];
+    for n in 2..=400 {
+        panes.push(json!({"tab_id":format!("w1:t{n}"),"terminal_title":"x".repeat(350)}));
+    }
+    herdr.panes(json!(panes));
+    let reply = herdr.run("show", request("show", &[(12, Value::Null)]));
+    assert_eq!(reply.show[&12].rows.len(), 1);
+}
+
+#[test]
+fn an_issue_finds_distinct_sessions_in_its_pr_tab_before_the_pr_list_arrives() {
+    let Some(herdr) = Herdr::new("linked-pr") else {
+        return;
+    };
+    let rocket = herdr.checkout("rocket", "git@github.com:acme/rocket.git");
+    herdr.tabs(json!([tab("w1:t1", "#130 review")]));
+    let first = agent(
+        "w1:t1",
+        &rocket,
+        "codex",
+        "019b43f0-a31b-7263-85b3-f4badf0b045e",
+    );
+    let mut second = agent(
+        "w1:t1",
+        &rocket,
+        "codex",
+        "019b43f0-a31c-7102-9a05-a30eacf248fd",
+    );
+    second["pane_id"] = json!("w1:p3");
+    herdr.panes(json!([first, second]));
+    let mut input = request("show", &[(12, Value::Null)]);
+    input["issues"][0]["issue"]["closed_by"] = json!([130]);
+    let reply = herdr.run("show", input.clone());
+    assert!(reply.data.is_empty(), "the PR's tab stays its own");
+    let rows = &reply.show[&12].rows;
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].text, rows[1].text);
+    input["action"] = json!("conversations");
+    let items = herdr
+        .run("conversations", input.clone())
+        .pick
+        .unwrap()
+        .items;
+    assert_ne!(items[0].label, items[1].label);
+    input["issues"][0]["issue"]["closed_by"] = json!([]);
+    assert!(herdr.run("conversations", input).pick.is_none());
 }
