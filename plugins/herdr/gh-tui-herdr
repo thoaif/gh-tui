@@ -38,19 +38,27 @@ plugin=$(dirname "$0")
 # and what it started, after 5.
 WAIT=2
 
-# Runs herdr on this machine, or with --machine when $1 names one. herdr prints JSON, its
-# errors too. Nothing is printed when herdr cannot be reached in time.
+# Runs herdr on this machine, or with --machine when $1 names one. herdr prints JSON. When
+# it fails, it writes why to stderr, in JSON, as for a tab that is not there, or in plain
+# text: on prints that instead. Nothing is printed when herdr cannot be reached in time.
 on() {
-  run_herdr "$@" || true
+  local error
+  error=$(mktemp "$scratch/error.XXXXXX")
+  call_herdr "$@" 2>"$error" || cat "$error"
 }
 
+# Runs herdr as on does, but fails when herdr fails, and prints nothing then.
 run_herdr() {
+  call_herdr "$@" 2>/dev/null
+}
+
+call_herdr() {
   local machine=$1
   shift
   if [[ -n $machine ]]; then
-    timeout -k 1 "$WAIT" herdr --machine "$machine" "$@" 2>/dev/null
+    timeout -k 1 "$WAIT" herdr --machine "$machine" "$@"
   else
-    timeout -k 1 "$WAIT" herdr "$@" 2>/dev/null
+    timeout -k 1 "$WAIT" herdr "$@"
   fi
 }
 
@@ -206,8 +214,10 @@ go_to_tab() {
         '{message: $message, tone: "good"}'
       return
     fi
-    # An error means the tab is gone, so a new one is made. No answer means no herdr.
-    jq -e '.error' >/dev/null 2>&1 <<<"$info" || fail "herdr${where:+ on $where} did not answer"
+    # When herdr says the tab is not there, it was closed, and a new one is made. Any other
+    # error, such as a machine herdr no longer knows, says nothing about the tab.
+    jq -e '.error.code == "tab_not_found"' >/dev/null 2>&1 <<<"$info" ||
+      fail "herdr${where:+ on $where} did not answer"
   fi
 
   # A tab on this machine named after the item since the last show is linked at once. Saved
@@ -626,8 +636,7 @@ preview_tab() {
   local tab=${HERDR_ACTIVE_TAB_ID:-${HERDR_TAB_ID:-}} folder=${HERDR_ACTIVE_PANE_CWD:-$PWD}
   local info number status=0
   [[ -n $tab ]] || say_and_quit "Run it from a herdr key or a herdr tab: there is no tab to read."
-  # herdr 0.9.5 writes an error, such as a tab that is not there, to stderr.
-  info=$(timeout -k 1 "$WAIT" herdr tab get "$tab" 2>&1 || true)
+  info=$(on "" tab get "$tab")
   if ! jq -e '.result.tab' <<<"$info" >/dev/null 2>&1; then
     jq -e '.error.code == "tab_not_found"' <<<"$info" >/dev/null 2>&1 ||
       say_and_quit "herdr did not answer."
