@@ -659,8 +659,10 @@ then does the same for them, and for the whole of a unit of work. It is a folder
 on any machine saved in herdr. A tab you name `#123` in a checkout of the repository is
 linked to #123 too. Its column shows what the agent there is doing. Press `A` to
 [find an agent conversation](plugins/herdr/README.md#find-an-agent-conversation)
-for the item, even after its tab closes. A tab the plugin makes says in environment
-variables which item it is for, so an agent started there can be told.
+for the item, even after its tab closes. Press `S` on a pull request to
+[start a review](plugins/herdr/README.md#start-a-review) with Claude Code or Codex in a new
+tab, on any machine. A tab the plugin makes says in environment variables which item it is
+for, so an agent started there can be told.
 
 ```
 mkdir -p ~/.config/gh-tui/plugins
@@ -782,6 +784,10 @@ ignore_reviewers = ["some-review-bot"]
 enabled = false
 # Move a key, by the name of its action.
 keys = { go = "H" }
+
+# Settings of the plugin's own, which gh-tui hands it. The herdr plugin's S starts this review.
+[plugin.herdr.settings]
+review = { agent = "claude", skill = "rust-review" }
 
 [unread]
 # The fields whose change makes an item unread. The default is ["status"].

@@ -1713,7 +1713,7 @@ impl App {
 
     /// What plugin `index` is sent about items `numbers`: each open pull request and, when
     /// the plugin acts on issues, each open issue, with the name of its status and what the
-    /// plugin keeps about it.
+    /// plugin keeps about it, and the plugin's settings.
     fn sent(&self, index: usize, numbers: &[u64]) -> plugins::Items<'_> {
         let plugin = &self.plugins[index].plugin;
         let status = |item: Item| {
@@ -1725,6 +1725,7 @@ impl App {
             prs: Vec::new(),
             issues: plugin.acts_on(Kind::Issue).then(Vec::new),
             focus: None,
+            settings: plugin.settings.as_ref(),
         };
         for &number in numbers {
             if let Some(row) = self.row(number).filter(|_| plugin.acts_on(Kind::Pr)) {

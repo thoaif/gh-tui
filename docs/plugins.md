@@ -71,13 +71,21 @@ so, and the plugin is not called. A view shows the plugins' columns where its `c
 `issue.plugin.NAME` and `pr.plugin.NAME` reach the marks of the parts in filters. Unknown
 fields are an error, so that a misspelt one is not quietly ignored.
 
-The config file can turn a plugin off or move its keys:
+The config file can turn a plugin off, move its keys, and give it settings of its own:
 
 ```toml
 [plugin.herdr]
 enabled = false
 keys = { go = "H" }
+
+[plugin.herdr.settings]
+review = { agent = "claude", skill = "rust-review" }
 ```
+
+A plugin's settings come in each request it is sent, as `settings`, in JSON. A plugin with
+none in the config is sent no `settings`. gh-tui does not read them: the plugin checks them,
+and says what is wrong in its reply. A gh-tui from before settings refuses a config that
+has them.
 
 ## How gh-tui runs it
 
@@ -132,7 +140,8 @@ writes a request as JSON to stdin, closes it, and reads a reply as JSON from std
 }
 ```
 
-`data` is what the plugin keeps about that pull request, or `null`. `status` is the name of
+`data` is what the plugin keeps about that pull request, or `null`. `settings`, which the
+example leaves out, is the plugin's settings from the config. `status` is the name of
 its status, such as `Not Reviewed`, or `null` when no rule gives it one. `closes` lists the
 issues of this repository that its closing references name, open or closed. After a pick,
 the request also has `picked`: the `value` of the item picked. For a load, it has `load`:

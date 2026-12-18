@@ -4,8 +4,9 @@ Links a pull request or an issue to a [herdr](https://herdr.dev) tab, on this ma
 a machine saved in herdr. `h` goes to the item's tab. When it has none, `h` asks which
 workspace to make it in, on any machine, and makes a tab named `#123` there. A tab you name
 `#123` yourself, in a checkout of the repository, is linked too. The `⌂` column shows what
-the agent in the tab is doing. `A` lists the item's agent conversations. A herdr key can
-show the item a tab is named after in a popup over the tab.
+the agent in the tab is doing. `A` lists the item's agent conversations. `S` starts a
+review of a pull request with Claude Code or Codex in a new tab, on any machine. A herdr key
+can show the item a tab is named after in a popup over the tab.
 
 | Mark | Symbols | Meaning |
 |---|---|---|
@@ -15,6 +16,7 @@ show the item a tab is named after in a popup over the tab.
 | `○` green | `○` | The agent is idle. |
 | `·` | `·` | There is a tab with no agent in it. |
 | `?` | `?` | The tab was closed. `h` makes a new one. |
+| `!` red | `!` | A review did not start in the tab. The details say why. |
 | none | none | No tab is linked, or its machine did not answer. |
 
 The marks and colors are herdr's own. herdr draws dots unless its config has
@@ -24,8 +26,8 @@ reads the config file that `herdr --help` names.
 The details have a row with the agent's state, the machine when it is not this one, the
 workspace and the tab's name.
 
-`h` and `A` work in every list view. They act on the selected pull request or issue,
-or on the part in focus in a unit of work.
+`h`, `A` and `S` work in every list view. They act on the selected pull request or issue,
+or on the part in focus in a unit of work. `S` works on pull requests only.
 
 ## Install
 
@@ -130,6 +132,71 @@ the history to GitHub. Closing, renaming or unlinking a tab keeps the history.
 To forget a repository's history, close gh-tui and remove its file. A running
 agent in a matching tab can be discovered again.
 
+## Start a review
+
+Press `S` on a pull request to run your review skill on it with Claude Code or Codex, in a
+new herdr tab on this machine or on a saved one. Set the review in gh-tui's config:
+
+```toml
+[plugin.herdr.settings]
+review = { agent = "claude", skill = "rust-review" }
+```
+
+`agent` is `claude` or `codex`. `skill` is the skill's name without `/` or `$`, in letters,
+digits and `: _ . -`, such as `rust-review`, or `review:pr` for a Claude Code plugin's.
+
+1. `S` asks which workspace to start the review in, as `h` does: this machine's workspaces
+   at once, and each saved machine's as it answers.
+2. It makes a tab named `#123 review` in that workspace's folder, on its machine, and you
+   stay in gh-tui. The tab has the [variables](#the-tab-knows-what-it-is-for) of a tab that
+   `h` makes.
+3. It types the command into the tab's shell, and the skill gets the pull request's link:
+   - Claude Code: `claude '/rust-review https://github.com/acme/rocket/pull/123'`
+   - Codex: `codex '$rust-review https://github.com/acme/rocket/pull/123'`
+4. The pull request is linked to the new tab, so `h` goes there. Its tab from before, when
+   it is named `#123` in a checkout, is linked again once the review's tab is closed.
+
+The agent, the skill and the login are that machine's. The first time an agent starts in a
+folder, Claude Code and Codex ask whether to trust it, and the review waits for you in its
+tab. `⌂` then shows the agent waiting on you.
+
+`h` never starts a review. It goes to the review's tab, or makes a plain tab when that was
+closed. `S` refuses to start a second review of a pull request while the first one's tab is
+open, so that a key pressed twice does not post two reviews.
+
+An agent started this way works on its own, on text the pull request's author wrote, with
+your login on the machine you pick. Give it the permissions you would give it at your desk.
+
+### When a review does not start
+
+| What failed | What you see |
+|---|---|
+| No review is set, the agent is not `claude` or `codex`, or the skill is not a name | The key bar says what to set. Nothing is started. |
+| A saved machine does not answer | The picker shows `✗ lab did not answer`. |
+| herdr makes no tab | The key bar says `herdr on lab made no tab:` and why. If herdr did not answer at all, it says so: herdr may have made an empty tab. |
+| herdr does not confirm that it took the command | The key bar names the tab. Look in it before you press `S` again: the review may be running. |
+| The agent or the skill does not start | Within about 35 seconds of the start, `⌂` shows a red `!`, the details say `claude /rust-review did not start · lab: rocket › #123 review`, and the row under them is the line in the tab that says why, such as `bash: claude: command not found` or `Unknown command: /rust-reveiw`. |
+
+How it tells: while gh-tui is open, it looks at the review's pane every 5 seconds. Once
+herdr sees the agent working or done, the review has begun. When it has not begun 30
+seconds after the start, and the agent is not waiting on a question, the plugin reads the
+end of the pane's output once.
+
+- A line that names a failure, such as `not found`, `unknown` or `error`, is the reason.
+- With no such line and no agent in the pane, the reason is that no agent appeared.
+- With the agent there and nothing that says why, the details say `claude was not seen
+  running /rust-review`, with no red mark. The tab may be asking a question that herdr does
+  not know, such as Codex's hooks to review. Or the skill ended within seconds: herdr
+  cannot tell the two apart.
+
+A review is judged only between 30 seconds and 10 minutes after it started. One that ran
+while gh-tui was closed is not called a failure. A wrong Codex skill name is not caught:
+Codex hands an unknown `$name` to the model as plain text.
+
+The plugin keeps each review in `$XDG_DATA_HOME/gh-tui/herdr/acme%2Frocket.reviews.jsonl`
+for `acme/rocket`, beside the history of conversations: a line when a review starts, and a
+line when it learns how it went.
+
 ## Preview the tab's item in a popup
 
 Add a key to herdr's config, and in a tab named `#123` or `#123 parser` it shows #123's
@@ -222,8 +289,12 @@ Another way is a wrapper that passes the text as a flag:
   picked, in that workspace's folder.
 - Each machine has 2 seconds to answer. One that does not shows as `✗ farm did not
   answer` at the bottom of the picker.
+- `S` makes a tab in the workspace picked, without going to it, and types the review's
+  command into it with `pane run`. It does not use `herdr agent start`, whose wait for the
+  agent to be ready does not fit in the 5 seconds gh-tui gives a plugin.
 - Every 5 seconds it reads the tabs, panes and workspaces of this machine and of every
-  enabled saved machine. It changes nothing in herdr.
+  enabled saved machine, and the output of a review's pane once, when the review has not
+  begun. It changes nothing in herdr.
   - A saved machine that no item has a tab on is read only to find tabs named after an
     item. It has 1 second to answer, not 2. One that does not answer is left alone for a
     minute. gh-tui runs a plugin's calls one at a time, so this keeps a machine that is

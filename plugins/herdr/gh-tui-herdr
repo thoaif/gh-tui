@@ -15,6 +15,8 @@
 #               it are one piece of work and one of them has a tab, it offers that tab.
 #   workspaces  read one saved machine's workspaces, for that question
 #   create      make the tab in the workspace picked, or link the tab picked
+#   review      the S key: ask which workspace to start the review the config sets in
+#   start       make a tab for the review in the workspace picked and start its agent
 #   conversations  the A key: list this item's agent conversations and its linked items'
 #   open        focus the agent picked, or resume its conversation
 #   show        mark each item with what the agent in its tab is doing, and link each item
@@ -67,6 +69,13 @@ fail() {
   exit 0
 }
 
+herdr_error() {
+  jq -rRs '. as $text
+    | (try ($text | fromjson | .error.message | strings) catch null)
+      // first($text | split("\n")[] | select(test("\\S")))
+      // "no answer"' <<<"$1"
+}
+
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
@@ -93,6 +102,41 @@ NEEDS='def needs_tab($state):
   | $data.tab == null
     or ($state[$data.machine // ""].tabs as $tabs
         | $tabs != null and all($tabs[]; .tab_id != $data.tab));'
+
+# The review of an item from `items`, kept in $reviews, while the item is linked to the
+# review's tab and its pane is in that tab on $state, the machines as show reads them: with
+# its age, whether its agent is in the pane, and whether it is at work. It began when its
+# agent was seen working or done. One not yet begun is judged once, as ADR 0023 says.
+WATCH='def watched($state; $reviews):
+  (.data // {}) as $data
+  | $reviews[.number | tostring] as $review
+  | select($review != null and $review.tab == $data.tab
+           and $review.machine == ($data.machine // ""))
+  | first($state[$review.machine].panes[]?
+          | select(.pane_id == $review.pane and .tab_id == $review.tab)) as $pane
+  | ($pane.agent == $review.agent) as $present
+  | ($present and ($pane.agent_status | IN("working", "done"))) as $at_work
+  | ($review.began == true or $at_work) as $began
+  | (now - $review.at) as $age
+  | {number, url: .item.url, review: $review, $present, $at_work, $began,
+     mention: ((if $review.agent == "codex" then "$" else "/" end) + $review.skill),
+     starting: (($began | not) and $pane.agent_status != "blocked" and $age < 600),
+     judge: (($began | not) and $review.failed == null and $review.quiet == null
+             and $pane.agent_status != "blocked" and $age >= 30 and $age < 600)};'
+
+# Why a review did not start, from $text, what its pane shows: the first line that names a
+# failure, other than the one that typed its prompt, cleared of escapes and marks; else, with
+# no agent in the pane, that none appeared. Null when the agent is there and nothing says
+# why.
+REASON='def reason($text):
+  . as $review
+  | [$text | split("\n")[]
+   | gsub("\u001b\\[[0-9;?]*[A-Za-z]"; "") | gsub("[\u0000-\u001f\u007f]"; "")
+   | select(contains("\($review.mention) \($review.url)") | not)
+   | sub("^[^[:alnum:]]+"; "") | sub("\\s+$"; "")
+   | select(test("unknown|not found|no such|not installed|denied|error|failed|cannot|can.t|invalid"; "i"))]
+  | first // (if $review.present then null else "No \($review.review.agent) appeared in the tab." end)
+  | .[:200];'
 
 # Where the remotes of folders on saved machines are kept, and for how many minutes.
 KEPT=${XDG_CACHE_HOME:-$HOME/.cache}/gh-tui/herdr
@@ -271,19 +315,27 @@ other_tabs() {
 
 # Asks which workspace to make the tab in. The tabs in $2, from named_tabs, come first, then
 # the tabs of the other items in the same piece of work, then this machine's workspaces.
-# gh-tui loads each enabled saved machine's with `workspaces`, all at the same time.
+# gh-tui loads each enabled saved machine's with `workspaces`, all at the same time. $3 is
+# the action to run on the one picked, `create` unless given, and $4 the question. Only
+# `create` offers tabs.
 pick_workspace() {
-  local input=$1 named=${2:-[]} number here machines
+  local input=$1 named=${2:-[]} action=${3:-create} number title here machines
   number=$(jq -r "$ONE"'one | .item.number' <<<"$input")
-  other_tabs "$input" &
+  title=${4:-Workspace for #$number}
+  if [[ $action == create ]]; then
+    other_tabs "$input" &
+  else
+    : >"$scratch/others"
+  fi
   on "" workspace list >"$scratch/here" &
   { timeout -k 1 "$WAIT" herdr machine list --json 2>/dev/null || echo '[]'; } \
     >"$scratch/machines" &
   wait
   here=$(cat "$scratch/here")
   machines=$(cat "$scratch/machines")
-  jq -n --arg number "$number" --arg here "$here" --argjson machines "$machines" \
-    --argjson named "$named" --slurpfile others "$scratch/others" "$ITEM"'
+  jq -n --arg title "$title" --arg action "$action" --arg here "$here" \
+    --argjson machines "$machines" --argjson named "$named" \
+    --slurpfile others "$scratch/others" "$ITEM"'
     (try ($here | fromjson | .result.workspaces) catch null) as $workspaces
     | (($workspaces // []) | map({key: .workspace_id, value: .label}) | from_entries)
       as $labels
@@ -294,7 +346,7 @@ pick_workspace() {
       as $loads
     | if $workspaces == null and $loads == [] and $others == [] and $named == [] then
         {message: "herdr is not running", tone: "bad"}
-      else {pick: {title: "Workspace for #\($number)", action: "create",
+      else {pick: {title: $title, action: $action,
                    items: ($named + $others + [($workspaces // [])[] | item(""; "local")]),
                    load: $loads}}
         + (if $workspaces == null
@@ -373,15 +425,149 @@ create_tab() {
     --env "GH_TUI_URL=$url" --env "GH_TUI_CONTEXT=$(context "$kind" "$number" "$repo" "$url")")
   tab=$(jq -r '.result.tab.tab_id // empty' <<<"$created" 2>/dev/null || true)
   if [[ -z $tab ]]; then
-    fail "herdr${where:+ on $where} made no tab: $(
-      jq -r '.error.message // "no answer"' <<<"$created" 2>/dev/null || echo "no answer"
-    )"
+    fail "herdr${where:+ on $where} made no tab: $(herdr_error "$created")"
   fi
   jq -n --arg item "$number" --arg tab "$tab" --arg machine "$machine" --arg where "$where" \
     --arg message "Made herdr tab #$number in $workspace_label${where:+ on $where}" '
     {message: $message, tone: "good",
      data: {($item): ({tab: $tab}
        + (if $machine == "" then {} else {machine: $machine, machine_label: $where} end))}}'
+}
+
+# Checks the review the config sets and the item, and sets agent, skill, url, the
+# skill's mention as the agent reads it (`/rust-review` or `$rust-review`) and the command
+# that starts it. The skill and the link may hold only characters that no shell quotes,
+# as ADR 0023 says.
+check_review() {
+  local input=$1
+  [[ $(jq -r "$ONE"'one | .kind' <<<"$input") == pr ]] ||
+    fail "A review is for a pull request."
+  jq -e '.settings.review | type == "object"' >/dev/null <<<"$input" ||
+    fail 'Set a review in the config: review = { agent = "claude", skill = "NAME" } under [plugin.herdr.settings]'
+  agent=$(jq -r '.settings.review.agent | strings' <<<"$input")
+  skill=$(jq -r '.settings.review.skill | strings' <<<"$input")
+  case $agent in
+    claude) mention="/$skill" ;;
+    codex) mention="\$$skill" ;;
+    *) fail "The review's agent is claude or codex." ;;
+  esac
+  [[ $skill =~ ^[A-Za-z0-9][A-Za-z0-9:_.-]{0,99}$ ]] ||
+    fail "The review's skill is a name, such as rust-review, of letters, digits and : _ . -"
+  url=$(jq -r "$ONE"'one | .item.url' <<<"$input")
+  [[ $url =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+$ ]] ||
+    fail "The pull request's link is not one a review can be given."
+  command="$agent '$mention $url'"
+}
+
+# Reads the reviews started in repository $1 into $scratch/reviews: by item number, its
+# latest review, as the line that started it with what show has seen of it since. Sets
+# `reviews` to the file. ADR 0023 says why it is not the item's data.
+read_reviews() {
+  local name
+  name=$(jq -rn --arg repo "$1" '$repo | ascii_downcase | @uri')
+  reviews=${XDG_DATA_HOME:-$HOME/.local/share}/gh-tui/herdr/$name.reviews.jsonl
+  if [[ -f $reviews ]]; then
+    jq -Rnc '[inputs | fromjson? | objects
+      | select((.number | type) == "number" and (.at | type) == "number")]
+      | group_by(.number)
+      | map(([.[] | select(.tab | type == "string")] | max_by(.at)) as $start
+        | select($start != null)
+        | reduce (.[] | select(.at == $start.at and .tab == null)) as $seen
+            ($start; . + $seen)
+        | {key: (.number | tostring), value: .})
+      | from_entries' "$reviews" >"$scratch/reviews"
+  else
+    echo '{}' >"$scratch/reviews"
+  fi
+}
+
+note_review() {
+  (
+    umask 077
+    mkdir -p "${reviews%/*}"
+    printf '%s\n' "$1" >>"$reviews"
+  ) || true
+}
+
+# Fails when the review of item $1 kept in $scratch/reviews is still open in its tab, so
+# that a key pressed twice, or again after a review that herdr did not confirm, does not
+# start a second review.
+refuse_open_review() {
+  local number=$1 kept machine where info
+  kept=$(jq -c --arg number "$number" '.[$number] // empty' "$scratch/reviews")
+  [[ -n $kept ]] || return 0
+  machine=$(jq -r '.machine // empty' <<<"$kept")
+  where=$(jq -r '.machine_label // empty' <<<"$kept")
+  info=$(on "$machine" tab get "$(jq -r '.tab' <<<"$kept")")
+  jq -e '.result.tab' >/dev/null 2>&1 <<<"$info" || return 0
+  fail "A review of #$number is still open in herdr tab $(jq -r '.result.tab.label' <<<"$info")${where:+ on $where}. Close it to start another."
+}
+
+review() {
+  local input agent skill url mention command number reviews
+  input=$(cat)
+  check_review "$input"
+  command -v herdr >/dev/null || fail "herdr is not installed"
+  number=$(jq -r "$ONE"'one | .item.number' <<<"$input")
+  read_reviews "$(jq -r '.repo' <<<"$input")"
+  refuse_open_review "$number"
+  pick_workspace "$input" '[]' start "Workspace for a review of #$number"
+}
+
+# Makes a tab named `#123 review` in the workspace picked, on its machine, without going to
+# it, and types the review's command into it. The item is linked to the tab, so h goes
+# there, and the review is kept, so that show can tell whether it started.
+start_review() {
+  local input agent skill url mention command number kind repo workspace workspace_label
+  local machine where label created tab pane deadline budget link reviews message
+  deadline=$(jq -n 'now + 4.5')
+  input=$(cat)
+  check_review "$input"
+  number=$(jq -r "$ONE"'one | .item.number' <<<"$input")
+  kind=$(jq -r "$ONE"'one | .kind' <<<"$input")
+  repo=$(jq -r '.repo' <<<"$input")
+  read_reviews "$repo"
+  workspace=$(jq -r '.picked.workspace // empty' <<<"$input")
+  workspace_label=$(jq -r '.picked.workspace_label // empty' <<<"$input")
+  machine=$(jq -r '.picked.machine // empty' <<<"$input")
+  where=$(jq -r '.picked.machine_label // empty' <<<"$input")
+  label="#$number review"
+  # gh-tui stops the whole action at five seconds. Leave a second to send the command.
+  budget=$(jq -n --argjson deadline "$deadline" '[$deadline - now - 1, 0.5] | max')
+  created=$(WAIT=$budget on "$machine" tab create --workspace "$workspace" --label "$label" \
+    --no-focus --env "GH_TUI_REPO=$repo" --env "GH_TUI_KIND=$kind" \
+    --env "GH_TUI_NUMBER=$number" --env "GH_TUI_URL=$url" \
+    --env "GH_TUI_CONTEXT=$(context "$kind" "$number" "$repo" "$url")")
+  tab=$(jq -r '.result.tab.tab_id // empty' <<<"$created" 2>/dev/null || true)
+  if [[ -z $tab && -z $created ]]; then
+    fail "herdr${where:+ on $where} did not answer, so no review was started. It may have made an empty tab $label."
+  elif [[ -z $tab ]]; then
+    fail "herdr${where:+ on $where} made no tab: $(herdr_error "$created")"
+  fi
+  link=$(jq -n --arg tab "$tab" --arg machine "$machine" --arg where "$where" '
+    {tab: $tab} + (if $machine == "" then {} else {machine: $machine, machine_label: $where} end)')
+  pane=$(jq -r '.result.root_pane.pane_id // empty' <<<"$created")
+  if [[ -z $pane ]]; then
+    jq -n --arg item "$number" --argjson link "$link" \
+      --arg message "Made herdr tab $label in $workspace_label${where:+ on $where}, but herdr named no pane to start $agent in" \
+      '{message: $message, tone: "bad", data: {($item): $link}}'
+    return
+  fi
+  # Kept even when herdr does not confirm the command, which it may have typed all the
+  # same: show finds out from the pane whether the agent started.
+  note_review "$(jq -nc --argjson number "$number" --arg agent "$agent" --arg skill "$skill" \
+    --arg machine "$machine" --arg where "$where" --arg tab "$tab" --arg pane "$pane" '
+    {$number, $agent, $skill, $machine, machine_label: $where, $tab, $pane,
+     at: (now | floor)}')"
+  if WAIT=1 run_herdr "$machine" pane run "$pane" "$command" >/dev/null; then
+    message="Started $agent $mention in herdr tab $label in $workspace_label${where:+ on $where}"
+    jq -n --arg item "$number" --argjson link "$link" --arg message "$message" \
+      '{message: $message, tone: "good", data: {($item): $link}}'
+  else
+    message="Made herdr tab $label in $workspace_label${where:+ on $where}, but herdr did not confirm it took the $agent command. Check the tab before starting another."
+    jq -n --arg item "$number" --argjson link "$link" --arg message "$message" \
+      '{message: $message, tone: "bad", data: {($item): $link}}'
+  fi
 }
 
 # Keep history apart from the tab link, which is replaced or cleared on relink/unlink.
@@ -502,8 +688,43 @@ open_conversation() {
     '{message: "Sent the \($agent) resume command to tab \($tab).", tone: "good"}'
 }
 
+# Writes to $scratch/watched the reviews show draws, by number, as WATCH gives them. A review
+# whose agent is at work is noted as begun. One to judge has its pane read on its machine, all
+# at the same time, when show has a second left of its first four; else the next show does.
+watch_reviews() {
+  read_reviews "$repo"
+  find_reviews
+  jq -c '.[] | select(.at_work and .review.began != true) | {number, at: .review.at, began: true}' \
+    "$scratch/watched" | while read -r line; do note_review "$line"; done
+  if jq -e 'any(.[]; .judge)' "$scratch/watched" >/dev/null &&
+    jq -ne --argjson started "$started" '$started + 4 - now >= 1' >/dev/null; then
+    while IFS=$'\x1f' read -r number machine pane; do
+      WAIT=1 run_herdr "$machine" pane read "$pane" --source recent-unwrapped --lines 40 \
+        >"$scratch/read-$number" &
+    done < <(jq -r '.[] | select(.judge) | [.number, .review.machine, .review.pane]
+                    | map(tostring) | join("\u001f")' "$scratch/watched")
+    wait
+    jq -c '.[] | select(.judge) | .number' "$scratch/watched" | while read -r number; do
+      jq -c --rawfile text "$scratch/read-$number" --arg number "$number" "$REASON"'
+        .[$number] | reason($text) as $why
+        | {number, at: .review.at} + if $why == null then {quiet: true} else {failed: $why} end' \
+        "$scratch/watched"
+    done | while read -r line; do note_review "$line"; done
+  fi
+  read_reviews "$repo"
+  find_reviews
+}
+
+find_reviews() {
+  jq -c --slurpfile states "$scratch/state" --slurpfile reviews "$scratch/reviews" \
+    "$ITEMS$WATCH"'[items | watched($states[0]; $reviews[0])] | INDEX(.number)' \
+    <<<"$input" >"$scratch/watched"
+}
+
 show() {
-  local input saved machines id wait suffix wanted style config repo history
+  local input saved machines id wait suffix wanted style config repo history reviews started
+  local number machine pane
+  started=$(jq -n now)
   input=$(cat)
   saved=$(timeout -k 1 "$WAIT" herdr machine list --json 2>/dev/null || true)
   jq -e 'type == "array"' >/dev/null 2>&1 <<<"$saved" || saved='[]'
@@ -544,6 +765,7 @@ show() {
   named_tabs "$repo" "$wanted" >"$scratch/named"
   read_history "$repo"
   remember
+  watch_reviews
   style=dots
   config=$(herdr --help 2>/dev/null | sed -n 's/^Config: //p' || true)
   if [[ -n $config ]] && grep -qE \
@@ -552,7 +774,8 @@ show() {
     style=symbols
   fi
   jq -L "$plugin" --slurpfile states "$scratch/state" --slurpfile names "$scratch/named" \
-    --slurpfile history "$scratch/history" --arg style "$style" 'include "conversations";'"$ITEMS$NEEDS"'
+    --slurpfile history "$scratch/history" --slurpfile watched "$scratch/watched" \
+    --arg style "$style" 'include "conversations";'"$ITEMS$NEEDS"'
     def agent($status):
       ({working: {dots: "●", symbols: "◐", color: "yellow", says: "agent working"},
         blocked: {dots: "●", symbols: "×", color: "red", says: "agent waiting on you"},
@@ -562,6 +785,7 @@ show() {
       | {mark: .[$style], color, says};
     . as $input
     | $states[0] as $state
+    | $watched[0] as $watched
     | ($history | by_number) as $history
     | ([items | select(needs_tab($state)) | .number | tostring] as $wanted
        | $names[0] | with_entries(select(.key | IN($wanted[])))) as $named
@@ -588,9 +812,22 @@ show() {
             first($here.tabs[] | select(.tab_id == $data.tab)) as $tab
             | agent($tab.agent_status) as $agent
             | ($here.workspaces[$tab.workspace_id] // $tab.workspace_id) as $workspace
-            | {mark: $agent.mark, color: $agent.color,
-               line: "\($agent.says) · \(if $machine == "" then "" else "\($where): " end)\($workspace) › \($tab.label)"}
-          end | if $rows == [] then . else .rows = $rows end)})
+            | "\(if $machine == "" then "" else "\($where): " end)\($workspace) › \($tab.label)"
+              as $place
+            | $watched[$key] as $review
+            | {mark: $agent.mark, color: $agent.color, line: "\($agent.says) · \($place)"}
+            + if $review == null or $review.began then {}
+              elif $review.review.failed != null then
+                {mark: "!", color: "red",
+                 line: "\($review.review.agent) \($review.mention) did not start · \($place)",
+                 rows: [{text: $review.review.failed, color: "red"}]}
+              elif $review.review.quiet != null then
+                {line: "\($review.review.agent) was not seen running \($review.mention) · \($place)",
+                 rows: [{text: "Its tab may be asking a question, or the skill ended at once."}]}
+              elif $review.starting then
+                {line: "starting \($review.review.agent) \($review.mention) · \($place)"}
+              else {} end
+          end | if $rows == [] then . else .rows = (.rows // []) + $rows end)})
       | from_entries)}' <<<"$input"
 }
 
@@ -660,6 +897,8 @@ case "${1:-}" in
   go) go_to_tab ;;
   workspaces) machine_workspaces ;;
   create) create_tab ;;
+  review) review ;;
+  start) start_review ;;
   conversations) pick_conversation ;;
   open) open_conversation ;;
   show) show ;;

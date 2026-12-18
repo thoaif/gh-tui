@@ -92,6 +92,8 @@ pub struct Plugin {
     /// The action whose reader's tabs join an item's page when it opens.
     pub preview: Option<String>,
     pub keys: Vec<Key>,
+    /// Its settings from the config, which each request carries.
+    pub settings: Option<Value>,
     /// How long it may take to answer.
     pub timeout: Duration,
 }
@@ -244,6 +246,7 @@ fn read(folder: &Path) -> Result<Plugin> {
         whole_units: manifest.whole_units,
         preview: manifest.preview,
         keys,
+        settings: None,
         timeout: TIMEOUT,
     })
 }
@@ -253,7 +256,8 @@ impl Plugin {
         self.kinds.contains(&kind)
     }
 
-    /// The plugin with the keys `settings` give in place of its own.
+    /// The plugin with the keys `settings` give in place of its own, and the settings of
+    /// its own they hold.
     fn with_settings(mut self, settings: &PluginSettings) -> Result<Self> {
         for (action, key) in &settings.keys {
             let new = one_key(key).with_context(|| {
@@ -270,6 +274,9 @@ impl Plugin {
             };
             found.key = new;
         }
+        self.settings = settings.settings.as_ref().map(|table| {
+            serde_json::to_value(table).expect("a TOML table has string keys, as JSON needs")
+        });
         Ok(self)
     }
 }
@@ -348,12 +355,15 @@ struct Request<'a> {
     /// The part of a unit in focus, when a key sends every part of the unit.
     #[serde(skip_serializing_if = "Option::is_none")]
     focus: Option<u64>,
+    /// The plugin's settings from the config.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settings: Option<&'a Value>,
 }
 
 /// An item a plugin is sent, with the name of its status and what the plugin keeps about it.
 pub type Sent<'a, T> = (&'a T, Option<&'a str>, Option<&'a Value>);
 
-/// The items a call is about.
+/// The items a call is about, and the settings the plugin is sent with them.
 #[derive(Default)]
 pub struct Items<'a> {
     pub prs: Vec<Sent<'a, Row>>,
@@ -361,6 +371,8 @@ pub struct Items<'a> {
     pub issues: Option<Vec<Sent<'a, IssueRow>>>,
     /// The item of these the key acted on, for a plugin sent every part of a unit.
     pub focus: Option<u64>,
+    /// The plugin's settings from the config.
+    pub settings: Option<&'a Value>,
 }
 
 /// What a plugin reads on stdin: the action, the items it is about with the name of each
@@ -420,6 +432,7 @@ pub fn request(
         picked,
         load,
         focus: items.focus,
+        settings: items.settings,
     };
     serde_json::to_vec(&request).expect("the request is plain data")
 }
@@ -946,6 +959,40 @@ mod tests {
         assert_eq!(problems, Vec::<String>::new());
         assert_eq!(plugins.len(), 1);
         assert_eq!(plugins[0].keys[0].key, 'H');
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_config_gives_a_plugin_settings_that_each_request_carries() {
+        let dir = scratch("settings");
+        plugin(&dir, "herdr", &manifest("herdr", ""), "");
+        plugin(&dir, "quiet", &manifest("quiet", ""), "");
+        let settings: BTreeMap<String, PluginSettings> = toml::from_str(
+            r#"
+            [herdr.settings]
+            review = { agent = "claude", skill = "rust-review" }
+            "#,
+        )
+        .unwrap();
+        let (plugins, problems) = load(&dir, &settings);
+        assert_eq!(problems, Vec::<String>::new());
+        let request = |plugin: &Plugin| -> Value {
+            let items = Items {
+                settings: plugin.settings.as_ref(),
+                ..Items::default()
+            };
+            serde_json::from_slice(&super::request("acme/rocket", "review", &items, None, None))
+                .unwrap()
+        };
+        assert_eq!(
+            request(&plugins[0])["settings"],
+            serde_json::json!({"review": {"agent": "claude", "skill": "rust-review"}})
+        );
+        assert_eq!(
+            request(&plugins[1]).get("settings"),
+            None,
+            "only when the config gives some"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
