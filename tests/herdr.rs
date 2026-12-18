@@ -15,13 +15,18 @@ use gh_tui::plugins::{Hue, Reply, Tone};
 use serde_json::{Value, json};
 
 /// Answers as herdr 0.9.5 does, from the JSON files beside it, and writes each call to
-/// `calls`. With no `tabs.json`, it prints nothing, as when herdr is not running. With
-/// `--machine ID`, it answers from the folder `ID`, and hangs when that folder has a file
-/// `hang`.
+/// `calls`. Like herdr, it writes an error to stderr and fails. With no `tabs.json`, it
+/// prints nothing, as when herdr is not running. With `--machine ID`, it answers from the
+/// folder `ID`, and hangs when that folder has a file `hang`. With no folder `ID`, it says
+/// that it does not know the machine, as herdr does, in plain text.
 const HERDR: &str = r#"#!/usr/bin/env bash
 dir=$(dirname "$0")
 echo "$*" >>"$dir/calls"
 if [[ $1 == --machine ]]; then
+  if [[ ! -d $dir/$2 ]]; then
+    echo "error: unknown machine '$2'; use \`herdr machine list\`" >&2
+    exit 2
+  fi
   dir=$dir/$2
   shift 2
   [[ -e $dir/hang ]] && exec sleep 30
@@ -33,15 +38,23 @@ case "$1 $2" in
   "workspace list") cat "$dir/workspaces.json" 2>/dev/null ;;
   "machine list") cat "$dir/machines.json" 2>/dev/null || echo '[]' ;;
   "tab get")
-    jq --arg id "$3" '[.result.tabs[] | select(.tab_id == $id)] | first
+    [[ -e $dir/tabs.json ]] || exit 1
+    answer=$(jq -c --arg id "$3" '[.result.tabs[] | select(.tab_id == $id)] | first
       | if . == null then {error: {code: "tab_not_found", message: "tab \($id) not found"}}
-        else {result: {tab: .}} end' "$dir/tabs.json" 2>/dev/null ;;
+        else {result: {tab: .}} end' "$dir/tabs.json")
+    if [[ $answer == '{"error"'* ]]; then
+      echo "$answer" >&2
+      exit 1
+    fi
+    echo "$answer" ;;
   "agent list") cat "$dir/agents.json" 2>/dev/null ;;
   "agent focus") jq --arg id "$3" '{result: {agent: (.result.agents[] | select(.pane_id == $id))}}' "$dir/agents.json" ;;
   "tab create") cat "$dir/created.json" 2>/dev/null ;;
   "pane run") [[ ! -e $dir/run-fails ]] ;;
   "tab focus") echo '{"result": {}}' ;;
-  *) echo '{"error": {"message": "the fake herdr does not know this"}}' ;;
+  *)
+    echo '{"error": {"message": "the fake herdr does not know this"}}' >&2
+    exit 1 ;;
 esac
 "#;
 
@@ -504,6 +517,47 @@ fn go_offers_each_named_tab_first_when_there_are_two() {
 }
 
 #[test]
+fn go_after_the_tab_was_closed_asks_for_a_workspace_then_goes_to_the_new_tab() {
+    let Some(herdr) = Herdr::new("go-closed") else {
+        return;
+    };
+    herdr.tabs(json!([tab("w1:t1", "work")]));
+    let closed = json!({"tab": "w1:t9"});
+    let reply = herdr.run("go", request("go", &[(896, closed.clone())]));
+    assert_eq!(reply.message, None);
+    let pick = reply.pick.expect("a pick");
+    assert_eq!(pick.title, "Workspace for #896");
+    let items: Vec<(&str, &str)> = pick
+        .items
+        .iter()
+        .map(|item| (item.label.as_str(), item.detail.as_str()))
+        .collect();
+    assert_eq!(items, [("rocket", "local")]);
+
+    herdr.write(
+        "created.json",
+        json!({"result": {"tab": {"tab_id": "w1:t2", "label": "#896"}}}),
+    );
+    let mut picked = request("create", &[(896, closed)]);
+    picked["picked"] = pick.items[0].value.clone();
+    let reply = herdr.run("create", picked);
+    assert_eq!(
+        reply.message.as_deref(),
+        Some("Made herdr tab #896 in rocket")
+    );
+    assert_eq!(reply.data[&896], json!({"tab": "w1:t2"}));
+
+    herdr.tabs(json!([tab("w1:t1", "work"), tab("w1:t2", "#896")]));
+    let reply = herdr.run("go", request("go", &[(896, reply.data[&896].clone())]));
+    assert_eq!(reply.message.as_deref(), Some("Went to herdr tab #896"));
+    assert!(
+        herdr.calls().ends_with("tab focus w1:t2\n"),
+        "{}",
+        herdr.calls()
+    );
+}
+
+#[test]
 fn create_with_a_picked_tab_says_which_tab_it_linked() {
     let Some(herdr) = Herdr::new("create") else {
         return;
@@ -624,6 +678,34 @@ fn a_saved_machine_an_item_has_a_tab_on_still_gets_two_seconds() {
     assert!(started.elapsed() >= Duration::from_secs(2));
     assert_eq!(reply.show[&909].line, "mac did not answer");
     assert!(reply.data.is_empty());
+}
+
+#[test]
+fn go_makes_a_new_tab_only_when_the_saved_machine_says_its_tab_was_closed() {
+    let Some(herdr) = Herdr::new("go-saved") else {
+        return;
+    };
+    saved_machines(&herdr);
+    herdr.write(
+        "m1/tabs.json",
+        json!({"result": {"tabs": [tab("w1:t22", "work")]}}),
+    );
+    let data = json!({"tab": "w1:t21", "machine": "m1", "machine_label": "mac"});
+    let reply = herdr.run("go", request("go", &[(909, data)]));
+    let pick = reply.pick.expect("a pick");
+    assert_eq!(pick.title, "Workspace for #909");
+    let loads: Vec<&str> = pick.load.iter().map(|load| load.label.as_str()).collect();
+    assert_eq!(loads, ["mac"]);
+
+    // herdr no longer knows the machine: the tab may still be there.
+    let data = json!({"tab": "w1:t21", "machine": "m9", "machine_label": "old"});
+    let reply = herdr.run("go", request("go", &[(909, data)]));
+    assert_eq!(
+        reply.message.as_deref(),
+        Some("herdr on old did not answer")
+    );
+    assert_eq!(reply.tone, Tone::Bad);
+    assert_eq!(reply.pick, None);
 }
 
 /// Writes its folder and arguments to `gh-tui-calls` and exits with `$FAKE_GH_TUI_EXIT`.
