@@ -19,6 +19,7 @@ jiff = { version = "0.2.29", features = ["serde"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color"] }
 # Markdown, pictures and Mermaid diagrams for the previews.
 ratatui-gfm = { path = "crates/ratatui-gfm" }
+rmpv = "1.3.1"
 # Stops a plugin together with the processes it started.
 rustix = { version = "1.1.6", features = ["process"] }
 # ring as the cryptography for ureq's TLS: see ureq below.

@@ -32,6 +32,9 @@ pub struct Config {
     pub preview_theme: Theme,
     /// An issue with no comment or change for this many days is quiet. 0 turns that off.
     pub quiet_days: u32,
+    /// The command whose Neovim draws the note tabs of an item's page, such as `["nvim"]`.
+    /// Without it, gh-tui draws them.
+    pub neovim: Option<Vec<String>>,
     /// Rules per repository, keyed by `OWNER/NAME`.
     pub repo: BTreeMap<String, RepoRules>,
     /// Settings per plugin, keyed by the plugin's name.
@@ -51,6 +54,7 @@ impl Default for Config {
             theme: Theme::default(),
             preview_theme: Theme::Dark,
             quiet_days: 30,
+            neovim: None,
             repo: BTreeMap::new(),
             plugin: BTreeMap::new(),
             unread: Unread::default(),

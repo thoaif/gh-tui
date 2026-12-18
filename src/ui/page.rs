@@ -16,6 +16,7 @@ use ratatui::widgets::{Block, BorderType};
 
 use super::bars::{Hint, put_line};
 use super::detail::PanelAction;
+use super::neovim::Drawer;
 use super::preview::{Got, Preview};
 use super::reader::FileTab;
 use super::tab::Id;
@@ -59,6 +60,8 @@ pub(super) struct Page {
     list_scroll: u16,
     /// A search of the open tab, from `/`.
     search: Option<Search>,
+    /// The Neovim that draws the notes, when the config names one.
+    pub(super) drawer: Option<Drawer>,
 }
 
 /// A search of the open tab.
@@ -109,6 +112,13 @@ impl Page {
     /// The item the open tab is kept for.
     pub(super) fn open_id(&self) -> Id {
         self.talks[self.open_part()].id()
+    }
+
+    pub(super) fn open_file_mut(&mut self) -> Option<&mut FileTab> {
+        match self.open {
+            Open::File(index) => self.files.get_mut(index),
+            Open::Talk(_) => None,
+        }
     }
 
     pub(super) fn open_file(&self) -> Option<&FileTab> {
@@ -422,7 +432,9 @@ impl App {
             rows: 0,
             list_scroll,
             search: None,
+            drawer: None,
         });
+        self.start_neovim();
         for index in 0..self.plugins.len() {
             if Some(index) != asked && self.plugins[index].plugin.preview.is_some() {
                 self.ask_for_files(index);
@@ -628,6 +640,15 @@ impl App {
     /// Goes to entry `index` of the open file's contents. Over a narrow page, the contents
     /// close, so that the note shows.
     pub(super) fn go_to_section(&mut self, index: usize) {
+        let line = self.page.as_ref().and_then(|page| {
+            let contents = page.open_file()?.contents()?;
+            Some(contents.entries.get(index)?.line)
+        });
+        if let Some(line) = line
+            && self.neovim_go_to(line)
+        {
+            return;
+        }
         if let Some(page) = &mut self.page
             && let Open::File(file) = page.open
         {
@@ -650,6 +671,7 @@ impl App {
         if let Some(page) = &mut self.page {
             page.light = !page.light;
             self.preview_light = page.light;
+            self.neovim_background(self.preview_light);
         }
     }
 
@@ -670,6 +692,9 @@ impl App {
 
     /// Takes a key while the page is open.
     pub(super) fn page_key(&mut self, key: KeyEvent) {
+        if self.neovim_key(key) {
+            return;
+        }
         let Some(page) = &mut self.page else {
             return;
         };
@@ -795,6 +820,19 @@ impl App {
     /// The keys the key bar lists while the page is open.
     pub(super) fn page_hints(&self) -> Option<(Vec<Hint<'static>>, Vec<Hint<'static>>)> {
         let page = self.page.as_ref()?;
+        if self.neovim_draws() {
+            let hints = vec![
+                ("tab", "next tab", Some(Action::PageStep(1))),
+                ("shift+tab", "tab before", Some(Action::PageStep(-1))),
+                ("esc", "back", Some(Action::ClosePage)),
+                (
+                    "j k ]] [[ / n N :w",
+                    "and every other key go to Neovim",
+                    None,
+                ),
+            ];
+            return Some((hints, Vec::new()));
+        }
         let tabs = page.tabs().len();
         let other = if page.light { "dark" } else { "light" };
         let mut hints: Vec<Hint<'static>> = Vec::new();
@@ -1097,9 +1135,19 @@ impl App {
                 Style::new().fg(p.text).bold(),
             ))
             .style(Style::new().bg(p.base).fg(p.text));
+        // Neovim draws the whole of a note, and its frame says the mode.
+        let neovim = self.neovim_draws();
+        let folder = if neovim {
+            Some(" Neovim ".to_owned())
+        } else {
+            folder
+        };
         if let Some(folder) = folder.filter(|folder| text_width(folder) + text_width(&title) < room)
         {
             block = block.title_top(Line::styled(folder, p.overlay1).right_aligned());
+        }
+        if let Some(mode) = self.neovim_mode().filter(|_| neovim) {
+            block = block.title_bottom(Line::styled(format!(" {mode} "), p.lavender));
         }
         let inner = block.inner(area).inner(Margin::new(1, 0));
         frame.render_widget(block, area);
@@ -1107,6 +1155,12 @@ impl App {
             return;
         }
         let open = page.open;
+        if let (true, Open::File(index)) = (neovim, open) {
+            // Its contents still come from gh-tui's reading of the file.
+            self.build_file_for(index, inner.width, &p, light);
+            self.render_neovim(frame, index, inner);
+            return;
+        }
         let (top, most) = match open {
             Open::Talk(part) => self.render_talk(frame, part, inner, &p, light),
             Open::File(index) => self.render_file(frame, index, inner, &p, light),
@@ -1284,6 +1338,7 @@ impl Page {
             rows: 0,
             list_scroll: 0,
             search: None,
+            drawer: None,
         }
     }
 }

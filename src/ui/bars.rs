@@ -643,8 +643,25 @@ impl App {
         };
         let size = |(k, l, _): &Hint| (text::width(k) + 1 + l.len()) as u16;
         let tail_width: u16 = tail.iter().map(|h| size(h) + 3).sum();
+        // On a note that the config's Neovim would draw, why gh-tui draws it.
+        let why = self
+            .neovim_gone()
+            .filter(|_| self.open_file_tab().is_some())
+            .map(|why| format!("gh-tui draws the notes. Neovim: {why}"));
+        let why_width = why.as_ref().map_or(0, |why| {
+            (text::width(why) as u16 + 3).min(inner.width.saturating_sub(tail_width) / 2)
+        });
+        if let Some(why) = &why {
+            let at = Rect {
+                x: inner.right().saturating_sub(tail_width + why_width) + 3,
+                width: why_width.saturating_sub(3),
+                ..inner
+            };
+            let line = Line::styled(truncate(why, at.width as usize), p.peach);
+            frame.render_widget(line, at);
+        }
         let mut x = inner.x;
-        let end = inner.right().saturating_sub(tail_width);
+        let end = inner.right().saturating_sub(tail_width + why_width);
         for hint in &hints {
             let width = size(hint);
             if x + width > end {

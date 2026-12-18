@@ -75,6 +75,8 @@ pub struct Heading {
     pub text: String,
     /// The item the heading starts on, among those [`render_outlined`] gives.
     pub item: usize,
+    /// The line of the Markdown it is written on, from 1.
+    pub line: usize,
 }
 
 /// A task-list item, such as `- [x] Pin the temperature`.

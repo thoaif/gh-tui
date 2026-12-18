@@ -231,6 +231,32 @@ does not read the item.
   mermaid.js 12, the version GitHub runs. No Node or browser is needed.
 - The Markdown renderer is its own crate, [`crates/ratatui-gfm`](crates/ratatui-gfm).
 
+### Notes drawn by Neovim
+
+With `neovim = ["nvim"]` in the config file, Neovim draws the note tabs of an item's page,
+with its keys, your config, tree-sitter colours and, in kitty and Ghostty, pictures. The
+conversation tab stays gh-tui's. gh-tui runs whatever command the setting names, so a
+wrapper that starts Neovim with a reading config of its own (`NVIM_APPNAME`) works too.
+
+- One Neovim runs per page, started when the page opens, with a buffer for each note. Going
+  between note tabs keeps it, and each note keeps its place; leaving the page stops it,
+  dropping changes that were not written. `:w` saves a note, and gh-tui reads it again.
+- On a note's tab Neovim has every key: motions, search, folds, visual select and yank, `:w`
+  and your mappings. gh-tui maps three keys inside it: `Tab` and `Shift+Tab` change tab, and
+  `Esc` in normal mode goes back to the list. The frame shows Neovim's mode, and the
+  contents beside the note follow its cursor; a click on a heading moves the cursor there.
+  `]]` and `[[` go between headings, as Neovim's Markdown plugin maps them.
+- gh-tui starts Neovim with `--embed`, sets `g:gh_tui` before your config loads, and sets
+  `background` from the page's flavour; `t` on the conversation changes it. A config can
+  test `vim.g.gh_tui` to draw Markdown as gh-tui does, or to leave out what a reader does not
+  need, such as plugins that open popups at start. gh-tui also turns off Neovim's status
+  line, command line and line numbers, and sets `linebreak`.
+- It needs Neovim 0.12 or later; an older one leaves the notes to gh-tui. Pictures need a
+  plugin that draws them with kitty's Unicode placeholders, such as snacks.image. gh-tui writes what Neovim sends for the terminal after
+  each frame, and answers the terminal queries itself, so pictures do not wait for them.
+- With no setting, a command that is not there, or a Neovim that ends, gh-tui draws the
+  notes, with the keys above, and the bottom row says why.
+
 ### Facts, rules and notes
 
 gh-tui keeps three kinds of content apart:
@@ -729,6 +755,9 @@ theme = "dark"
 preview_theme = "dark"
 # An issue with no comment or change for this many days is quiet. 0 turns that off.
 quiet_days = 30
+# The command whose Neovim draws the note tabs of an item's page. Without it, gh-tui draws
+# them. See "Notes drawn by Neovim".
+# neovim = ["nvim"]
 
 [repo."OWNER/NAME"]
 # Pull requests into these branches are left out of the default views of pull requests.

@@ -150,3 +150,28 @@ fn render_gives_the_rows_render_outlined_does() {
         assert_eq!(texts(&render(markdown, &options(&theme))), texts(&outlined));
     }
 }
+
+#[test]
+fn each_heading_says_the_line_it_is_written_on() {
+    let (_, outline) = outlined(REVIEW);
+    let lines: Vec<(usize, &str)> = outline
+        .headings
+        .iter()
+        .map(|h| (h.line, h.text.as_str()))
+        .collect();
+    for (line, text) in &lines {
+        let written = REVIEW.lines().nth(line - 1).unwrap();
+        let word = text.split_whitespace().next().unwrap();
+        assert!(
+            written.contains(word),
+            "line {line} is {written:?}, not {text:?}"
+        );
+    }
+    assert_eq!(lines[0].0, 1);
+    let measured = lines.iter().find(|(_, text)| *text == "Measured").unwrap();
+    assert_eq!(
+        REVIEW.lines().nth(measured.0 - 1),
+        Some("Measured"),
+        "a setext heading starts on its text"
+    );
+}
