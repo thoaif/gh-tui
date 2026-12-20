@@ -903,6 +903,9 @@ fn check(test: &Test, registry: &Registry) -> Result<Check, Error> {
         Test::Yes(key) => is_yes(key, registry)?,
         Test::Field(key, operand) => {
             let field = lookup(key, registry)?;
+            if field.pending_plugin() {
+                return Ok(Check::Has(field.clone()));
+            }
             Check::Field(field.clone(), want(field, operand)?)
         }
         Test::Word(word) => Check::Word(
@@ -922,12 +925,16 @@ fn lookup<'r>(key: &Key, registry: &'r Registry) -> Result<&'r Field, Error> {
 }
 
 pub fn not_a_field(name: &str, registry: &Registry) -> String {
+    if crate::fields::plugin_value(name) {
+        return format!("No plugin supplies {name}.");
+    }
     let keys = registry.fields().iter().map(|field| field.key.as_str());
     format!("{name} is not a field. The fields are {}.", join(keys))
 }
 
 fn is_yes(key: &Key, registry: &Registry) -> Result<Check, Error> {
     let message = match registry.get(&key.name) {
+        Some(field) if field.pending_plugin() => return Ok(Check::Has(field.clone())),
         Some(field) if field.ty == Type::YesNo => {
             return Ok(Check::Field(field.clone(), Want::Yes(true)));
         }
@@ -937,6 +944,7 @@ fn is_yes(key: &Key, registry: &Registry) -> Result<Check, Error> {
             field.ty.name(),
             field.key
         ),
+        None if crate::fields::plugin_value(&key.name) => not_a_field(&key.name, registry),
         None => {
             let yes_no = registry
                 .fields()

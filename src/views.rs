@@ -6,6 +6,7 @@
 //! `gh-tui list --view` read them from here.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fmt;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -146,6 +147,17 @@ fn compare_values(a: &Value, b: &Value, ty: &Type) -> Ordering {
 }
 
 impl View {
+    pub(crate) fn check_plugins(&self, registry: &Registry) -> Result<()> {
+        let columns = self.columns.iter().map(|column| ("columns", &column.field));
+        let sort = self.sort.iter().map(|sort| ("sort", &sort.field));
+        for (setting, key) in columns.chain(sort) {
+            if crate::fields::plugin_value(key) && registry.get(key).is_none() {
+                bail!("{setting}: {}", filter::not_a_field(key, registry));
+            }
+        }
+        check_tiles(&self.tiles, registry)
+    }
+
     pub fn title(&self) -> String {
         let mut chars = self.name.chars();
         let Some(first) = chars.next() else {
@@ -213,6 +225,22 @@ pub fn check(config: &Config) -> Result<()> {
     for repo in repos {
         let stored = stored_fields(config, repo)?;
         let computed = Computed::new(config, repo);
+        for field in computed.fields().iter().filter(|field| field.live) {
+            if let Some(key) = config
+                .unread
+                .fields
+                .iter()
+                .find(|k| k.eq_ignore_ascii_case(&field.key))
+            {
+                bail!("[unread] fields: {key} depends on a plugin. Only the TUI runs plugins.");
+            }
+            if field.manual.is_some() {
+                bail!(
+                    "{} depends on a plugin. A field with a manual setting needs rules that also work outside the TUI.",
+                    field.key
+                );
+            }
+        }
         registry = Registry::new([])
             .with_stored(&stored)
             .with_computed(computed.fields());
@@ -364,18 +392,26 @@ fn check_def(def: &Def, stored: &[StoredField], computed: &Computed) -> Result<(
     if let Some(sort) = &def.sort {
         field("sort", &Sort::new(sort).field)?;
     }
-    for tile in &def.tiles {
-        let ty = &field("tiles", tile)?.ty;
-        if !matches!(ty, Type::Select(_) | Type::YesNo) {
+    check_tiles(&def.tiles, &registry)?;
+    if def.layout == Layout::Stacks && (filter.can_match(Kind::Issue) || filter.only_units()) {
+        bail!("layout = \"stacks\" draws only pull requests, so its filter needs is:pr.");
+    }
+    Ok(())
+}
+
+fn check_tiles(tiles: &[String], registry: &Registry) -> Result<()> {
+    for tile in tiles {
+        let field = registry
+            .get(tile)
+            .ok_or_else(|| anyhow!("tiles: {}", filter::not_a_field(tile, registry)))?;
+        let ty = &field.ty;
+        if !field.pending_plugin() && !matches!(ty, Type::Select(_) | Type::YesNo) {
             bail!(
                 "tiles: {tile} is a {} field. Tiles count the options of a select field, or \
                  the yes of a yes/no one.",
                 ty.name()
             );
         }
-    }
-    if def.layout == Layout::Stacks && (filter.can_match(Kind::Issue) || filter.only_units()) {
-        bail!("layout = \"stacks\" draws only pull requests, so its filter needs is:pr.");
     }
     Ok(())
 }
@@ -388,13 +424,13 @@ fn registry(def: &Def) -> Registry {
             keys.extend(filter.keys().into_iter().map(filter::Key::field));
         }
     }
-    let mut plugins: Vec<&str> = Vec::new();
-    for key in &keys {
+    let mut plugins = BTreeSet::new();
+    for key in &mut keys {
+        key.make_ascii_lowercase();
         if let Some(name) = key.strip_prefix("plugin.")
             && key != PLUGINS
-            && !plugins.contains(&name)
         {
-            plugins.push(name);
+            plugins.insert(name);
         }
     }
     Registry::new(plugins.into_iter().map(|name| (name, ' ')))
@@ -919,6 +955,38 @@ mod tests {
         assert_eq!(chain[0], format!("in config file {}", path.display()));
         assert_eq!(chain[1], "in [view.x]");
         assert!(chain[2].starts_with("filter: efort is not a field."));
+    }
+
+    #[test]
+    fn live_rules_cannot_reach_the_inbox_or_values_kept_by_hand() {
+        let fields = r#"
+            [field.report]
+            options = ["bad"]
+            rules = [{ when = "PLUGIN.tests.result:failed", then = "bad" }]
+            [repo."acme/rocket".field.alert]
+            options = ["red"]
+            rules = [{ when = "pr.Report:bad", then = "red" }]
+        "#;
+        check(&config(fields)).unwrap();
+        for key in ["report", "ALERT", "plugin.tests.result"] {
+            let text = format!("{fields}\n[unread]\nfields = [\"{key}\"]");
+            let reason = error(&config(&text));
+            assert!(
+                reason.contains(key) && reason.contains("plugin"),
+                "{reason}"
+            );
+        }
+        let text = format!("{fields}\nmanual = {{ until = \"rules\" }}");
+        assert!(error(&config(&text)).contains("manual"));
+        let text = format!(
+            r#"{fields}
+            [[field.status.extra]]
+            before = "reviewed"
+            when = "report:bad"
+            then = "changes_requested"
+        "#
+        );
+        assert!(error(&config(&text)).contains("status"));
     }
 
     #[test]

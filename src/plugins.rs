@@ -1,6 +1,4 @@
-//! Plugins: programs that add keys to the TUI, and fill one character of each pull
-//! request's row in the list and one row of its details, and of each issue's when they
-//! ask for issues.
+//! Plugins add keys, marks, detail rows and live fields to pull requests and issues.
 //!
 //! A plugin is a folder in `~/.config/gh-tui/plugins/` with a `plugin.json` manifest that
 //! names its command and its keys. gh-tui runs the command with an action as its last
@@ -25,8 +23,10 @@ use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::PluginSettings;
+use crate::fields::{Type, Value as FieldValue};
 use crate::records::Kind;
 use crate::rules::{IssueRow, Row};
+use crate::stored::{self, OptionConfig, TypeName};
 
 /// The version of the protocol this build speaks.
 pub const PROTOCOL: u32 = 1;
@@ -62,6 +62,62 @@ struct Manifest {
     preview: Option<String>,
     #[serde(default)]
     keys: Vec<ManifestKey>,
+    #[serde(default)]
+    fields: BTreeMap<String, ManifestField>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestField {
+    name: Option<String>,
+    #[serde(rename = "type")]
+    ty: TypeName,
+    #[serde(default)]
+    options: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Definition {
+    pub name: String,
+    pub ty: Type,
+}
+
+impl ManifestField {
+    fn definition(self, key: &str) -> Result<Definition> {
+        ensure!(
+            valid_name(key),
+            "use lowercase letters, digits, - and _ for field keys"
+        );
+        let name = self.name.unwrap_or_else(|| stored::words(key, true));
+        ensure!(
+            !name.trim().is_empty() && !name.contains(char::is_control),
+            "invalid column name"
+        );
+        ensure!(
+            self.options.is_empty() || self.ty == TypeName::Select,
+            "only select fields take options"
+        );
+        let ty = match self.ty {
+            TypeName::Select => {
+                ensure!(!self.options.is_empty(), "a select field needs options");
+                let options: Vec<_> = self
+                    .options
+                    .into_iter()
+                    .map(|id| OptionConfig {
+                        id,
+                        ..Default::default()
+                    })
+                    .collect();
+                Type::Select(stored::choices(&options).map_err(anyhow::Error::msg)?)
+            }
+            TypeName::Text => Type::Text,
+            TypeName::Number => Type::Number,
+            TypeName::YesNo => Type::YesNo,
+            TypeName::Tags => Type::Tags,
+            _ => bail!("a plugin field is text, number, yes/no, select or tags"),
+        };
+        Ok(Definition { name, ty })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +138,7 @@ pub struct Plugin {
     run: Vec<String>,
     /// The character above its column in the list.
     pub heading: char,
+    pub(crate) fields: BTreeMap<String, Definition>,
     /// How often its column is filled again by itself, besides when something changes.
     pub show_every: Option<Duration>,
     /// The kinds of item it acts on: pull requests unless its manifest asks for issues.
@@ -168,6 +225,13 @@ pub fn load(dir: &Path, settings: &BTreeMap<String, PluginSettings>) -> (Vec<Plu
     (plugins, problems)
 }
 
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
 /// Reads the plugin in `folder`.
 fn read(folder: &Path) -> Result<Plugin> {
     let folder = std::path::absolute(folder)?;
@@ -184,10 +248,7 @@ fn read(folder: &Path) -> Result<Plugin> {
     );
     let name = manifest.name;
     ensure!(
-        !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'),
+        valid_name(&name),
         "{at}: the name {name:?} is not lowercase letters, digits, - and _"
     );
     ensure!(!manifest.run.is_empty(), "{at}: `run` is empty");
@@ -233,8 +294,16 @@ fn read(folder: &Path) -> Result<Plugin> {
             "{at}: `preview` cannot be {preview:?}"
         );
     }
+    let mut fields = BTreeMap::new();
+    for (key, field) in manifest.fields {
+        let definition = field
+            .definition(&key)
+            .with_context(|| format!("{at}: plugin.{name}.{key}"))?;
+        fields.insert(key, definition);
+    }
     Ok(Plugin {
         name,
+        fields,
         dir: folder,
         run,
         heading,
@@ -308,6 +377,7 @@ struct PrInfo<'a> {
     author: &'a str,
     base: &'a str,
     head: &'a str,
+    head_oid: &'a str,
     draft: bool,
     /// The name of its status, or `None` when no rule gives it one.
     status: Option<&'a str>,
@@ -396,6 +466,7 @@ pub fn request(
                 author: &row.pr.author,
                 base: &row.pr.base,
                 head: &row.pr.head,
+                head_oid: &row.pr.head_oid,
                 draft: row.pr.is_draft,
                 status,
                 updated_at: row.pr.updated_at,
@@ -523,12 +594,26 @@ pub struct Item {
 
 impl Reply {
     /// Refuses what the format allows and the protocol does not.
-    fn check(&self, action: &str) -> Result<()> {
+    fn check(&self, action: &str, fields: &BTreeMap<String, Definition>) -> Result<()> {
         for (number, shown) in &self.show {
             ensure!(
                 shown.rows.len() <= MAX_ROWS,
                 "#{number} has more than {MAX_ROWS} rows"
             );
+            for (key, value) in &shown.fields {
+                ensure!(action == SHOW, "only show can supply fields");
+                let Some(field) = fields.get(key) else {
+                    bail!("#{number}: no field {key} in the manifest");
+                };
+                let valid = match stored::value(&field.ty, value) {
+                    Some(FieldValue::Text(text)) => !text.contains(char::is_control),
+                    Some(FieldValue::Tags(tags)) => {
+                        !tags.iter().any(|tag| tag.contains(char::is_control))
+                    }
+                    other => other.is_some(),
+                };
+                ensure!(valid, "#{number}: {key} needs a {} value", field.ty.name());
+            }
         }
         if let Some(reader) = &self.reader {
             ensure!(action != SHOW, "a show reply cannot open a reader");
@@ -599,6 +684,7 @@ pub enum Tone {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Shown {
+    pub fields: BTreeMap<String, Value>,
     /// One character one cell wide, in the plugin's column of the list and in Stacks.
     #[serde(deserialize_with = "mark")]
     pub mark: Option<char>,
@@ -661,7 +747,7 @@ pub fn run(plugin: &Plugin, action: &str, input: &[u8]) -> Result<Reply> {
         return Ok(Reply::default());
     }
     let reply: Reply = serde_json::from_slice(&output).context("its answer is not a reply")?;
-    reply.check(action)?;
+    reply.check(action, &plugin.fields)?;
     Ok(reply)
 }
 
@@ -743,13 +829,15 @@ fn read_all(pipe: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
 pub struct About {
     pub numbers: Vec<u64>,
     pub focus: Option<u64>,
+    /// The heads sent to a show that supplies live fields, before the call was queued.
+    pub heads: BTreeMap<u64, String>,
 }
 
 impl From<Vec<u64>> for About {
     fn from(numbers: Vec<u64>) -> Self {
         Self {
             numbers,
-            focus: None,
+            ..Self::default()
         }
     }
 }
@@ -923,6 +1011,49 @@ mod tests {
     }
 
     #[test]
+    fn show_accepts_only_declared_values_of_the_right_type() {
+        let dir = scratch("live");
+        plugin(
+            &dir,
+            "tests",
+            &manifest(
+                "tests",
+                r#", "fields": {
+            "result": {"type": "select", "options": ["failed", "passed"]},
+            "running": {"type": "yes/no"}, "summary": {"type": "text"},
+            "failures": {"type": "number"}, "suites": {"type": "tags"}
+        }"#,
+            ),
+            "cat",
+        );
+        let (plugins, problems) = load(&dir, &BTreeMap::new());
+        assert!(problems.is_empty(), "{problems:?}");
+        let answer = |action, fields| {
+            let reply = serde_json::json!({"show": {"42": {"fields": fields}}});
+            run(&plugins[0], action, reply.to_string().as_bytes())
+        };
+        let valid = serde_json::json!({"result":"failed", "running":false, "summary":"x",
+                                      "failures":0, "suites":["smoke"]});
+        assert!(answer(SHOW, valid.clone()).is_ok());
+        assert!(answer("go", valid).is_err());
+        for (key, wrong) in [
+            ("result", serde_json::json!("green")),
+            ("running", serde_json::json!("yes")),
+            ("failures", serde_json::json!(1.5)),
+            ("failures", serde_json::Value::Null),
+            ("suites", serde_json::json!(["smoke", 1])),
+            ("suites", serde_json::json!(["smoke\n"])),
+            ("missing", serde_json::json!(true)),
+            ("summary", serde_json::json!("untrusted\u{1b}[2J")),
+        ] {
+            let error = answer(SHOW, serde_json::json!({key: wrong})).unwrap_err();
+            let text = error.to_string();
+            assert!(text.contains("#42") && text.contains(key), "{text}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_manifest_gives_a_plugin_whose_keys_the_config_can_change() {
         let dir = scratch("load");
         plugin(
@@ -1054,6 +1185,31 @@ mod tests {
                 "`kinds` is empty",
             ),
             (
+                "h4-field",
+                &manifest("h4", r#", "fields":{"a.b":{"type":"number"}}"#),
+                "field keys",
+            ),
+            (
+                "h5-select",
+                &manifest("h5", r#", "fields":{"s":{"type":"select"}}"#),
+                "needs options",
+            ),
+            (
+                "h6-options",
+                &manifest("h6", r#", "fields":{"t":{"type":"text","options":["no"]}}"#),
+                "only select",
+            ),
+            (
+                "h7-type",
+                &manifest("h7", r#", "fields":{"t":{"type":"time"}}"#),
+                "a plugin field",
+            ),
+            (
+                "h8-name",
+                &manifest("h8", r#", "fields":{"t":{"type":"text","name":" "}}"#),
+                "invalid column name",
+            ),
+            (
                 "i-twice",
                 &manifest("good", ""),
                 "a second plugin named good",
@@ -1098,6 +1254,7 @@ mod tests {
                 color: Some(Hue::Yellow),
                 line: "Working".into(),
                 rows: Vec::new(),
+                fields: BTreeMap::new(),
             }
         );
         for bad in [
@@ -1114,6 +1271,7 @@ mod tests {
 
     #[test]
     fn a_pick_needs_items_and_an_action_and_no_show() {
+        let fields = BTreeMap::new();
         let pick = |action: &str, items: &str| -> Reply {
             serde_json::from_str(&format!(
                 r#"{{"pick": {{"title": "Where?", "action": "{action}", "items": {items}}}}}"#
@@ -1125,25 +1283,33 @@ mod tests {
             r#"[{"label": "ground", "detail": "local", "value": 1}],
                "load": [{"label": "lab", "action": "workspaces", "value": "m1"}]"#,
         );
-        assert!(good.check("go").is_ok());
+        assert!(good.check("go", &fields).is_ok());
         assert_eq!(good.pick.as_ref().unwrap().items[0].detail, "local");
-        assert!(good.check(SHOW).is_err(), "show cannot ask");
-        assert!(pick("show", r#"[{"label": "x"}]"#).check("go").is_err());
-        assert!(pick("", r#"[{"label": "x"}]"#).check("go").is_err());
-        assert!(pick("create", "[]").check("go").is_err());
+        assert!(good.check(SHOW, &fields).is_err(), "show cannot ask");
+        assert!(
+            pick("show", r#"[{"label": "x"}]"#)
+                .check("go", &fields)
+                .is_err()
+        );
+        assert!(
+            pick("", r#"[{"label": "x"}]"#)
+                .check("go", &fields)
+                .is_err()
+        );
+        assert!(pick("create", "[]").check("go", &fields).is_err());
         let only_loads = pick(
             "create",
             r#"[], "load": [{"label": "lab", "action": "workspaces"}]"#,
         );
         assert!(
-            only_loads.check("go").is_ok(),
+            only_loads.check("go", &fields).is_ok(),
             "the items can all come later"
         );
         let bad_load = pick(
             "create",
             r#"[], "load": [{"label": "lab", "action": "show"}]"#,
         );
-        assert!(bad_load.check("go").is_err());
+        assert!(bad_load.check("go", &fields).is_err());
         let item = pick("create", r#"[{"label": "x"}]"#)
             .pick
             .unwrap()
@@ -1154,6 +1320,7 @@ mod tests {
 
     #[test]
     fn a_reply_can_open_a_reader_on_absolute_paths() {
+        let fields = BTreeMap::new();
         let reply = |reader: &str| -> Reply {
             serde_json::from_str(&format!(r#"{{"reader": {reader}}}"#)).unwrap()
         };
@@ -1163,12 +1330,13 @@ mod tests {
             tab("/notes/PR-7/review.md"),
             tab("/notes/PR-7/fixes.patch")
         ));
-        assert!(good.check("open").is_ok());
+        assert!(good.check("open", &fields).is_ok());
         let reader = good.reader.as_ref().unwrap();
         assert_eq!((reader.tabs.len(), reader.open), (2, 1));
         assert_eq!(reader.tabs[1].path, Path::new("/notes/PR-7/fixes.patch"));
 
-        let error = |reply: Reply, action: &str| reply.check(action).unwrap_err().to_string();
+        let error =
+            |reply: Reply, action: &str| reply.check(action, &fields).unwrap_err().to_string();
         let one = format!(r#"{{"title": "T", "tabs": [{}]}}"#, tab("/n/a.md"));
         assert!(error(reply(&one), SHOW).contains("cannot open a reader"));
         let relative = format!(r#"{{"title": "T", "tabs": [{}]}}"#, tab("notes/a.md"));
@@ -1191,19 +1359,20 @@ mod tests {
 
     #[test]
     fn an_item_shown_can_have_up_to_twelve_rows() {
+        let fields = BTreeMap::new();
         let rows = |n: usize| -> Reply {
             let row = r#"{"text": "review.md", "detail": "2 d", "color": "overlay"}"#;
             let rows = vec![row; n].join(", ");
             serde_json::from_str(&format!(r#"{{"show": {{"7": {{"rows": [{rows}]}}}}}}"#)).unwrap()
         };
         let twelve = rows(12);
-        assert!(twelve.check(SHOW).is_ok());
+        assert!(twelve.check(SHOW, &fields).is_ok());
         let row = &twelve.show[&7].rows[0];
         assert_eq!(
             (row.text.as_str(), row.detail.as_str(), row.color),
             ("review.md", "2 d", Some(Hue::Overlay))
         );
-        let error = rows(13).check(SHOW).unwrap_err().to_string();
+        let error = rows(13).check(SHOW, &fields).unwrap_err().to_string();
         assert!(error.contains("#7 has more than 12 rows"), "{error}");
         let bare: Reply =
             serde_json::from_str(r#"{"show": {"7": {"rows": [{"text": "a"}]}}}"#).unwrap();
