@@ -1450,9 +1450,9 @@ mod tests {
     }
 
     #[test]
-    fn the_readme_status_tables_match_the_shipped_rules() {
-        let readme = include_str!("../README.md");
-        let rows: Vec<(&str, &str, &str)> = readme
+    fn the_documented_status_tables_match_the_shipped_rules() {
+        let fields = include_str!("../docs/fields.md");
+        let rows: Vec<(&str, &str, &str)> = fields
             .lines()
             .skip_while(|line| *line != "### Statuses")
             .take_while(|line| !line.starts_with("## "))

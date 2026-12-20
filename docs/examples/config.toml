@@ -33,7 +33,7 @@ columns = ["number", "title", "status", "notes", "updated"]
 sort = "-updated"
 tiles = "status"
 
-# A field of your own, which `gh-tui set 104 effort=3` sets, and a view that reads it.
+# Set this field with `gh-tui set 104 effort=3 --basis TOKEN` using the basis from list --json.
 [field.effort]
 on = "pr"
 type = "scale"

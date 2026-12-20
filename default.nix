@@ -6,13 +6,13 @@ in
 pkgs.rustPlatform.buildRustPackage {
   pname = "gh-tui";
   inherit (manifest.package) version;
-  # Only what Cargo reads: no target/, plugins or docs but the config examples and README a test loads.
+  # Include the config examples and status tables checked by the tests.
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
       ./Cargo.toml
       ./Cargo.lock
-      ./README.md
+      ./docs/fields.md
       ./crates
       ./src
       ./tests

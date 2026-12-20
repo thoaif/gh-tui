@@ -445,7 +445,7 @@ as UTF-8. A file that is not text, or cannot be read, says so in its tab.
 On a file's tab, `e` edits it in `$VISUAL` or `$EDITOR` (gh-tui hands the terminal to the
 editor, and reads the file again when it exits), `y` copies its path, and `o` opens it with
 the system's opener, unless the file could run as a program: a `.desktop` file or one
-marked executable. The page's other keys are in the README. A file does not join a page
+marked executable. See the [page shortcuts](guide.md#page-keys). A file does not join a page
 while a note or a pick is open, and the key bar says so.
 
 ## Data from outside gh-tui

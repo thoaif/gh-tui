@@ -53,14 +53,40 @@ issue, and the other way round.
 The team is anyone GitHub calls an owner, member or collaborator of the repository. Bots
 count for neither side. The issue fields read an issue's latest 30 comments.
 
-The status rules read these: for example Needs Reply is
-`last_word:outside team_commented:yes`, and Author Responded is
-`decision:changes_requested responded:yes`. See
-[Fields worked out by rules](#fields-worked-out-by-rules).
+### Statuses
+
+The first matching [rule](#fields-worked-out-by-rules) sets the status unless you
+[override it](#values-set-by-hand). Press `Enter` on an item to see the matching rule
+or run [`gh-tui explain NUMBER`](#why-an-item-has-its-status) to check every rule.
+
+For pull requests, gh-tui detects when the author has pushed and replied. You decide
+whether that resolves the review by setting [`addressed`](#addressed).
+
+| Status | Rule | What it means |
+|---|---|---|
+| Review Addressed | `is:pr decision:changes_requested addressed:yes` | Addressed says yes: the answer deals with every point of the last request for changes. Nobody has reviewed it again yet. |
+| Changes Requested | `is:pr decision:changes_requested addressed:partly,no` | A reviewer asked for changes. The author has not both pushed and replied since, or addressed says partly or no. |
+| Author Responded | `is:pr decision:changes_requested responded:yes` | The author pushed and replied since the last request for changes. Nothing has said yet whether that deals with it. |
+| Changes Requested | `is:pr decision:changes_requested` | A reviewer asked for changes. The author has not both pushed and replied since, or addressed says partly or no. |
+| Review Requested | `is:pr has:requested` | A review is requested and still open. |
+| Reviewed | `is:pr has:reviewed_by` | Reviewed, with no changes requested and no review open. |
+| Not Reviewed | `is:pr` | Nobody has reviewed it and no review is requested. |
+
+For issues, `fixes` comes from GitHub’s closing references. A mention alone doesn’t count.
+The Quiet flag (`◷`) is independent of status. By default it appears after 30 days
+without a change or comment.
+
+| Issue status | Rule | What it means |
+|---|---|---|
+| Fix Open | `is:issue has:fixes` | An open pull request will close it when it merges. |
+| Needs Reply | `is:issue last_word:outside team_commented:yes` | Someone outside the team commented after the team did. |
+| Assigned | `is:issue has:assignees` | Someone is assigned, and no pull request will close it yet. |
+| Answered | `is:issue team_commented:yes` | Someone on the team commented last, so the next move is the other side's. |
+| New | `is:issue` | Nobody on the team has commented, and nobody is assigned. |
 
 ## Units of work
 
-A unit can be a [local todo](../README.md#todos), an issue with the pull requests that
+A unit can be a [local todo](guide.md#todos), an issue with the pull requests that
 close it, or a pull request that closes no issue. These fields describe the unit.
 
 | Field | Type | Value |
@@ -115,7 +141,7 @@ The first rule that matches gives the stage:
 | `addressed` | `pr.status:review_addressed`: `addressed` says yes |
 | `reviewed` | `pr.status:changes_requested,author_responded,reviewed` |
 | `pr_open` | `has:pr pr.draft:no` |
-| `started` | `has:pr` (a draft), `has:merged` (merged, with the issue still open), or `issue.started:yes`, set by hand with `gh-tui set 81 started=yes` |
+| `started` | `has:pr` (a draft), `has:merged` (merged, with the issue still open), or `issue.started:yes`, set by hand with `gh-tui set 81 started=yes --basis TOKEN` |
 | `assigned` | `has:issue.assignees` |
 | `todo` | `is:todo` |
 | `done` | `has:todo no:issue no:pr no:merged` after the open todos have matched. The unit stays for `keep_done`. |
@@ -219,7 +245,8 @@ decides it. `addressed` is a field you set, and the first two status rules read 
   `yes` makes it Review Addressed, and `partly` or `no` Changes Requested.
 - It lasts until the next push, review or comment by a person, so a new push asks the
   question again.
-- Set it with `e` on the pull request, or with `gh-tui set 114 addressed=partly --why "…"`.
+- Set it with `e` on the pull request, or with `gh-tui set 114 addressed=partly --basis TOKEN`.
+  Use the [basis from `gh-tui list --json`](#from-the-command-line).
   The details show it under the status, with who set it, when, and the reason.
 - A unit whose pull request is Review Addressed is at the stage `addressed`, and the next
   move is whoever asked for changes.
@@ -238,7 +265,7 @@ decides it. `addressed` is a field you set, and the first two status rules read 
 ## Fields worked out by rules
 
 A field worked out by rules has options and a list of rules. Each rule is a
-[filter](../README.md#filters) and the option it gives, and the first rule that matches
+[filter](guide.md#filters) and the option it gives, and the first rule that matches
 gives the value. gh-tui ships the rules of `status` in
 [`src/defaults.toml`](../src/defaults.toml):
 
