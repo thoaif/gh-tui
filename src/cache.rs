@@ -24,6 +24,10 @@ pub struct Account {
 }
 
 impl Account {
+    pub fn login(&self) -> &str {
+        &self.login
+    }
+
     pub fn new(host: &str, login: &str) -> Self {
         Self {
             host: host.to_lowercase(),

@@ -19,6 +19,7 @@ pub mod records;
 pub mod rules;
 pub mod stored;
 pub mod suggest;
+pub mod todo;
 pub mod ui;
 pub mod units;
 pub mod views;

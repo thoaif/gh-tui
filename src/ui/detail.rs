@@ -25,7 +25,7 @@ impl App {
         };
         match id.kind {
             ItemKind::Pr => {
-                let Some(row) = self.row(id.number).cloned() else {
+                let Some(row) = id.key.number().and_then(|n| self.row(n)).cloned() else {
                     return;
                 };
                 let actions = self.actions(id, false);
@@ -34,7 +34,7 @@ impl App {
                 });
             }
             ItemKind::Issue => {
-                let Some(row) = self.issue_row(id.number).cloned() else {
+                let Some(row) = id.key.number().and_then(|n| self.issue_row(n)).cloned() else {
                     return;
                 };
                 let actions = self.actions(id, false);
@@ -47,7 +47,10 @@ impl App {
     }
 
     pub(super) fn actions(&self, id: Id, in_unit: bool) -> Vec<PanelAction> {
-        let note = if self.records.records.contains_key(&id.number) {
+        let Some(number) = id.key.number() else {
+            return Vec::new();
+        };
+        let note = if self.records.records.contains_key(&number) {
             "edit note"
         } else {
             "write note"
@@ -66,7 +69,7 @@ impl App {
                 actions.extend(by_hand);
                 actions.extend(self.plugin_actions(Kind::Issue));
                 let fixes = self
-                    .issue_row(id.number)
+                    .issue_row(number)
                     .is_some_and(|row| !row.issue.fixes.is_empty());
                 if fixes && !in_unit {
                     actions.push(("f".into(), "fix".into(), Action::GoToFix));
@@ -75,7 +78,7 @@ impl App {
                 actions.push(("a".into(), "assign".into(), Action::Assign));
                 actions
             }
-            _ if self.merged.iter().any(|pr| pr.number == id.number) => vec![open, copy],
+            _ if self.merged.iter().any(|pr| pr.number == number) => vec![open, copy],
             _ => {
                 let mut actions = if in_unit {
                     vec![preview, note]
@@ -428,7 +431,7 @@ impl App {
             let talk = page
                 .talks
                 .iter()
-                .find(|talk| talk.number() == item.number())?;
+                .find(|talk| Some(talk.number()) == item.number())?;
             talk.ended()
         });
         if let Some((name, color)) = ended {

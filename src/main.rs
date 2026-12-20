@@ -20,6 +20,8 @@ use gh_tui::suggest;
 use gh_tui::units::{self, Parts};
 use gh_tui::views;
 
+mod todo_cmd;
+
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -35,6 +37,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Keep local todos. Only `todo issue` contacts GitHub.
+    #[command(subcommand)]
+    Todo(todo_cmd::TodoCmd),
     /// Print the open pull requests with their review status, or the open issues with
     /// theirs. Marks what changed since gh-tui last looked unread, as the TUI does.
     List {
@@ -189,6 +194,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let repo = config::repo(cli.repo.as_deref())?;
     match cli.command {
+        Some(Cmd::Todo(command)) => command.run(&repo),
         None => {
             let config = Config::load(cli.config.as_deref())?;
             gh_tui::ui::run(repo, &config, config::path(cli.config.as_deref()))
@@ -496,7 +502,7 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
         marks: Vec::new(),
     };
     let passes = |item: Item| {
-        (!listed.unread || records.is_unread(item.number()))
+        (!listed.unread || item.number().is_some_and(|n| records.is_unread(n)))
             && query.as_ref().is_none_or(|query| query.matches(item, &cx))
     };
     if let Some(rows) = &mut prs {
@@ -730,9 +736,9 @@ fn set_all(repo: &str, config: &Config, filter: &str, setting: Setting) -> Resul
         .chain(issues.iter().map(Item::Issue));
     let mut values = Vec::new();
     for item in items.filter(|&item| query.matches(item, &cx)) {
-        let number = item.number();
+        let key = item.key();
         let (key, value) = stored::kept(&fields, &rules.computed, item, &cx, setting.clone())
-            .map_err(|e| anyhow!("#{number}: {e}"))?;
+            .map_err(|e| anyhow!("{key}: {e}"))?;
         values.push((item, key, value));
     }
     if values.is_empty() {
@@ -741,7 +747,7 @@ fn set_all(repo: &str, config: &Config, filter: &str, setting: Setting) -> Resul
     }
     let numbers: Vec<String> = values
         .iter()
-        .map(|(item, _, _)| format!("#{}", item.number()))
+        .map(|(item, _, _)| item.key().to_string())
         .collect();
     let did = if text.is_empty() { "Cleared" } else { "Set" };
     let watched = Watched {
@@ -813,13 +819,18 @@ fn list_units(repo: &str, config: &Config, query: Option<&Query>) -> Result<()> 
     let wanted = units::links_to_read(&snapshot.prs, open, &merged, &records.links);
     let linked = github::fetch_issue_refs(repo, &wanted)?;
     let join_stacks = config.units.join_stacks;
-    let grouped = units::units(
+    let mut grouped = units::units(
         &snapshot.prs,
         open,
         &merged,
         &records.links,
         &linked,
         join_stacks,
+    );
+    units::add_todos(
+        &mut grouped,
+        &records.todos,
+        config.units.done_since(Timestamp::now()),
     );
     let rules = config.rules(repo);
     let prs = units::rows(&snapshot, &rules);
@@ -831,7 +842,7 @@ fn list_units(repo: &str, config: &Config, query: Option<&Query>) -> Result<()> 
         marks: Vec::new(),
     };
     let mut shown = 0;
-    for unit in units::parts(&grouped, &prs, &issue_rows, &merged) {
+    for unit in units::parts(&grouped, &prs, &issue_rows, &merged, &records.todos) {
         if query.is_some_and(|query| !query.matches(Item::Unit(&unit), &cx)) {
             continue;
         }
@@ -849,9 +860,9 @@ fn list_units(repo: &str, config: &Config, query: Option<&Query>) -> Result<()> 
             }
         };
         println!(
-            "{} #{:<5} {:<9} {:<16} {:<32} {}",
+            "{} {:<6} {:<9} {:<16} {:<32} {}",
             if unread { "●" } else { " " },
-            unit.unit.key(),
+            unit.unit.key().to_string(),
             read("stage").unwrap_or_default(),
             printable(&read("next").unwrap_or_default()),
             parts(&unit),
@@ -877,7 +888,19 @@ fn parts(unit: &Parts) -> String {
         .merged
         .iter()
         .map(|pr| format!("merged #{}", pr.number));
-    let all: Vec<String> = issues.chain(closed).chain(prs).chain(merged).collect();
+    let todos = unit.todos.iter().map(|(id, todo)| {
+        if todo.issue.is_some() {
+            format!("from T{id}")
+        } else {
+            "todo".to_owned()
+        }
+    });
+    let all: Vec<String> = issues
+        .chain(closed)
+        .chain(prs)
+        .chain(merged)
+        .chain(todos)
+        .collect();
     all.join(", ")
 }
 
@@ -899,7 +922,7 @@ fn watched<'a>(
         records,
         marks: Vec::new(),
     };
-    let seen = items.map(|item| (item.number(), registry.seen(keys, item, &cx)));
+    let seen = items.filter_map(|item| Some((item.number()?, registry.seen(keys, item, &cx))));
     seen.collect()
 }
 

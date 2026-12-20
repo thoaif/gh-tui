@@ -60,30 +60,36 @@ The status rules read these: for example Needs Reply is
 
 ## Units of work
 
-A unit is an issue with the pull requests that close it, or a pull request that closes no
-issue (see the [README](../README.md#units-of-work)). It has a few fields of its own:
+A unit can be a [local todo](../README.md#todos), an issue with the pull requests that
+close it, or a pull request that closes no issue. These fields describe the unit.
 
 | Field | Type | Value |
 |---|---|---|
-| `number` | number | Its key: the number of the issue it is saved under, or of its pull request when it has no issue. |
+| `number` | number | The first issue’s number or its pull request’s number. A local todo has no GitHub number. |
 | `kind` | select | `unit`. |
-| `title` | text | The title of that issue, open or closed, or of its pull request. |
-| `updated` | time | The latest change to one of its parts. A merged pull request changed when it merged. |
-| `refs` | refs | The numbers of its parts: its issues, open then closed, then its pull requests, open then merged. Work's Issue ← PR column draws the first of each: `#93 ←#114 +1`. |
-| `role` | tags | What you do in it: `implementer` when you are assigned to one of its issues or wrote one of its pull requests, `reviewer` when a review is asked of you on one of its pull requests or you have a review there that stands, and `reporter` when you opened one of its issues. |
-| `stage` | select | Where it is in the workflow: `new`, `assigned`, `started`, `pr_open`, `reviewed`, `addressed`, `approved` or `done`. Rules work it out: see below. A column of it draws a pip for each stage up to this one: `▮▮▮▮▮▯▯▯ Reviewed`. |
+| `title` | text | The title of the issue, pull request or local todo. |
+| `updated` | time | The latest change to one of its parts. For a local todo this is when it was added or marked done. A merged pull request changed when it merged. |
+| `refs` | refs | The numbers of its parts: its issues, open then closed, then its pull requests, open then merged. Work's Issue ← PR column draws the first of each: `#93 ←#114 +1`. A standalone todo has no refs and shows its id, such as `T3`, in that column. |
+| `role` | tags | What you do in it: `implementer` when you added a local todo, are assigned to one of its issues or wrote one of its pull requests, `reviewer` when a review is asked of you on one of its pull requests or you have a review there that stands, and `reporter` when you opened one of its issues. |
+| `stage` | select | Where it is in the workflow: `todo`, `new`, `assigned`, `started`, `pr_open`, `reviewed`, `addressed`, `approved` or `done`. Rules work it out: see below. A column of it draws a pip for each stage up to this one: `▮▮▮▮▮▮▯▯▯ Reviewed`. |
 | `next` | people | Whose move it is, from the stage: see below. |
 
-Every other field is on its parts, and has no value on the unit itself. A field of your own
-has none either, because a unit's key is the number of one of its parts. A prefix reaches
-the parts:
+Use a prefix to read a field on a part, including a field of your own on an issue or
+pull request.
 
 | Prefix | Reaches |
 |---|---|
+| `todo.` | The original todo. `todo.title` and `todo.note` are text. `todo.by` is a people field that accepts a login or `@me`. |
 | `issue.` | Its open issues. A closed issue has no fields. |
 | `pr.` | Its open pull requests, drafts included. |
 | `merged.` | Its pull requests merged within `keep_done`. GitHub gives only `number`, `title`, `author` and `base`, and `updated` is when it merged. A field of your own set while it was open keeps its value. |
 
+- `is:todo` matches open local todos, as does `stage:todo` with the shipped rules.
+  `has:todo` includes completed todos still in Work and units with a linked todo.
+  For example, `has:todo has:issue todo.by:@me` finds open issues that began as your todos.
+  If you already have a field named `todo`, you can still use `todo:value`. The filters
+  `is:todo` and `has:todo` now refer to the unit's todo.
+  Only GitHub items can be unread.
 - `pr.decision:approved` holds when one of its open pull requests is approved. Each
   condition is its own "one of": `pr.decision:approved pr.draft:no` can match two different
   pull requests.
@@ -111,6 +117,8 @@ The first rule that matches gives the stage:
 | `pr_open` | `has:pr pr.draft:no` |
 | `started` | `has:pr` (a draft), `has:merged` (merged, with the issue still open), or `issue.started:yes`, set by hand with `gh-tui set 81 started=yes` |
 | `assigned` | `has:issue.assignees` |
+| `todo` | `is:todo` |
+| `done` | `has:todo no:issue no:pr no:merged` after the open todos have matched. The unit stays for `keep_done`. |
 | `new` | `is:unit`: any other. |
 
 `pr.` reaches only open pull requests, so after the first rule the stage comes from those:
@@ -120,6 +128,7 @@ an issue with one merged and one open pull request takes the stage of the open o
 
 | Stage | Next |
 |---|---|
+| `todo` | `todo.by` |
 | `assigned`, `started` | `issue.assignees` |
 | `pr_open` | `pr.requested`, or `pr.author` when no review is asked |
 | `reviewed` | `pr.changes_by` when the author responded, else `pr.author` |

@@ -689,7 +689,9 @@ pub fn kept(
     cx: &Context,
     setting: Setting,
 ) -> Result<(String, Option<FieldValue>)> {
-    let number = item.number();
+    let number = item
+        .number()
+        .ok_or_else(|| anyhow!("a todo keeps no fields of its own"))?;
     let basis = item
         .basis()
         .expect("an open pull request or issue has a basis");
@@ -730,7 +732,9 @@ pub fn keep(
 ) -> Result<Records> {
     Records::update(path, |records| {
         for (item, key, value) in values {
-            let number = item.number();
+            let Some(number) = item.number() else {
+                continue;
+            };
             records.set_field(number, &key, value);
             let Some(before) = records
                 .inbox
@@ -903,6 +907,13 @@ mod tests {
         assert_eq!((&area.ty, area.only), (&Type::Tags, None));
         assert_eq!(area.options[2].name, "Release notes");
         assert_eq!(area.options[0].name, "ui", "the id when no name is given");
+    }
+
+    #[test]
+    fn an_existing_field_named_todo_still_loads() {
+        let config = config("[field.todo]\non = 'issue'\ntype = 'text'").unwrap();
+        let own = super::fields(&config, "acme/rocket").unwrap();
+        assert!(own.iter().any(|field| field.key == "todo"));
     }
 
     #[test]

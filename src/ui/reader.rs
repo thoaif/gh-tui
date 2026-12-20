@@ -457,13 +457,7 @@ impl App {
         let Some(tab) = self.open_file_tab() else {
             return;
         };
-        let path = tab.path.clone();
-        if self.live {
-            self.editing = Some(path);
-        } else {
-            let edited = self.run_editor(&path);
-            self.edited(&path, edited);
-        }
+        self.edit_external(super::ExternalEdit::File(tab.path.clone()));
     }
 
     pub(super) fn run_editor(&self, path: &Path) -> Result<(), String> {

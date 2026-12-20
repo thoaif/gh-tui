@@ -38,7 +38,7 @@ impl App {
         let Some(item) = self.target().and_then(|id| self.item(id)) else {
             return;
         };
-        let number = item.number();
+        let Some(number) = item.number() else { return };
         let fields = self.settable(item.kind());
         if fields.is_empty() {
             self.toast(format!("#{number} has no field to set"), Tone::Info);
@@ -409,7 +409,7 @@ impl App {
             if field.only.is_some_and(|only| only != item.kind()) {
                 continue;
             }
-            let Some(kept) = cx.records.field(item.number(), &field.key) else {
+            let Some(kept) = item.number().and_then(|n| cx.records.field(n, &field.key)) else {
                 continue;
             };
             let Some(value) = stored::value(&field.ty, &kept.v) else {

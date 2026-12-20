@@ -52,7 +52,7 @@ pub(super) fn lines(app: &App) -> Vec<StackLine> {
     let listed: Vec<u64> = app
         .passing(app.tab, true, &[])
         .iter()
-        .map(|item| item.number())
+        .filter_map(|item| item.number())
         .collect();
     let shown = |number: u64| listed.contains(&number);
     let mut lines = Vec::new();
@@ -250,7 +250,7 @@ impl App {
                 ListItem::new(Line::from(spans))
             })
             .collect();
-        let chosen = self.here().selected.map(|id| id.number);
+        let chosen = self.here().selected.and_then(|id| id.key.number());
         let selected = lines
             .iter()
             .position(|line| line.selectable().is_some() && line.selectable() == chosen);

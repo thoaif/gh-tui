@@ -7,7 +7,7 @@ use super::detail::PanelAction;
 use super::tab::Id;
 use super::text::{self, fit, wrap};
 use super::theme::Palette;
-use super::{Action, App, ItemKind, ago};
+use super::{Action, App, ItemKind, ago, day};
 use crate::computed::Compiled;
 use crate::fields::{Item, Value};
 use crate::units::Parts;
@@ -22,6 +22,7 @@ pub(super) fn focusable(unit: &Parts) -> Vec<Id> {
 impl App {
     pub(super) fn focus(&self, unit: &Parts) -> Option<Id> {
         let parts = focusable(unit);
+        parts.first()?;
         let moved = self.here().focus.filter(|id| parts.contains(id));
         moved
             .or_else(|| self.next_part(unit))
@@ -44,7 +45,7 @@ impl App {
             _ => false,
         };
         let found = parts.iter().find(|part| names(part)).or(parts.first())?;
-        Some(Id::of(*found))
+        Some(Id::of(*found)).filter(|id| id.key.number().is_some())
     }
 
     pub(super) fn move_focus(&mut self, by: isize) {
@@ -53,7 +54,7 @@ impl App {
         };
         let next = {
             let all = self.parts();
-            let Some(unit) = all.iter().find(|parts| parts.unit.key() == id.number) else {
+            let Some(unit) = all.iter().find(|parts| parts.unit.key() == id.key) else {
                 return;
             };
             let parts = focusable(unit);
@@ -74,7 +75,7 @@ impl App {
         };
         let actions = {
             let all = self.parts();
-            let Some(unit) = all.iter().find(|parts| parts.unit.key() == id.number) else {
+            let Some(unit) = all.iter().find(|parts| parts.unit.key() == id.key) else {
                 return;
             };
             let parts = focusable(unit);
@@ -89,6 +90,15 @@ impl App {
                 };
                 actions.push(("[ ]".into(), label.into(), Action::Focus(1)));
             }
+            if let Some(todo) = unit.todo() {
+                if todo.done.is_none() {
+                    actions.push(("I".into(), "issue".into(), Action::TodoIssue));
+                }
+                let verb = if todo.done.is_some() { "undo" } else { "done" };
+                actions.push(("x".into(), verb.into(), Action::ToggleTodo));
+                actions.push(("n".into(), "note".into(), Action::Note));
+                actions.push(("e".into(), "title".into(), Action::Edit));
+            }
             if let Some(focus) = focus {
                 actions.extend(self.actions(focus, true));
             }
@@ -96,7 +106,7 @@ impl App {
         };
         self.detail_panel(frame, area, over, "Unit", actions, |app, width| {
             let all = app.parts();
-            match all.iter().find(|parts| parts.unit.key() == id.number) {
+            match all.iter().find(|parts| parts.unit.key() == id.key) {
                 Some(unit) => app.unit_lines(unit, width),
                 None => (Vec::new(), None),
             }
@@ -119,7 +129,39 @@ impl App {
         if self.page.is_none() {
             para(&mut lines, unit.title(), Style::new().fg(p.text).bold());
         }
-        para(&mut lines, &in_words(unit), Style::new().fg(p.overlay1));
+        if let Some(todo) = unit.todo() {
+            para(
+                &mut lines,
+                &format!(
+                    "{} added by {} on {}",
+                    unit.unit.key(),
+                    todo.author(if self.viewer.is_empty() {
+                        "you"
+                    } else {
+                        &self.viewer
+                    }),
+                    day(todo.at)
+                ),
+                Style::new().fg(p.overlay1),
+            );
+            lines.push(Line::default());
+            if todo.note.is_empty() {
+                lines.push(Line::styled("No note yet.", p.overlay1));
+            } else {
+                para(&mut lines, &todo.note, Style::new().fg(p.text));
+            }
+        } else {
+            para(&mut lines, &in_words(unit), Style::new().fg(p.overlay1));
+            for (id, todo) in &unit.todos {
+                if let Some(issue) = todo.issue {
+                    para(
+                        &mut lines,
+                        &format!("#{issue} from T{id}"),
+                        Style::new().fg(p.subtext0),
+                    );
+                }
+            }
+        }
         lines.push(Line::default());
         lines.extend(self.stage_lines(item, width));
         lines.push(Line::default());

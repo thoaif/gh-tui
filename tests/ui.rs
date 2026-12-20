@@ -63,7 +63,7 @@ fn statuses<'a>(
         marks: Vec::new(),
     };
     let keys = ["status".to_owned()];
-    let seen = items.map(|item| (item.number(), registry.seen(&keys, item, &cx)));
+    let seen = items.map(|item| (item.number().unwrap(), registry.seen(&keys, item, &cx)));
     seen.collect()
 }
 
@@ -657,7 +657,7 @@ fn a_plugin_that_takes_a_key_of_gh_tuis_loses_it_and_says_so() {
             {"key": "]", "action": "]", "help": "Nor the focus"},
             {"key": "e", "action": "e", "help": "Nor the fields"},
             {"key": "R", "action": "R", "help": "Nor the rules"},
-            {"key": "x", "action": "x", "help": "This one"}]}"#,
+            {"key": "z", "action": "z", "help": "This one"}]}"#,
     )
     .unwrap();
     let mut screen = Screen::with_plugins("plugin-clash", 260, 36, &dir);
@@ -672,7 +672,7 @@ fn a_plugin_that_takes_a_key_of_gh_tuis_loses_it_and_says_so() {
     assert!(screen.has("plugin clash: the key ] is gh-tui's"));
     assert!(screen.has("plugin clash: the key e is gh-tui's"));
     assert!(screen.has("plugin clash: the key R is gh-tui's"));
-    assert!(screen.has("x clash"));
+    assert!(screen.has("z clash"));
     screen.keys("n");
     assert!(screen.has(" Note on #101 "), "n still writes a note");
     std::fs::remove_dir_all(dir).unwrap();
@@ -1319,7 +1319,7 @@ fn a_plugin_key_that_a_view_takes_is_left_out_and_names_the_view() {
         r#"{"protocol": 1, "name": "clash", "run": ["true"], "keys": [
             {"key": "l", "action": "l", "help": "Labels, in views of issues"},
             {"key": "8", "action": "8", "help": "Work's eighth tile"},
-            {"key": "9", "action": "9", "help": "No view has nine tiles"}]}"#,
+            {"key": "9", "action": "9", "help": "Work’s ninth tile"}]}"#,
     )
     .unwrap();
     let screen = Screen::with_plugins("plugin-views", 260, 36, &dir);
@@ -1329,7 +1329,11 @@ fn a_plugin_key_that_a_view_takes_is_left_out_and_names_the_view() {
         screen.text()
     );
     assert!(screen.has("plugin clash: the key 8 is gh-tui's in Work"));
-    assert!(screen.has("9 clash"), "{}", screen.text());
+    assert!(
+        screen.has("plugin clash: the key 9 is gh-tui's in Work"),
+        "{}",
+        screen.text()
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -2876,14 +2880,14 @@ fn work_draws_one_line_per_unit_with_its_stage_and_next() {
         }
     }
     assert!(unit_line(&screen, 93).contains("#93  ←#114  Gimbal overshoots"));
-    assert!(unit_line(&screen, 93).contains("▮▮▮▮▮▯▯▯ Reviewed"));
+    assert!(unit_line(&screen, 93).contains("▮▮▮▮▮▮▯▯▯ Reviewed"));
     assert!(
         unit_line(&screen, 63).contains("#63  ←#92 "),
         "a merge, the issue open"
     );
     assert!(unit_line(&screen, 101).contains("      #101  Parse launch windows"));
     assert!(unit_line(&screen, 97).contains("#97  ←#117"), "a draft");
-    assert!(screen.has("1-8 stage"), "{}", screen.text());
+    assert!(screen.has("1-9 stage"), "{}", screen.text());
 }
 
 #[test]
@@ -2897,7 +2901,7 @@ fn e_on_a_unit_sets_the_pull_request_in_focus_and_addressed_moves_its_stage() {
         "{}",
         screen.text()
     );
-    assert!(unit_line(&screen, 93).contains("▮▮▮▮▮▯▯▯ Reviewed"));
+    assert!(unit_line(&screen, 93).contains("▮▮▮▮▮▮▯▯▯ Reviewed"));
     screen.press(KeyCode::Enter);
     assert!(screen.has("│ ▌ Pull request #114 ─"), "{}", screen.text());
     assert!(
@@ -2924,7 +2928,7 @@ fn e_on_a_unit_sets_the_pull_request_in_focus_and_addressed_moves_its_stage() {
     assert!(screen.has("│ Addressed   yes · you 0 s ago "));
     screen.press(KeyCode::Esc);
     let line = unit_line(&screen, 93);
-    assert!(line.contains("▮▮▮▮▮▮▯▯ Addressed"), "{line}");
+    assert!(line.contains("▮▮▮▮▮▮▮▯▯ Addressed"), "{line}");
 
     screen.press(KeyCode::Enter);
     screen.keys("e");
@@ -2964,7 +2968,7 @@ fn an_issue_one_of_its_two_pull_requests_closed_stays_one_line_at_the_open_ones_
     let line = unit_line(&screen, 93);
     assert!(line.contains("#93  ←#114 +1  Gimbal overshoots"), "{line}");
     assert!(
-        line.contains("▮▮▮▮▮▯▯▯ Reviewed   cy"),
+        line.contains("▮▮▮▮▮▮▯▯▯ Reviewed   cy"),
         "#114's stage: {line}"
     );
 
@@ -2983,7 +2987,7 @@ fn an_issue_one_of_its_two_pull_requests_closed_stays_one_line_at_the_open_ones_
 fn a_done_unit_leaves_after_keep_done() {
     let defaults = Config::default();
     let mut screen = Screen::opening("units-done", 132, 40, None, None, &defaults);
-    screen.keys("8");
+    screen.keys("9");
     assert_eq!(
         unit_keys(&screen),
         [89, 98],
@@ -2991,7 +2995,7 @@ fn a_done_unit_leaves_after_keep_done() {
         screen.text()
     );
     assert!(unit_line(&screen, 89).contains("#89  ←#96   Uplink handshake times out"));
-    assert!(unit_line(&screen, 89).contains("▮▮▮▮▮▮▮▮ Done"));
+    assert!(unit_line(&screen, 89).contains("▮▮▮▮▮▮▮▮▮ Done"));
     // Three days after #96 merged, with no read of GitHub since.
     screen
         .app
@@ -3003,7 +3007,7 @@ fn a_done_unit_leaves_after_keep_done() {
 
     let off = config("[units]\nkeep_done = \"0d\"");
     let mut screen = Screen::opening("units-done-off", 132, 40, None, None, &off);
-    screen.keys("8");
+    screen.keys("9");
     assert_eq!(unit_keys(&screen), [0; 0], "{}", screen.text());
 }
 
@@ -4754,4 +4758,249 @@ fn the_title_bar_keeps_the_age_as_it_narrows() {
         let title = screen.title();
         assert!(title.trim_end().ends_with(end), "{width} columns: {title}");
     }
+}
+
+fn save_popup(screen: &mut Screen) {
+    screen.send(Event::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+}
+
+#[test]
+fn a_todo_is_local_work_even_before_github_answers() {
+    let mut screen = Screen::opening("local-todo", 132, 40, None, None, &Config::default());
+    screen.keys("c");
+    screen.send(Event::Paste("Ask cy about the gimbal".into()));
+    screen.press(KeyCode::Enter);
+    screen.send(Event::Paste("Before #93 merges.".into()));
+    save_popup(&mut screen);
+    let line = screen
+        .lines()
+        .into_iter()
+        .find(|line| line.contains("Ask cy about the gimbal"))
+        .unwrap_or_else(|| panic!("{}", screen.text()));
+    assert!(
+        line.contains("T1") && line.contains("▮▯▯▯▯▯▯▯▯ Todo") && line.contains("you"),
+        "{line}"
+    );
+    screen.keys("m");
+    assert!(screen.has("Ask cy about the gimbal"));
+    screen.open("my move");
+    assert!(screen.has("Ask cy about the gimbal"), "{}", screen.text());
+    screen.press(KeyCode::Enter);
+    for text in ["Before #93 merges.", "ann", "I issue"] {
+        assert!(screen.has(text), "missing {text}: {}", screen.text());
+    }
+    screen.open("inbox");
+    assert!(!screen.has("Ask cy about the gimbal"));
+    let mut offline = App::new(
+        "acme/rocket".into(),
+        &Config::default(),
+        screen.records.clone(),
+    )
+    .unwrap();
+    offline.set_headless("2026-12-08T10:00:00Z".parse().unwrap());
+    screen.app = offline;
+    screen.draw();
+    assert!(screen.has("Ask cy about the gimbal"), "{}", screen.text());
+    screen.app.take_event(Read::Loaded(Err("offline".into())));
+    screen.keys("x");
+    assert!(
+        screen
+            .lines()
+            .iter()
+            .any(|line| line.contains("T1") && line.contains("Done")),
+        "{}",
+        screen.text()
+    );
+    screen.keys("x");
+    assert!(
+        screen
+            .lines()
+            .iter()
+            .any(|line| line.contains("T1") && line.contains("Todo"))
+    );
+    screen.keys("x");
+    screen
+        .app
+        .set_headless("2026-12-12T10:00:00Z".parse().unwrap());
+    screen.draw();
+    assert!(!screen.has("Ask cy about the gimbal"));
+}
+
+#[test]
+fn a_todo_has_its_own_selection_note_and_title_beside_the_same_issue_number() {
+    let mut records = Records {
+        next_todo: 88,
+        ..Records::default()
+    };
+    records.records.insert(
+        88,
+        gh_tui::records::Record {
+            by: "ann".into(),
+            note: "Issue note".into(),
+            basis: "issue.0".into(),
+            at: "2026-12-01T10:00:00Z".parse().unwrap(),
+        },
+    );
+    let mut screen = Screen::opening(
+        "todo-collision",
+        132,
+        45,
+        None,
+        Some(&records),
+        &Config::default(),
+    );
+    screen.keys("cCancelled");
+    screen.press(KeyCode::Esc);
+    screen.keys("c");
+    save_popup(&mut screen);
+    assert!(
+        screen.has("New todo"),
+        "an empty title keeps the editor open"
+    );
+    screen.send(Event::Paste("Call cy\nFirst line".into()));
+    save_popup(&mut screen);
+    assert!(screen.has("T88"));
+    screen.keys("n");
+    screen.press(KeyCode::Enter);
+    screen.send(Event::Paste("Second line".into()));
+    save_popup(&mut screen);
+    screen.keys("e");
+    screen.send(Event::Paste(" tomorrow".into()));
+    save_popup(&mut screen);
+    screen.keys("uay");
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("Call cy tomorrow") && screen.has("Second line"),
+        "{}",
+        screen.text()
+    );
+    assert!(!screen.has("Issue note"));
+    let records = Records::load(&screen.records).unwrap();
+    assert_eq!(records.todos[&88].note, "First line\nSecond line");
+    assert_eq!(records.records[&88].note, "Issue note");
+    assert!(!records.is_unread(88));
+    let records =
+        gh_tui::todo::edit(&screen.records, 88, Some("Another day".into()), None).unwrap();
+    screen.take(Read::Records(Ok(records)));
+    assert!(screen.has("Another day"));
+    let records = gh_tui::todo::link(&screen.records, 88, Some(88)).unwrap();
+    screen.take(Read::Records(Ok(records)));
+    screen.keys("/has:todo");
+    screen.press(KeyCode::Enter);
+    assert_eq!(unit_keys(&screen), [88]);
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("from T88") && screen.has("PR open"),
+        "{}",
+        screen.text()
+    );
+}
+
+#[test]
+fn the_issue_draft_is_edited_then_confirmed_and_a_refusal_keeps_the_todo() {
+    let mut screen = Screen::opening("todo-confirm", 116, 60, None, None, &Config::default());
+    screen.keys("c");
+    screen.send(Event::Paste("Private title\nPrivate note".into()));
+    save_popup(&mut screen);
+    let before = Records::load(&screen.records).unwrap();
+    screen.app.set_editor("false");
+    screen.keys("I");
+    assert!(screen.has("false ended"), "{}", screen.text());
+    screen.app.set_editor("sh -c 'echo > \"$1\"' sh");
+    screen.keys("I");
+    assert!(screen.has("No title"));
+    screen.app.set_editor(r#"sh -c 'grep -q "Private title" "$1" && grep -q "Private note" "$1" && printf "Public title\n\nPublic body\n" > "$1"' sh"#);
+    screen.keys("I");
+    for text in [
+        "Create issue from T1",
+        "acme/rocket",
+        "Public title",
+        "Public body",
+        "y create",
+    ] {
+        assert!(screen.has(text), "{text}: {}", screen.text());
+    }
+    screen.keys("n");
+    assert!(!screen.has("Create issue from T1"));
+    assert_eq!(Records::load(&screen.records).unwrap(), before);
+    screen.keys("Iy");
+    assert!(screen.has("Creating an issue from T1"));
+    screen.take(Read::Created(1, Box::new(Err("permission denied".into()))));
+    assert!(screen.has("permission denied") && screen.has("Private title"));
+    assert_eq!(Records::load(&screen.records).unwrap(), before);
+    screen.keys("Iy");
+    let mut issue = fixture_issues().issues.remove(0);
+    issue.number = 120;
+    issue.title = "Public title".into();
+    issue.comments.clear();
+    issue.assignees.clear();
+    issue.fixes.clear();
+    let records = gh_tui::todo::link(&screen.records, 1, Some(120)).unwrap();
+    screen.take(Read::Created(1, Box::new(Ok((records, issue)))));
+    let line = unit_line(&screen, 120);
+    assert!(
+        line.starts_with("│▌  #120") && line.contains("Public title") && line.contains("New"),
+        "{line}"
+    );
+    screen.press(KeyCode::Enter);
+    assert!(
+        screen.has("from T1") && screen.has("Private note"),
+        "{}",
+        screen.text()
+    );
+    assert!(!Records::load(&screen.records).unwrap().is_unread(120));
+}
+
+#[test]
+fn a_todo_editor_only_saves_over_the_value_it_opened() {
+    let mut screen = Screen::opening("todo-conflict", 132, 40, None, None, &Config::default());
+    screen.keys("cCall cy");
+    save_popup(&mut screen);
+    screen.keys("nMy draft");
+    let records = gh_tui::todo::edit(&screen.records, 1, None, Some("CLI note".into())).unwrap();
+    screen.take(Read::Records(Ok(records)));
+    save_popup(&mut screen);
+    assert_eq!(
+        Records::load(&screen.records).unwrap().todos[&1].note,
+        "CLI note"
+    );
+    assert!(
+        screen.has("My draft") && screen.has("changed"),
+        "{}",
+        screen.text()
+    );
+    screen.press(KeyCode::Esc);
+    screen.keys("e tomorrow");
+    gh_tui::todo::edit(&screen.records, 1, Some("Today".into()), None).unwrap();
+    save_popup(&mut screen);
+    assert_eq!(
+        Records::load(&screen.records).unwrap().todos[&1].title,
+        "Today"
+    );
+    screen.press(KeyCode::Esc);
+    screen.keys("n added");
+    save_popup(&mut screen);
+    let records = Records::load(&screen.records).unwrap();
+    assert_eq!(records.todos[&1].title, "Today");
+    assert_eq!(records.todos[&1].note, "CLI note added");
+}
+
+#[test]
+fn a_todo_added_before_the_first_read_stays_mine() {
+    let mut screen = Screen::opening("todo-no-login", 132, 40, None, None, &Config::default());
+    screen.app = App::new(
+        "acme/rocket".into(),
+        &Config::default(),
+        screen.records.clone(),
+    )
+    .unwrap();
+    screen.keys("cCall cy");
+    save_popup(&mut screen);
+    screen.open("my move");
+    assert!(screen.has("Call cy"), "{}", screen.text());
+    screen.take(Read::Loaded(Ok(fixture_pulls())));
+    assert!(screen.has("Call cy"), "{}", screen.text());
 }

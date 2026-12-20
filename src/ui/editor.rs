@@ -1,4 +1,4 @@
-//! The popup for writing a note on a pull request or an issue.
+//! The popup for writing a note or editing a todo.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -27,22 +27,46 @@ pub(super) enum Outcome {
     Drop,
 }
 
+pub(super) enum Edit {
+    Note {
+        number: u64,
+        issue: bool,
+        /// The state of the pull request or issue when the editor was opened.
+        basis: String,
+    },
+    /// The first line is the title, the rest is the note.
+    Add,
+    /// Keep the original text to detect concurrent edits on save.
+    Title(u64, String),
+    TodoNote(u64, String),
+}
+
 pub(super) struct Editor {
-    pub number: u64,
-    pub issue: bool,
-    /// The state of the pull request or issue when the editor was opened, which is the
-    /// state the reader is looking at.
-    pub basis: String,
+    pub edit: Edit,
     pub note: TextInput,
 }
 
 impl Editor {
     pub fn new(number: u64, issue: bool, basis: String, note: String) -> Self {
         Self {
-            number,
-            issue,
-            basis,
+            edit: Edit::Note {
+                number,
+                issue,
+                basis,
+            },
             note: TextInput::new(note),
+        }
+    }
+
+    pub fn todo(edit: Edit) -> Self {
+        let text = match &edit {
+            Edit::Add => String::new(),
+            Edit::Title(_, old) | Edit::TodoNote(_, old) => old.clone(),
+            Edit::Note { .. } => unreachable!(),
+        };
+        Self {
+            edit,
+            note: TextInput::new(text),
         }
     }
 
@@ -52,6 +76,8 @@ impl Editor {
             KeyCode::Esc => return Outcome::Drop,
             KeyCode::Char('s') if ctrl => return Outcome::Save,
             KeyCode::Enter if ctrl => return Outcome::Save,
+            KeyCode::Enter | KeyCode::Char('\r' | '\n') if matches!(self.edit, Edit::Title(..)) => {
+            }
             _ => self.note.key(key),
         }
         Outcome::Continue
@@ -65,13 +91,16 @@ impl Editor {
     }
 
     pub fn paste(&mut self, text: &str) {
+        let newline = if matches!(self.edit, Edit::Title(..)) {
+            " "
+        } else {
+            "\n"
+        };
         self.note
-            .insert_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+            .insert_str(&text.replace("\r\n", "\n").replace(['\r', '\n'], newline));
     }
 
-    /// Draws the popup in the middle of `area` and returns what clicks on it do. `title`
-    /// is the pull request's or the issue's, shown above the note, and `about` says what a
-    /// note written now reads.
+    /// Shows the item's title and, for GitHub items, what a note written now reads.
     pub fn render(
         &self,
         frame: &mut Frame,
@@ -87,10 +116,14 @@ impl Editor {
             13.min(area.height),
         );
         frame.render_widget(Clear, at);
-        let heading = if self.issue {
-            format!(" Note on issue #{} ", self.number)
-        } else {
-            format!(" Note on #{} ", self.number)
+        let heading = match self.edit {
+            Edit::Note { number, issue, .. } => {
+                let kind = if issue { "issue " } else { "" };
+                format!(" Note on {kind}#{number} ")
+            }
+            Edit::Add => " New todo ".to_owned(),
+            Edit::Title(id, _) => format!(" Edit T{id} "),
+            Edit::TodoNote(id, _) => format!(" Note on T{id} "),
         };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
@@ -110,26 +143,33 @@ impl Editor {
         ])
         .areas(inner);
 
+        let title = if matches!(self.edit, Edit::Add) {
+            "Enter starts an optional note on the next line."
+        } else {
+            title
+        };
         let title = truncate(title, title_row.width as usize);
         frame.render_widget(Line::styled(title, p.subtext1), title_row);
 
+        let (label, placeholder) = match self.edit {
+            Edit::Add => (" Title and note ", "Todo title on the first line"),
+            Edit::Title(..) => (" Title ", "Todo title"),
+            _ => (" Note ", "What to remember about it, in a sentence or two"),
+        };
         let note_block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(p.lavender))
-            .title(Line::styled(" Note ", Style::new().fg(p.lavender)));
+            .title(Line::styled(label, Style::new().fg(p.lavender)));
         let text_area = note_block.inner(note).inner(Margin::new(1, 0));
         frame.render_widget(note_block, note);
         let content = self.note.text();
         if content.is_empty() {
             frame.render_widget(
-                Line::styled(
-                    "What to remember about it, in a sentence or two",
-                    Style::new().fg(p.overlay0).italic(),
-                ),
+                Line::styled(placeholder, Style::new().fg(p.overlay0).italic()),
                 text_area,
             );
             frame.set_cursor_position((text_area.x, text_area.y));
-        } else {
+        } else if !text_area.is_empty() {
             let lines = wrap_ranges(content, text_area.width as usize);
             let (line, column) = self.note.cursor_at(&lines);
             let height = text_area.height as usize;
@@ -146,6 +186,14 @@ impl Editor {
             frame.set_cursor_position((x, text_area.y + (line - first) as u16));
         }
 
+        let about = if matches!(self.edit, Edit::Note { .. }) {
+            about
+        } else {
+            vec![Span::styled(
+                "Saved locally for this repository.",
+                p.overlay1,
+            )]
+        };
         frame.render_widget(Line::from(text::fit(about, basis.width as usize)), basis);
 
         let keys = [("ctrl+s", "save", Hit::Save), ("esc", "drop", Hit::Drop)];
@@ -350,5 +398,40 @@ mod tests {
         assert_eq!(editor.key(key(KeyCode::Esc)), Outcome::Drop);
         let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
         assert_eq!(editor.key(save), Outcome::Save);
+    }
+
+    #[test]
+    fn new_todos_take_a_title_then_an_optional_multiline_note() {
+        let mut editor = Editor::todo(Edit::Add);
+        editor.paste("Read the test log");
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(editor.key(save), Outcome::Save);
+        assert_eq!(editor.note.text(), "Read the test log");
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(editor.key(enter), Outcome::Continue);
+        editor.paste("Check the dates.\r\nAsk cy.");
+        assert_eq!(editor.key(save), Outcome::Save);
+        assert_eq!(
+            editor.note.text(),
+            "Read the test log\nCheck the dates.\nAsk cy."
+        );
+    }
+
+    #[test]
+    fn a_todo_title_stays_on_one_line_but_its_note_keeps_line_breaks() {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let mut title = Editor::todo(Edit::Title(3, "Ask ".into()));
+        title.paste("cy\r\nabout limits");
+        assert_eq!(title.key(enter), Outcome::Continue);
+        assert_eq!(title.note.text(), "Ask cy about limits");
+
+        let mut note = Editor::todo(Edit::TodoNote(3, "One".into()));
+        note.key(enter);
+        note.paste("Two\rThree");
+        assert_eq!(note.note.text(), "One\nTwo\nThree");
+        assert_eq!(
+            note.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Outcome::Drop
+        );
     }
 }

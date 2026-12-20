@@ -381,7 +381,7 @@ fn changes(
                 && first.is_none_or(|first| first >= at)
                 && field.rules_say(item, cx) != Some(extra.then.as_str())
         });
-    Some(changed.map(|item| item.number()).collect())
+    Some(changed.filter_map(|item| item.number()).collect())
 }
 
 #[cfg(test)]
@@ -412,7 +412,12 @@ mod tests {
         let row = rows.iter_mut().find(|row| row.pr.number == 103).unwrap();
         row.pr.requested = vec!["dee".into()];
         let items: Vec<Item> = rows.iter().map(Item::Pr).collect();
-        let at = |number: u64| *items.iter().find(|item| item.number() == number).unwrap();
+        let at = |number: u64| {
+            *items
+                .iter()
+                .find(|item| item.number() == Some(number))
+                .unwrap()
+        };
         let mut records = Records::default();
         let cx = Context {
             viewer: "ann",

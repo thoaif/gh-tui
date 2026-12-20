@@ -7,40 +7,41 @@ use super::theme;
 use crate::fields::{Choice, Item, Kind, Registry, Type};
 use crate::filter::{self, Cond, Filter, Key, Op, Operand, Query, Test};
 use crate::stored::{COLORS, OptionConfig};
+use crate::units::Key as UnitKey;
 use crate::views::{Sort, View};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Id {
     pub kind: Kind,
-    pub number: u64,
+    pub key: UnitKey,
 }
 
 impl Id {
     pub fn pr(number: u64) -> Self {
         Self {
             kind: Kind::Pr,
-            number,
+            key: UnitKey::GitHub(number),
         }
     }
 
     pub fn issue(number: u64) -> Self {
         Self {
             kind: Kind::Issue,
-            number,
+            key: UnitKey::GitHub(number),
         }
     }
 
-    pub fn unit(number: u64) -> Self {
+    pub fn unit(key: UnitKey) -> Self {
         Self {
             kind: Kind::Unit,
-            number,
+            key,
         }
     }
 
     pub fn of(item: Item) -> Self {
         Self {
             kind: item.kind(),
-            number: item.number(),
+            key: item.key(),
         }
     }
 }
@@ -221,6 +222,7 @@ impl Tab {
             prs: self.prs,
             issues: self.issues,
             tiles: self.tiles.len(),
+            units: self.units,
         }
     }
 }
@@ -230,6 +232,7 @@ pub(super) struct Keys {
     pub prs: bool,
     pub issues: bool,
     pub tiles: usize,
+    pub units: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -452,6 +455,7 @@ mod tests {
         assert_eq!(
             names(&tab("work")),
             [
+                "Todo",
                 "New",
                 "Assigned",
                 "Started",
@@ -462,7 +466,7 @@ mod tests {
                 "Done"
             ]
         );
-        assert_eq!(tab("work").tiles[4].paint, Paint::Named("peach"));
+        assert_eq!(tab("work").tiles[5].paint, Paint::Named("peach"));
     }
 
     #[test]

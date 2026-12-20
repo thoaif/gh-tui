@@ -9,10 +9,10 @@ use gh_tui::fields::{Context, Item, Registry, Value};
 use gh_tui::filter::Query;
 use gh_tui::github;
 use gh_tui::model::{IssueRef, MergedPr};
-use gh_tui::records::{FieldValue, Kind, Records, STATUS, Seen};
+use gh_tui::records::{FieldValue, Kind, Records, STATUS, Seen, Todo};
 use gh_tui::rules::{self, IssueRow, RepoRules, Row};
 use gh_tui::stored;
-use gh_tui::units::{self, Parts, Unit};
+use gh_tui::units::{self, Key, Parts, Unit};
 use gh_tui::views;
 
 fn now() -> Timestamp {
@@ -23,6 +23,7 @@ fn now() -> Timestamp {
 /// requests of merged.json, grouped. The viewer is ann.
 struct Fixtures {
     units: Vec<Unit>,
+    todos: BTreeMap<u64, Todo>,
     prs: Vec<Row>,
     issues: Vec<IssueRow>,
     merged: Vec<MergedPr>,
@@ -67,6 +68,7 @@ impl Fixtures {
         let rules = Config::default().rules("acme/rocket");
         Self {
             units,
+            todos: BTreeMap::new(),
             prs: units::rows(&snapshot, &RepoRules::default()),
             issues: rules::issue_rows(&issues, now(), 30),
             merged: all_merged,
@@ -78,7 +80,13 @@ impl Fixtures {
     }
 
     fn parts(&self) -> Vec<Parts<'_>> {
-        units::parts(&self.units, &self.prs, &self.issues, &self.merged)
+        units::parts(
+            &self.units,
+            &self.prs,
+            &self.issues,
+            &self.merged,
+            &self.todos,
+        )
     }
 
     fn context<'a>(&'a self, records: &'a Records) -> Context<'a> {
@@ -91,6 +99,13 @@ impl Fixtures {
     }
 
     fn passing_with(&self, query: &str, records: &Records) -> Vec<u64> {
+        self.keys(query, records)
+            .into_iter()
+            .map(|key| key.number().unwrap())
+            .collect()
+    }
+
+    fn keys(&self, query: &str, records: &Records) -> Vec<Key> {
         let query =
             Query::new(query, &self.registry).unwrap_or_else(|e| panic!("{}", e.show(query)));
         let cx = self.context(records);
@@ -107,15 +122,132 @@ impl Fixtures {
 
     fn value(&self, unit: u64, key: &str) -> Option<Value> {
         let parts = self.parts();
-        let unit = parts.iter().find(|parts| parts.unit.key() == unit).unwrap();
+        let unit = parts
+            .iter()
+            .find(|parts| parts.unit.key() == Key::GitHub(unit))
+            .unwrap();
         let records = Records::default();
         let field = self.registry.get(key).unwrap();
         field.value(Item::Unit(unit), &self.context(&records))
     }
 
     fn unit(&self, key: u64) -> &Unit {
-        self.units.iter().find(|unit| unit.key() == key).unwrap()
+        self.units
+            .iter()
+            .find(|unit| unit.key() == Key::GitHub(key))
+            .unwrap()
     }
+}
+
+fn todo(by: &str) -> Todo {
+    Todo {
+        title: "Read the launch log".into(),
+        note: "Before Friday".into(),
+        by: by.into(),
+        at: now(),
+        done: None,
+        issue: None,
+    }
+}
+
+#[test]
+fn an_open_todo_is_in_work_and_its_authors_move() {
+    let mut fixtures = Fixtures::new();
+    fixtures.todos = BTreeMap::from([(1, todo("ANN")), (2, todo("cy"))]);
+    units::add_todos(&mut fixtures.units, &fixtures.todos, None);
+    let records = Records::default();
+    let keys = |query: &str| fixtures.keys(query, &records);
+    for query in [
+        "is:todo",
+        "stage:todo",
+        "has:todo",
+        "todo.by:ann",
+        "todo.title:log",
+        "todo.note:Friday",
+    ] {
+        assert!(
+            Query::new(query, &fixtures.registry).unwrap().only_units(),
+            "{query} must select units in a view"
+        );
+    }
+    assert_eq!(keys("is:todo"), [Key::Todo(1), Key::Todo(2)]);
+    assert_eq!(keys("stage:todo"), keys("is:todo"));
+    assert_eq!(
+        keys("todo.title:log todo.note:Friday todo.by:@me"),
+        [Key::Todo(1)]
+    );
+    assert_eq!(keys("is:todo role:implementer"), [Key::Todo(1)]);
+    assert_eq!(keys("is:todo next:cy"), [Key::Todo(2)]);
+    for view in views::views(&Config::default(), "acme/rocket") {
+        let rows = keys(&view.filter);
+        assert_eq!(
+            rows.contains(&Key::Todo(1)),
+            matches!(view.name.as_str(), "work" | "my_move"),
+            "{}",
+            view.name
+        );
+        assert_eq!(
+            rows.contains(&Key::Todo(2)),
+            view.name == "work",
+            "{}",
+            view.name
+        );
+    }
+}
+
+#[test]
+fn a_finished_todo_stays_at_done_for_keep_done_only() {
+    let mut fixtures = Fixtures::new();
+    let since = Config::default().units.done_since(now()).unwrap();
+    let finished = |done| Todo {
+        done: Some(done),
+        ..todo("ann")
+    };
+    let expired = since
+        .checked_sub(jiff::SignedDuration::from_secs(1))
+        .unwrap();
+    fixtures.todos = BTreeMap::from([(1, finished(since)), (2, finished(expired))]);
+    units::add_todos(&mut fixtures.units, &fixtures.todos, Some(since));
+    let records = Records::default();
+    let keys = |query: &str| fixtures.keys(query, &records);
+    assert_eq!(keys("has:todo"), [Key::Todo(1)]);
+    assert_eq!(keys("has:todo stage:done no:next"), [Key::Todo(1)]);
+    assert!(keys("is:todo").is_empty());
+    assert!(keys("stage:todo").is_empty());
+
+    let mut units = Vec::new();
+    units::add_todos(&mut units, &fixtures.todos, None);
+    assert!(units.is_empty(), "keep_done = 0");
+}
+
+#[test]
+fn the_todo_stays_with_its_issue_through_a_pull_request_and_merge() {
+    let todo = Todo {
+        issue: Some(78),
+        ..todo("ann")
+    };
+    let merged = merged(92, "cy", "main", &[78]);
+    for (mut fixtures, stage) in [
+        (Fixtures::new(), "new"),
+        (Fixtures::with(&[(109, 78)], &[], &[]), "pr_open"),
+        (Fixtures::with(&[], &[merged], &[78]), "done"),
+    ] {
+        fixtures.todos.insert(1, todo.clone());
+        units::add_todos(&mut fixtures.units, &fixtures.todos, None);
+        assert_eq!(fixtures.passing("has:todo"), [78]);
+        assert_eq!(
+            fixtures.passing("todo.by:@me todo.title:log todo.note:Friday"),
+            [78]
+        );
+        assert_eq!(fixtures.passing(&format!("has:todo stage:{stage}")), [78]);
+        assert!(fixtures.passing("is:todo").is_empty());
+        assert!(fixtures.passing("has:todo next:@me").is_empty());
+        assert!(fixtures.passing("has:todo title:log").is_empty());
+    }
+    let mut fixtures = Fixtures::with(&[], &[], &[78]);
+    fixtures.todos.insert(1, todo);
+    units::add_todos(&mut fixtures.units, &fixtures.todos, None);
+    assert!(fixtures.keys("has:todo", &Records::default()).is_empty());
 }
 
 fn merged(number: u64, author: &str, base: &str, closes: &[u64]) -> MergedPr {
@@ -383,7 +515,9 @@ fn started_is_set_on_the_issue_by_hand() {
 
 #[test]
 fn a_unit_is_unread_when_one_of_its_parts_is() {
-    let fixtures = Fixtures::new();
+    let mut fixtures = Fixtures::new();
+    fixtures.todos.insert(102, todo("ann"));
+    units::add_todos(&mut fixtures.units, &fixtures.todos, None);
     let mut records = Records::default();
     let open: Vec<u64> = fixtures.prs.iter().map(|row| row.pr.number).collect();
     let status = |id: &str| Seen::from([(STATUS.to_owned(), id.into())]);
@@ -394,7 +528,12 @@ fn a_unit_is_unread_when_one_of_its_parts_is() {
         [95],
         "#102 changed"
     );
-    assert_eq!(fixtures.passing_with("is:read", &records).len(), 26);
+    assert_eq!(fixtures.keys("is:read", &records).len(), 27);
+    assert_eq!(
+        fixtures.keys("is:read is:todo no:number no:todo.changed", &records),
+        [Key::Todo(102)]
+    );
+    assert_eq!(fixtures.keys("#102", &records), [Key::GitHub(95)]);
 }
 
 #[test]
@@ -477,7 +616,10 @@ fn stage_and_next_follow_a_unit_through_the_workflow() {
     let cx = fixtures.context(&records);
     let next = fixtures.registry.get("next").unwrap();
     let next = |key: u64| {
-        let unit = parts.iter().find(|parts| parts.unit.key() == key).unwrap();
+        let unit = parts
+            .iter()
+            .find(|parts| parts.unit.key() == Key::GitHub(key))
+            .unwrap();
         match next.value(Item::Unit(unit), &cx) {
             Some(Value::People(logins)) => logins,
             None => Vec::new(),
@@ -537,7 +679,10 @@ fn stage_reads_started_from_the_records_file() {
     );
     records.set_field(72, "started", Some(started("never")));
     let parts = fixtures.parts();
-    let unit = parts.iter().find(|parts| parts.unit.key() == 72).unwrap();
+    let unit = parts
+        .iter()
+        .find(|parts| parts.unit.key() == Key::GitHub(72))
+        .unwrap();
     let rules = Config::default().rules("acme/rocket");
     let explained = rules
         .computed

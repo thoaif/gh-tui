@@ -388,13 +388,15 @@ impl App {
         };
         let talks: Vec<Preview> = parts.iter().filter_map(|&id| self.talk_of(id)).collect();
         if talks.is_empty() {
-            let number = selected.number;
-            self.toast(format!("Nothing of #{number} is open to show"), Tone::Info);
+            self.toast(
+                format!("Nothing of {} is open to show", selected.key),
+                Tone::Info,
+            );
             return;
         }
         self.show_page(selected, talks, None);
         if let Some(page) = &mut self.page
-            && let Some(part) = focus.and_then(|focus| page.part_of(focus.number))
+            && let Some(part) = focus.and_then(|focus| page.part_of(focus.key.number()?))
         {
             page.open = Open::Talk(part);
         }
@@ -407,7 +409,7 @@ impl App {
             return Some((vec![id], None));
         }
         let all = self.parts();
-        let unit = all.iter().find(|parts| parts.unit.key() == id.number)?;
+        let unit = all.iter().find(|parts| parts.unit.key() == id.key)?;
         let issues = unit.issues.iter().map(|row| Id::issue(row.issue.number));
         let prs = unit.prs.iter().map(|row| Id::pr(row.pr.number));
         Some((issues.chain(prs).collect(), self.focus(unit)))
@@ -535,15 +537,19 @@ impl App {
         let open = page.open_id();
         if plugin.whole_units {
             let ids = page.talks.iter().map(Preview::id);
-            let numbers: Vec<u64> = ids.filter(|&id| acts_on(id)).map(|id| id.number).collect();
-            let focus = Some(open.number).filter(|focus| numbers.contains(focus));
+            let numbers: Vec<u64> = ids
+                .filter(|&id| acts_on(id))
+                .filter_map(|id| id.key.number())
+                .collect();
+            let focus = open.key.number().filter(|focus| numbers.contains(focus));
             let focus = focus.or(numbers.first().copied());
             return (!numbers.is_empty()).then_some(About {
                 focus,
                 ..About::from(numbers)
             });
         }
-        acts_on(open).then(|| About::from(vec![open.number]))
+        let number = open.key.number()?;
+        acts_on(open).then(|| About::from(vec![number]))
     }
 
     /// Takes the files a plugin answered with: the files of the open page, when it is
@@ -598,7 +604,7 @@ impl App {
             Some(unit) if unit.kind == ItemKind::Unit => {
                 let all = self.parts();
                 let has = all.iter().any(|parts| {
-                    parts.unit.key() == unit.number && unit::focusable(parts).contains(&id)
+                    parts.unit.key() == unit.key && unit::focusable(parts).contains(&id)
                 });
                 Some(if has { unit } else { id })
             }
@@ -1198,11 +1204,14 @@ impl App {
         let Some(on) = self.page.as_ref().map(|page| page.on) else {
             return;
         };
+        let Some(number) = on.key.number() else {
+            return;
+        };
         let target = self.page.as_ref().map(Page::open_id);
         let mut actions: Vec<PanelAction> = Vec::new();
         if !self.alone {
-            let note = match target {
-                Some(id) if self.records.records.contains_key(&id.number) => "edit note",
+            let note = match target.and_then(|id| id.key.number()) {
+                Some(n) if self.records.records.contains_key(&n) => "edit note",
                 _ => "write note",
             };
             let unread = self.is_unread(on);
@@ -1214,30 +1223,30 @@ impl App {
             actions.push(("enter".into(), "hide".into(), Action::PageDetails));
         }
         match on.kind {
-            ItemKind::Pr => match self.row(on.number).cloned() {
+            ItemKind::Pr => match self.row(number).cloned() {
                 Some(row) => {
                     self.detail_panel(frame, area, over, "Details", actions, |app, width| {
                         (app.pr_section(&row, width), None)
                     });
                 }
-                None => self.gone_panel(frame, area, over, on.number, actions),
+                None => self.gone_panel(frame, area, over, number, actions),
             },
-            ItemKind::Issue => match self.issue_row(on.number).cloned() {
+            ItemKind::Issue => match self.issue_row(number).cloned() {
                 Some(row) => {
                     self.detail_panel(frame, area, over, "Details", actions, |app, width| {
                         (app.issue_section(&row, width), None)
                     });
                 }
-                None => self.gone_panel(frame, area, over, on.number, actions),
+                None => self.gone_panel(frame, area, over, number, actions),
             },
             ItemKind::Unit => {
-                if !self.units.iter().any(|unit| unit.key() == on.number) {
-                    self.gone_panel(frame, area, over, on.number, actions);
+                if !self.units.iter().any(|unit| unit.key() == on.key) {
+                    self.gone_panel(frame, area, over, number, actions);
                     return;
                 }
                 self.detail_panel(frame, area, over, "Unit", actions, |app, width| {
                     let all = app.parts();
-                    match all.iter().find(|parts| parts.unit.key() == on.number) {
+                    match all.iter().find(|parts| parts.unit.key() == on.key) {
                         Some(unit) => app.unit_lines(unit, width),
                         None => (Vec::new(), None),
                     }
@@ -1304,11 +1313,7 @@ fn search_key(page: &mut Page, key: KeyEvent) {
         KeyCode::Enter if search.query.is_empty() => page.search = None,
         KeyCode::Enter => page.run_search(),
         KeyCode::Esc => page.search = None,
-        KeyCode::Backspace => {
-            if search.query.pop().is_none() {
-                page.search = None;
-            }
-        }
+        KeyCode::Backspace if search.query.pop().is_none() => page.search = None,
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             search.query.push(c);
         }

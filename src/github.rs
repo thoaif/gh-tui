@@ -1,8 +1,8 @@
-//! Reads a repository's pull requests and issues and assigns the viewer to one, through
-//! the `gh` CLI so that this program holds no token.
+//! Reads a repository's pull requests and issues, assigns the viewer and opens issues
+//! through the `gh` CLI so that this program holds no token.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context as _, Result, bail};
@@ -506,6 +506,68 @@ fn assignees_after(repo: &str, issue: &str, login: &str) -> Result<Vec<String>> 
         bail!("GitHub did not add you: that takes write access to {repo}");
     }
     Ok(assignees)
+}
+
+/// Send the draft on stdin to keep its text out of the process list.
+pub fn create_issue(repo: &str, title: &str, body: &str) -> Result<Issue> {
+    let (owner, name) = split(repo)?;
+    let endpoint = format!("repos/{owner}/{name}/issues");
+    let input = serde_json::to_vec(&serde_json::json!({ "title": title, "body": body }))?;
+    let mut child = Command::new("gh")
+        .args(["api", "--method", "POST", &endpoint, "--input", "-"])
+        .env_remove("GH_DEBUG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("could not run the GitHub CLI `gh`")?;
+    let sent = child.stdin.take().expect("piped input").write_all(&input);
+    let output = child.wait_with_output().context("could not read from gh")?;
+    if !output.status.success() {
+        let error: String = String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(500)
+            .collect();
+        if error.is_empty() {
+            bail!("gh could not open the issue ({})", output.status);
+        }
+        bail!("{error}");
+    }
+    sent.context("could not send the issue to gh")?;
+
+    #[derive(Deserialize)]
+    struct Created {
+        number: u64,
+        title: String,
+        html_url: String,
+        user: Author,
+        author_association: String,
+        created_at: Timestamp,
+        updated_at: Timestamp,
+    }
+    let created: Created = serde_json::from_slice(&output.stdout)
+        .ok()
+        .filter(|issue: &Created| issue.number > 0)
+        .context("unexpected answer from GitHub. Check the issues before trying again.")?;
+    Ok(Issue {
+        number: created.number,
+        title: created.title,
+        url: created.html_url,
+        author: created.user.login,
+        author_on_team: on_team(&created.author_association),
+        created_at: created.created_at,
+        updated_at: created.updated_at,
+        milestone: None,
+        labels: Vec::new(),
+        assignees: Vec::new(),
+        thumbs_up: 0,
+        comment_count: 0,
+        comments: Vec::new(),
+        latest: None,
+        fixes: Vec::new(),
+    })
 }
 
 /// The variables that give `gh` a token in place of the accounts it is signed in to.
