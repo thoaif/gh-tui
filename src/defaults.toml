@@ -1,7 +1,7 @@
 # What gh-tui does unless your config.toml says otherwise. It is built into gh-tui.
 #
 # The views, in the order of the tabs. A view in your config with the name of one of these
-# replaces it, and `hidden = true` hides it. The README's "Views" says what each key does.
+# replaces it, and `hidden = true` hides it. See "Views" in docs/guide.md for each key.
 #
 # gh-tui adds to the filter of each view here that can show pull requests: -is:draft,
 # unless the repository's include_drafts is true, and -base:"NAME" for each branch in its

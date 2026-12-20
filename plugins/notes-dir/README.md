@@ -56,7 +56,7 @@ On a file's tab:
 | `o` | Open the file with the system's opener, unless it could run as a program |
 | `N` | The first file of the item whose tab is open |
 
-The page's other keys are in gh-tui's README. A file that changes on disk while the page is
+See the [page shortcuts](../../docs/guide.md#page-keys). A file that changes on disk while the page is
 open is read again and keeps its place. A new file shows the next time the page opens.
 
 ## Units of work
