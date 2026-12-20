@@ -1,24 +1,26 @@
-//! Units of work: an issue together with the pull requests that close it, so that a view
-//! can show them as one line. A unit can also be an issue with no pull request yet, or a
-//! pull request that closes no issue. GitHub's closing references make the units, with the
+//! A unit of work joins an issue and the pull requests that close it on one line. A
+//! todo, an issue or a pull request can also be a unit of its own. [`add_todos`] joins
+//! a promoted todo to its issue. GitHub's closing references make the units, with the
 //! links set by hand (`gh-tui link`) and, with `join_stacks`, the rest of a stack. A unit
 //! holds the numbers of its parts, and [`parts`] looks them up, so that a filter can read
 //! the unit as a [`crate::fields::Item::Unit`]. It keeps an issue after the issue closes, for
 //! the reasons in `docs/adr/0005-units-keep-closed-issues.md`. Every function here is pure.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
 
 use jiff::{SignedDuration, Span, SpanRelativeTo, Timestamp};
 use serde::{Deserialize, Deserializer};
 
 use crate::model::{Issue, IssueRef, MergedPr, Pr, Snapshot};
+use crate::records::Todo;
 use crate::rules::{IssueRow, RepoRules, Row};
 
 /// The `[units]` part of the config.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UnitSettings {
-    /// Merged work stays as Done this long. Zero turns that off.
+    /// Merged work and finished todos stay as Done this long. Zero turns that off.
     #[serde(deserialize_with = "length")]
     pub keep_done: SignedDuration,
     /// A pull request that closes no issue joins the unit of its stack, when only one unit in
@@ -60,9 +62,36 @@ fn length<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SignedDuration, 
     })
 }
 
-/// An issue together with the pull requests that close it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Local todo ids and GitHub numbers have separate sequences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Key {
+    Todo(u64),
+    GitHub(u64),
+}
+
+impl Key {
+    pub fn number(self) -> Option<u64> {
+        match self {
+            Self::GitHub(number) => Some(number),
+            Self::Todo(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Todo(id) => write!(f, "T{id}"),
+            Self::GitHub(number) => write!(f, "#{number}"),
+        }
+    }
+}
+
+/// A todo, an issue with its pull requests, or a pull request on its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Unit {
+    /// Local todo ids, including those that became issues in this unit.
+    pub todos: Vec<u64>,
     /// Its open issues, by number.
     pub issues: Vec<u64>,
     /// Its closed issues, by number, with their titles. A unit keeps an issue after it
@@ -75,19 +104,24 @@ pub struct Unit {
 }
 
 impl Unit {
-    /// The number its data is saved under: its first issue's, open or closed, which also
-    /// titles it, or its pull request's when it has no issue. A unit with no issue has one
-    /// pull request.
-    pub fn key(&self) -> u64 {
+    /// The first issue, open or closed, else the pull request, else the standalone todo.
+    pub fn key(&self) -> Key {
+        self.github_number()
+            .map(Key::GitHub)
+            .or_else(|| self.todos.first().copied().map(Key::Todo))
+            .expect("a unit has at least one part")
+    }
+
+    fn github_number(&self) -> Option<u64> {
         let open = self.issues.first().copied();
         let closed = self.closed_issues.first().map(|issue| issue.number);
         let issue = open.into_iter().chain(closed).min();
         issue
             .or(self.prs.first().copied())
             .or(self.merged.first().copied())
-            .expect("a unit has at least one part")
     }
 
+    /// GitHub numbers only.
     pub fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
         let closed = self.closed_issues.iter().map(|issue| issue.number);
         let pulls = self.prs.iter().chain(&self.merged).copied();
@@ -196,12 +230,7 @@ pub fn group(
     // The parts in order: issues, open pull requests and merged ones, each by number.
     let mut units: BTreeMap<Part, Unit> = BTreeMap::new();
     for part in parts {
-        let unit = units.entry(groups.find(part)).or_insert_with(|| Unit {
-            issues: Vec::new(),
-            closed_issues: Vec::new(),
-            prs: Vec::new(),
-            merged: Vec::new(),
-        });
+        let unit = units.entry(groups.find(part)).or_default();
         match part {
             Part::Issue(number) if open_issues.contains(&number) => unit.issues.push(number),
             // Every closed issue came from a closing reference or `linked`, with its title.
@@ -216,6 +245,40 @@ pub fn group(
     let mut units: Vec<Unit> = units.into_values().collect();
     units.sort_by_key(Unit::key);
     units
+}
+
+/// Adds local todos before the GitHub units. A promoted todo follows its issue for
+/// as long as that issue is in a unit, including after it closes.
+pub fn add_todos(units: &mut Vec<Unit>, todos: &BTreeMap<u64, Todo>, since: Option<Timestamp>) {
+    if todos.is_empty() {
+        return;
+    }
+    let mut by_issue = HashMap::new();
+    for (index, unit) in units.iter().enumerate() {
+        for &number in &unit.issues {
+            by_issue.insert(number, index);
+        }
+        for issue in &unit.closed_issues {
+            by_issue.insert(issue.number, index);
+        }
+    }
+    let mut local = Vec::new();
+    for (&id, todo) in todos {
+        if let Some(number) = todo.issue {
+            if let Some(&index) = by_issue.get(&number) {
+                units[index].todos.push(id);
+            }
+        } else if todo
+            .done
+            .is_none_or(|done| since.is_some_and(|since| done >= since))
+        {
+            local.push(Unit {
+                todos: vec![id],
+                ..Unit::default()
+            });
+        }
+    }
+    units.splice(..0, local);
 }
 
 /// The issues that `links` name and [`units`] has no title for, to read with
@@ -309,14 +372,25 @@ fn join_stacked(
 #[derive(Clone, Debug)]
 pub struct Parts<'a> {
     pub unit: &'a Unit,
+    pub todos: Vec<(u64, &'a Todo)>,
     pub issues: Vec<&'a IssueRow>,
     pub prs: Vec<&'a Row>,
     pub merged: Vec<&'a MergedPr>,
 }
 
 impl<'a> Parts<'a> {
+    /// The todo while it is still a unit of its own.
+    pub fn todo(&self) -> Option<&'a Todo> {
+        self.todos
+            .first()
+            .map(|(_, todo)| *todo)
+            .filter(|todo| todo.issue.is_none())
+    }
+
     pub fn title(&self) -> &'a str {
-        let key = self.unit.key();
+        let Some(key) = self.unit.github_number() else {
+            return self.todo().map_or("", |todo| &todo.title);
+        };
         let open = self.issues.iter().find(|row| row.issue.number == key);
         let mut closed = self.unit.closed_issues.iter();
         let closed = closed.find(|issue| issue.number == key);
@@ -332,17 +406,22 @@ impl<'a> Parts<'a> {
         let issues = self.issues.iter().map(|row| row.issue.updated_at);
         let pulls = self.prs.iter().map(|row| row.pr.updated_at);
         let merges = self.merged.iter().map(|pr| pr.merged_at);
-        issues.chain(pulls).chain(merges).max()
+        issues
+            .chain(pulls)
+            .chain(merges)
+            .max()
+            .or_else(|| self.todo().map(|todo| todo.done.unwrap_or(todo.at)))
     }
 }
 
 /// Looks up the parts of `units`: the open pull requests in `prs`, which [`rows`] gives, the
-/// open issues in `issues`, and the merged ones in `merged`.
+/// open issues in `issues`, merged pull requests in `merged` and local todos in `todos`.
 pub fn parts<'a>(
     units: &'a [Unit],
     prs: &'a [Row],
     issues: &'a [IssueRow],
     merged: &'a [MergedPr],
+    todos: &'a BTreeMap<u64, Todo>,
 ) -> Vec<Parts<'a>> {
     let prs: HashMap<u64, &Row> = prs.iter().map(|row| (row.pr.number, row)).collect();
     let issues: HashMap<u64, &IssueRow> =
@@ -352,6 +431,11 @@ pub fn parts<'a>(
         .iter()
         .map(|unit| Parts {
             unit,
+            todos: unit
+                .todos
+                .iter()
+                .filter_map(|&id| Some((id, todos.get(&id)?)))
+                .collect(),
             issues: unit
                 .issues
                 .iter()
@@ -395,10 +479,8 @@ pub struct Move {
 pub fn moves(keys: impl IntoIterator<Item = u64>, units: &[Unit]) -> Vec<Move> {
     let key_of: HashMap<u64, u64> = units
         .iter()
-        .flat_map(|unit| {
-            let key = unit.key();
-            unit.numbers().map(move |number| (number, key))
-        })
+        .filter_map(|unit| Some((unit, unit.github_number()?)))
+        .flat_map(|(unit, key)| unit.numbers().map(move |number| (number, key)))
         .collect();
     keys.into_iter()
         .filter_map(|from| {
@@ -530,6 +612,7 @@ mod tests {
 
     fn unit(issues: &[u64], prs: &[u64], merged: &[u64]) -> Unit {
         Unit {
+            todos: Vec::new(),
             issues: issues.to_vec(),
             closed_issues: Vec::new(),
             prs: prs.to_vec(),
@@ -548,25 +631,48 @@ mod tests {
         units(prs, issues, &[], &BTreeMap::new(), &[], join_stacks)
     }
 
+    fn todo() -> Todo {
+        Todo {
+            title: "Read the log".into(),
+            note: "Before the launch".into(),
+            by: "ann".into(),
+            at: at(),
+            done: None,
+            issue: None,
+        }
+    }
+
+    #[test]
+    fn a_todo_and_an_issue_of_the_same_number_are_separate_units() {
+        let mut units = group(&[pr(104)], &[issue(95, &[104])], false);
+        let todos = BTreeMap::from([(95, todo())]);
+        add_todos(&mut units, &todos, None);
+        let keys: Vec<String> = units.iter().map(|u| u.key().to_string()).collect();
+        assert_eq!(keys, ["T95", "#95"]);
+        assert_eq!(units[0].key().number(), None);
+        assert!(units[0].numbers().next().is_none());
+        assert_eq!(moves([95, 104], &units), [Move { from: 104, to: 95 }]);
+    }
+
     #[test]
     fn an_issue_with_no_pull_request_is_a_unit_and_so_is_a_pull_request_with_no_issue() {
         let units = group(&[pr(110)], &[issue(88, &[])], false);
         assert_eq!(units, [unit(&[88], &[], &[]), unit(&[], &[110], &[])]);
-        assert_eq!(units[1].key(), 110);
+        assert_eq!(units[1].key(), Key::GitHub(110));
     }
 
     #[test]
     fn an_issue_with_two_pull_requests_is_one_unit() {
         let units = group(&[pr(104), pr(105)], &[issue(95, &[105, 104])], false);
         assert_eq!(units, [unit(&[95], &[104, 105], &[])]);
-        assert_eq!(units[0].key(), 95);
+        assert_eq!(units[0].key(), Key::GitHub(95));
     }
 
     #[test]
     fn a_pull_request_that_closes_two_issues_joins_them_under_the_first() {
         let units = group(&[pr(104)], &[issue(96, &[104]), issue(95, &[104])], false);
         assert_eq!(units, [unit(&[95, 96], &[104], &[])]);
-        assert_eq!(units[0].key(), 95);
+        assert_eq!(units[0].key(), Key::GitHub(95));
     }
 
     #[test]
@@ -645,7 +751,7 @@ mod tests {
             false,
         );
         assert_eq!(after, [done(&[95], &[105], &[104])]);
-        assert_eq!(after[0].key(), 95);
+        assert_eq!(after[0].key(), Key::GitHub(95));
         assert_eq!(moves([95], &after), [], "the key stays");
     }
 
@@ -755,7 +861,7 @@ mod tests {
     #[test]
     fn data_moves_to_the_issue_a_pull_request_gets() {
         let before = group(&[pr(104), pr(110)], &[issue(95, &[104])], false);
-        assert_eq!(before[1].key(), 110);
+        assert_eq!(before[1].key(), Key::GitHub(110));
         let after = group(&[pr(104), pr(110)], &[issue(95, &[104, 110])], false);
         assert_eq!(
             moves([95, 110, 120], &after),

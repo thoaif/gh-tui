@@ -377,7 +377,9 @@ impl Field {
 
     /// The rule that gives `item` its value, and its place, from 1.
     pub fn rule(&self, item: Item, cx: &Context) -> Option<(usize, &Compiled)> {
-        if self.only.is_some_and(|only| only != item.kind()) || matches!(item, Item::Merged(_)) {
+        if self.only.is_some_and(|only| only != item.kind())
+            || matches!(item, Item::Merged(_) | Item::Todo(..))
+        {
             return None;
         }
         let at = self
@@ -452,7 +454,7 @@ impl Field {
         let number = match item {
             Item::Pr(row) => row.pr.number,
             Item::Issue(row) => row.issue.number,
-            Item::Unit(_) | Item::Merged(_) => return None,
+            Item::Unit(_) | Item::Merged(_) | Item::Todo(..) => return None,
         };
         let kept = cx.records.field(number, &self.key)?;
         let id = kept.v.as_str().filter(|id| self.fits(id, item.kind()))?;
@@ -665,9 +667,9 @@ impl Computed {
             .get("title")
             .and_then(|title| title.value(item, cx));
         lines.push(format!(
-            "{} #{}: {}",
+            "{} {}: {}",
             sentence(noun(item.kind())),
-            item.number(),
+            item.key(),
             title.map(|title| shown(&title)).unwrap_or_default()
         ));
         if let Some(only) = field.only.filter(|&only| only != item.kind()) {
@@ -1706,7 +1708,7 @@ mod tests {
                 .chain(issues.iter().map(Item::Issue));
             items
                 .filter(|&item| query.matches(item, &cx))
-                .map(Item::number)
+                .map(|item| item.number().unwrap())
                 .collect()
         };
         assert_eq!(passing("held:yes"), [102]);

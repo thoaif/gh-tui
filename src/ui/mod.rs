@@ -23,6 +23,7 @@ mod tab;
 mod table;
 mod text;
 mod theme;
+mod todos;
 mod unit;
 
 use std::borrow::Cow;
@@ -55,25 +56,40 @@ use crate::plugins::{self, About, Answer, Host, Plugin, Reply, Shown};
 use crate::records::{self, Change, Kind, Record, Records, Seen, basis, issue_basis};
 use crate::rules::{self, IssueRow, RepoRules, Row, Stack};
 use crate::stored::{self, StoredField};
-use crate::units::{self, Parts, Unit, UnitSettings};
+use crate::units::{self, Key, Parts, Unit, UnitSettings};
 use crate::views::{self, Sort};
 use crate::worker::{self, Worker};
 use bars::{centered, put_line};
 use confirm::Confirm;
-use editor::Editor;
+use editor::{Edit, Editor};
 use picker::{Picker, Purpose};
 use tab::{Id, Keys, Tab, Temp};
 use text::truncate;
 use theme::Palette;
 
+struct Creating {
+    id: u64,
+    asked_to_quit: bool,
+}
+
+enum ExternalEdit {
+    File(PathBuf),
+    Issue(u64, records::Todo),
+}
+
 /// Runs the TUI in the controlling terminal until the user quits.
 pub fn run(repo: String, config: &Config, config_path: Option<PathBuf>) -> Result<()> {
     let records_path = records::path(&repo)?;
     // Before the terminal is set up, so that Ctrl-C still stops a `gh` that hangs.
+    let account = crate::github::account();
+    let mut app = App::new(repo.clone(), config, records_path)?;
+    app.viewer = account
+        .as_ref()
+        .map(|account| account.login().to_owned())
+        .unwrap_or_default();
     let cache = crate::cache::dir()
-        .zip(crate::github::account())
+        .zip(account)
         .map(|(dir, account)| Cached::open(&dir, account, &repo));
-    let mut app = App::new(repo, config, records_path)?;
     app.set_config_path(config_path);
     if let Some(dir) = crate::config::dir() {
         let (plugins, problems) = plugins::load(&dir.join("plugins"), &config.plugin);
@@ -185,6 +201,9 @@ enum Action {
     Copy,
     Refresh,
     Note,
+    AddTodo,
+    ToggleTodo,
+    TodoIssue,
     /// Asks whether to assign the viewer to the selected pull request or issue.
     Assign,
     /// Opens the page of the selected pull request, issue or unit.
@@ -239,7 +258,7 @@ enum Hit {
     Act(Action),
     Row(u64),
     Issue(u64),
-    Unit(u64),
+    Unit(Key),
     Editor(editor::Hit),
     Confirm(confirm::Hit),
     /// An item of a plugin's pick, by its place.
@@ -371,8 +390,9 @@ pub struct App {
     /// The rows of the details beside the page that name a tab, as the last frame drew
     /// them, so that a click on one opens it.
     tab_rows: RefCell<Vec<(Line<'static>, page::Open)>>,
-    /// A file to hand the terminal to the editor for, before the next frame.
-    editing: Option<PathBuf>,
+    /// Hand the terminal to the external editor before processing more input.
+    editing: Option<ExternalEdit>,
+    creating: Option<Creating>,
     /// The editor `e` runs on a note, in place of `$VISUAL` or `$EDITOR`.
     editor_command: Option<String>,
     /// The command whose Neovim draws the notes on a page.
@@ -482,6 +502,7 @@ impl App {
             preview_calls: Vec::new(),
             tab_rows: RefCell::new(Vec::new()),
             editing: None,
+            creating: None,
             editor_command: None,
             neovim: config.neovim.clone().filter(|command| !command.is_empty()),
             pick_focus: None,
@@ -583,9 +604,11 @@ impl App {
         }
         self.fetched_at = Some(snapshot.fetched_at);
         self.forget_closed(ItemKind::Pr);
-        if let Some(confirm) = &self.confirm
-            && !confirm.issue
-            && self.row(confirm.number).is_none()
+        if let Some(Confirm::Assign {
+            number,
+            issue: false,
+        }) = self.confirm
+            && self.row(number).is_none()
         {
             self.confirm = None;
             self.toast("The pull request is no longer open".to_owned(), Tone::Bad);
@@ -622,9 +645,11 @@ impl App {
         self.issues_read = Some(issues.fetched_at);
         self.issues_enabled = issues.enabled;
         self.forget_closed(ItemKind::Issue);
-        if let Some(confirm) = &self.confirm
-            && confirm.issue
-            && self.issue_row(confirm.number).is_none()
+        if let Some(Confirm::Assign {
+            number,
+            issue: true,
+        }) = self.confirm
+            && self.issue_row(number).is_none()
         {
             self.confirm = None;
             self.toast("The issue is no longer open".to_owned(), Tone::Bad);
@@ -660,17 +685,24 @@ impl App {
     }
 
     fn regroup(&mut self) {
-        if !self.tabs.iter().any(|tab| tab.units) || self.issues_read.is_none() {
-            self.units.clear();
+        self.units.clear();
+        if !self.tabs.iter().any(|tab| tab.units) {
             return;
         }
         let since = self.unit_settings.done_since(self.now());
+        // A newly created issue can arrive before we know which issues the PRs close.
+        let ready = self.issues_read.is_some();
         let merged: Vec<&MergedPr> = self
             .merged
             .iter()
-            .filter(|pr| since.is_some_and(|since| pr.merged_at >= since))
+            .filter(|pr| ready && since.is_some_and(|since| pr.merged_at >= since))
             .collect();
-        let prs: Vec<&crate::model::Pr> = self.rows.iter().map(|row| &row.pr).collect();
+        let prs: Vec<&crate::model::Pr> = self
+            .rows
+            .iter()
+            .filter(|_| ready)
+            .map(|row| &row.pr)
+            .collect();
         let issues: Vec<&crate::model::Issue> =
             self.issue_rows.iter().map(|row| &row.issue).collect();
         self.units = units::group(
@@ -681,10 +713,17 @@ impl App {
             &self.linked,
             self.unit_settings.join_stacks,
         );
+        units::add_todos(&mut self.units, &self.records.todos, since);
     }
 
     fn parts(&self) -> Vec<Parts<'_>> {
-        units::parts(&self.units, &self.rows, &self.issue_rows, &self.merged)
+        units::parts(
+            &self.units,
+            &self.rows,
+            &self.issue_rows,
+            &self.merged,
+            &self.records.todos,
+        )
     }
 
     fn forget_closed(&mut self, kind: ItemKind) -> bool {
@@ -725,7 +764,10 @@ impl App {
         let cx = self.context(&self.records);
         let seen = |item: Item| {
             let values = self.fields.seen(&self.unread_fields, item, &cx);
-            (item.number(), values)
+            (
+                item.number().expect("only open GitHub items are watched"),
+                values,
+            )
         };
         match kind {
             ItemKind::Pr => self.rows.iter().map(|row| seen(Item::Pr(row))).collect(),
@@ -810,10 +852,13 @@ impl App {
     }
 
     fn inbox_numbers(&self, id: Id) -> Vec<u64> {
-        if id.kind != ItemKind::Unit {
-            return vec![id.number];
+        if matches!(id.key, Key::Todo(_)) {
+            return Vec::new();
         }
-        let unit = self.units.iter().find(|unit| unit.key() == id.number);
+        if id.kind != ItemKind::Unit {
+            return id.key.number().into_iter().collect();
+        }
+        let unit = self.units.iter().find(|unit| unit.key() == id.key);
         let open = unit.map(|unit| unit.issues.iter().chain(&unit.prs).copied().collect());
         open.unwrap_or_default()
     }
@@ -828,9 +873,13 @@ impl App {
         let listed = read && {
             let order = self.order();
             let unit = self.here().selected.filter(|&unit| {
-                unit.kind == ItemKind::Unit && self.inbox_numbers(unit).contains(&id.number)
+                unit.kind == ItemKind::Unit
+                    && id
+                        .key
+                        .number()
+                        .is_some_and(|number| self.inbox_numbers(unit).contains(&number))
             });
-            order.iter().any(|other| other.number == id.number)
+            order.iter().any(|other| other.key == id.key)
                 || unit.is_some_and(|unit| order.contains(&unit))
         };
         if listed {
@@ -858,7 +907,9 @@ impl App {
             return;
         };
         let read = self.is_unread(id);
-        let number = id.number;
+        let Some(number) = id.key.number() else {
+            return;
+        };
         if self.inbox_numbers(id).is_empty() {
             self.toast(format!("Nothing of #{number} is open"), Tone::Info);
         } else if self.mark(id, read) {
@@ -980,6 +1031,24 @@ impl App {
         }
     }
 
+    fn edit_external(&mut self, edit: ExternalEdit) {
+        if self.live {
+            self.editing = Some(edit);
+        } else {
+            self.run_external(edit);
+        }
+    }
+
+    fn run_external(&mut self, edit: ExternalEdit) {
+        match edit {
+            ExternalEdit::File(path) => {
+                let result = self.run_editor(&path);
+                self.edited(&path, result);
+            }
+            ExternalEdit::Issue(id, todo) => self.edit_issue(id, todo),
+        }
+    }
+
     fn run_loop(&mut self, terminal: &mut DefaultTerminal, enhanced: bool) -> Result<()> {
         loop {
             self.take_events();
@@ -999,15 +1068,14 @@ impl App {
             if self.quit {
                 return Ok(());
             }
-            if let Some(path) = self.editing.take() {
+            if let Some(edit) = self.editing.take() {
                 teardown_input(enhanced);
                 ratatui::restore();
-                let edited = self.run_editor(&path);
+                self.run_external(edit);
                 terminal::enable_raw_mode()?;
                 execute!(std::io::stdout(), terminal::EnterAlternateScreen)?;
                 enable_input(enhanced);
                 terminal.clear()?;
-                self.edited(&path, edited);
                 continue;
             }
             // Often enough for the spinner and for "read 3 min ago", and to take a
@@ -1027,7 +1095,7 @@ impl App {
                 loop {
                     let event = event::read()?;
                     self.handle(&event);
-                    if self.quit || !event::poll(Duration::ZERO)? {
+                    if self.quit || self.editing.is_some() || !event::poll(Duration::ZERO)? {
                         break;
                     }
                 }
@@ -1060,7 +1128,9 @@ impl App {
                 }
             }
         }
-        let Some(worker) = &self.worker else { return };
+        let Some(worker) = &mut self.worker else {
+            return;
+        };
         let events: Vec<worker::Event> = worker.events().collect();
         for event in events {
             self.take_event(event);
@@ -1090,9 +1160,10 @@ impl App {
                         records.plugins.get(name) != self.records.plugins.get(name)
                     })
                     .collect();
+                self.follow_todo_links(&records);
                 self.records = records;
                 self.regroup();
-                self.keep_selection_listed();
+                self.keep_chosen_listed(self.here().selected);
                 for index in changed {
                     self.show_plugin(index);
                 }
@@ -1118,6 +1189,7 @@ impl App {
             }
             worker::Event::Records(Err(e)) => self.error = Some(e),
             worker::Event::Assigned(number, assigned) => self.assigned(number, assigned),
+            worker::Event::Created(id, result) => self.created(id, *result),
         }
     }
 
@@ -1143,15 +1215,15 @@ impl App {
 
     fn item(&self, id: Id) -> Option<Item<'_>> {
         match id.kind {
-            ItemKind::Pr => self.row(id.number).map(Item::Pr),
-            ItemKind::Issue => self.issue_row(id.number).map(Item::Issue),
+            ItemKind::Pr => self.row(id.key.number()?).map(Item::Pr),
+            ItemKind::Issue => self.issue_row(id.key.number()?).map(Item::Issue),
             ItemKind::Unit => None,
         }
     }
 
     fn exists(&self, id: Id) -> bool {
         match id.kind {
-            ItemKind::Unit => self.units.iter().any(|unit| unit.key() == id.number),
+            ItemKind::Unit => self.units.iter().any(|unit| unit.key() == id.key),
             _ => self.item(id).is_some(),
         }
     }
@@ -1167,13 +1239,13 @@ impl App {
             return Some(id);
         }
         let parts = self.parts();
-        let unit = parts.iter().find(|parts| parts.unit.key() == id.number)?;
+        let unit = parts.iter().find(|parts| parts.unit.key() == id.key)?;
         self.focus(unit)
     }
 
     fn selected_row(&self) -> Option<&Row> {
         let id = self.target().filter(|id| id.kind == ItemKind::Pr)?;
-        self.row(id.number)
+        self.row(id.key.number()?)
     }
 
     fn row(&self, number: u64) -> Option<&Row> {
@@ -1188,19 +1260,24 @@ impl App {
 
     fn selected_issue_row(&self) -> Option<&IssueRow> {
         let id = self.target().filter(|id| id.kind == ItemKind::Issue)?;
-        self.issue_row(id.number)
+        self.issue_row(id.key.number()?)
     }
 
-    fn selected_number(&self) -> Option<u64> {
-        let id = self.here().selected?;
-        self.exists(id).then_some(id.number)
+    fn selected(&self) -> Option<Id> {
+        self.here().selected.filter(|&id| self.exists(id))
     }
 
     fn view_records(&self, tab: &Tab) -> Cow<'_, Records> {
         if tab.kept.is_empty() {
             return Cow::Borrowed(&self.records);
         }
-        let mut records = self.records.clone();
+        // Unit parts already borrow the todo text. Copy only what filters read.
+        let mut records = Records {
+            records: self.records.records.clone(),
+            fields: self.records.fields.clone(),
+            inbox: self.records.inbox.clone(),
+            ..Records::default()
+        };
         for &number in &tab.kept {
             records.mark(number, false, self.now());
         }
@@ -1322,7 +1399,7 @@ impl App {
                         .is_some_and(|other| sort.compare(other, item, &self.fields, &cx).is_gt())
                 })
             }
-            _ => order.iter().copied().find(|other| other.number > id.number),
+            _ => order.iter().copied().find(|other| other.key > id.key),
         }
     }
 
@@ -1343,7 +1420,7 @@ impl App {
         let labels = items.iter().flat_map(|item| match item {
             Item::Pr(row) => row.pr.labels.as_slice(),
             Item::Issue(row) => row.issue.labels.as_slice(),
-            Item::Unit(_) | Item::Merged(_) => &[],
+            Item::Unit(_) | Item::Merged(_) | Item::Todo(..) => &[],
         });
         for label in labels {
             match counts.iter_mut().find(|(other, _)| *other == label) {
@@ -1648,15 +1725,16 @@ impl App {
             return Some((talk.number(), talk.url().to_owned()));
         }
         let id = self.target()?;
+        let number = id.key.number()?;
         let url = match self.item(id) {
             Some(Item::Pr(row)) => &row.pr.url,
             Some(Item::Issue(row)) => &row.issue.url,
             _ => {
-                let merged = self.merged.iter().find(|pr| pr.number == id.number);
+                let merged = self.merged.iter().find(|pr| pr.number == number);
                 &merged.filter(|_| id.kind == ItemKind::Pr)?.url
             }
         };
-        Some((id.number, url.clone()))
+        Some((number, url.clone()))
     }
 
     fn open_in_browser(&mut self) {
@@ -1686,24 +1764,36 @@ impl App {
         let (number, assignees, issue) = match item {
             Item::Issue(row) => (row.issue.number, &row.issue.assignees, true),
             Item::Pr(row) => (row.pr.number, &row.pr.assignees, false),
-            Item::Unit(_) | Item::Merged(_) => return,
+            Item::Unit(_) | Item::Merged(_) | Item::Todo(..) => return,
         };
+        if self.viewer.is_empty() {
+            self.toast("Waiting for your GitHub login".into(), Tone::Info);
+            return;
+        }
         if assignees.contains(&self.viewer) {
             self.toast(format!("You are already assigned to #{number}"), Tone::Info);
             return;
         }
-        self.confirm = Some(Confirm { number, issue });
+        self.confirm = Some(Confirm::Assign { number, issue });
     }
 
-    /// Assigns the viewer to the pull request or issue the popup asked about.
-    fn assign(&mut self) {
-        let Some(Confirm { number, .. }) = self.confirm.take() else {
-            return;
-        };
-        if let Some(worker) = &self.worker {
-            worker.assign(number, self.viewer.clone());
+    fn confirmed(&mut self) {
+        match self.confirm.take() {
+            Some(Confirm::Assign { number, .. }) => {
+                if let Some(worker) = &self.worker {
+                    worker.assign(number, self.viewer.clone());
+                }
+                self.toast(format!("Assigning you to #{number}…"), Tone::Info);
+            }
+            Some(Confirm::Issue {
+                id,
+                expected,
+                title,
+                body,
+                ..
+            }) => self.create_issue(id, expected, title, body),
+            None => {}
         }
-        self.toast(format!("Assigning you to #{number}…"), Tone::Info);
     }
 
     /// Takes GitHub's answer to an assignment. The pull request or issue shows its new
@@ -1863,7 +1953,7 @@ impl App {
         {
             let about = {
                 let all = self.parts();
-                let Some(parts) = all.iter().find(|parts| parts.unit.key() == unit.number) else {
+                let Some(parts) = all.iter().find(|parts| parts.unit.key() == unit.key) else {
                     return;
                 };
                 let issues = parts.issues.iter().map(|row| row.issue.number);
@@ -1872,7 +1962,7 @@ impl App {
                     .filter(|_| plugin.acts_on(Kind::Issue))
                     .chain(prs.filter(|_| plugin.acts_on(Kind::Pr)))
                     .collect();
-                let focus = self.focus(parts).map(|id| id.number);
+                let focus = self.focus(parts).and_then(|id| id.key.number());
                 let focus = focus.filter(|focus| numbers.contains(focus));
                 About {
                     focus: focus.or(numbers.first().copied()),
@@ -1880,7 +1970,7 @@ impl App {
                 }
             };
             if about.numbers.is_empty() {
-                let message = format!("{} acts on no open part of #{}", plugin.name, unit.number);
+                let message = format!("{} acts on no open part of {}", plugin.name, unit.key);
                 self.toast(message, Tone::Info);
             } else {
                 self.call_plugin(index, &action, about, None);
@@ -1898,9 +1988,12 @@ impl App {
             self.toast(format!("{} acts on {other} only", plugin.name), Tone::Info);
             return;
         }
+        let Some(number) = id.key.number() else {
+            return;
+        };
         let about = About {
-            focus: plugin.whole_units.then_some(id.number),
-            ..About::from(vec![id.number])
+            focus: plugin.whole_units.then_some(number),
+            ..About::from(vec![number])
         };
         self.call_plugin(index, &action, about, None);
     }
@@ -2153,7 +2246,7 @@ impl App {
         let (number, issue, basis) = match item {
             Item::Issue(row) => (row.issue.number, true, issue_basis(&row.issue)),
             Item::Pr(row) => (row.pr.number, false, basis(&row.pr)),
-            Item::Unit(_) | Item::Merged(_) => return,
+            Item::Unit(_) | Item::Merged(_) | Item::Todo(..) => return,
         };
         let note = self.records.records.get(&number);
         let note = note.map(|record| record.note.clone()).unwrap_or_default();
@@ -2165,23 +2258,38 @@ impl App {
     /// the item closed while the note was being written, the title says so.
     fn editor_context(&self, editor: &Editor) -> (String, Vec<Span<'static>>) {
         let p = &self.palette;
-        let context = if editor.issue {
-            let row = self.issue_row(editor.number);
+        let (number, issue) = match editor.edit {
+            Edit::Note { number, issue, .. } => (number, issue),
+            Edit::Add => return (String::new(), Vec::new()),
+            Edit::TodoNote(id, _) | Edit::Title(id, _) => {
+                let title = self
+                    .records
+                    .todos
+                    .get(&id)
+                    .map_or_else(|| format!("T{id} was removed"), |todo| todo.title.clone());
+                return (title, Vec::new());
+            }
+        };
+        let context = if issue {
+            let row = self.issue_row(number);
             row.map(|row| (row.issue.title.clone(), editor::issue_basis_words(row, p)))
         } else {
-            let row = self.row(editor.number);
+            let row = self.row(number);
             row.map(|row| (row.pr.title.clone(), editor::basis_words(row, p)))
         };
-        context.unwrap_or_else(|| (format!("#{} is no longer open", editor.number), Vec::new()))
+        context.unwrap_or_else(|| (format!("#{} is no longer open", number), Vec::new()))
     }
 
     /// The title and the assignees of what `confirm` asks about.
     fn confirm_context(&self, confirm: &Confirm) -> Option<(String, Vec<String>)> {
-        if confirm.issue {
-            let issue = &self.issue_row(confirm.number)?.issue;
+        let Confirm::Assign { number, issue } = *confirm else {
+            return Some((String::new(), Vec::new()));
+        };
+        if issue {
+            let issue = &self.issue_row(number)?.issue;
             Some((issue.title.clone(), issue.assignees.clone()))
         } else {
-            let pr = &self.row(confirm.number)?.pr;
+            let pr = &self.row(number)?.pr;
             Some((pr.title.clone(), pr.assignees.clone()))
         }
     }
@@ -2190,20 +2298,24 @@ impl App {
         let Some(editor) = self.editor.take() else {
             return;
         };
+        let Edit::Note { number, basis, .. } = editor.edit else {
+            self.save_todo(editor);
+            return;
+        };
         let note = editor.note.text().trim().to_owned();
         let removed = note.is_empty();
         let by = self.who();
         let updated = Records::update(&self.records_path, |records| {
             if removed {
-                records.records.remove(&editor.number);
+                records.records.remove(&number);
             } else {
                 records.records.insert(
-                    editor.number,
+                    number,
                     Record {
                         note,
                         by,
                         at: self.now.unwrap_or_else(Timestamp::now),
-                        basis: editor.basis,
+                        basis,
                     },
                 );
             }
@@ -2212,7 +2324,7 @@ impl App {
             Ok(records) => {
                 self.records = records;
                 let done = if removed { "Removed" } else { "Saved" };
-                self.toast(format!("{done} the note on #{}", editor.number), Tone::Good);
+                self.toast(format!("{done} the note on #{}", number), Tone::Good);
             }
             Err(e) => self.error = Some(format!("{e:#}")),
         }
@@ -2225,7 +2337,7 @@ impl App {
             Action::First => self.move_selection(isize::MIN / 2),
             Action::Last => self.move_selection(isize::MAX / 2),
             Action::ToggleDetail => {
-                self.detail_open = !self.detail_open && self.selected_number().is_some();
+                self.detail_open = !self.detail_open && self.selected().is_some();
             }
             Action::ScrollDetail(by) => {
                 self.detail_scroll = self.detail_scroll.saturating_add_signed(by);
@@ -2247,6 +2359,10 @@ impl App {
             Action::Copy if self.open_file_tab().is_some() => self.copy_path(),
             Action::Copy => self.copy_link(),
             Action::Refresh => self.refresh(),
+            Action::AddTodo => self.editor = Some(Editor::todo(Edit::Add)),
+            Action::ToggleTodo => self.toggle_todo(),
+            Action::TodoIssue => self.draft_issue(),
+            Action::Note | Action::Edit if self.selected_todo().is_some() => self.edit_todo(action),
             Action::Note => self.open_editor(),
             Action::Assign => self.ask_to_assign(),
             Action::Preview => self.open_page(),
@@ -2271,7 +2387,18 @@ impl App {
             Action::Edit => self.open_fields(),
             Action::MakeRule => self.open_rule(),
             Action::Help => self.help_open = !self.help_open,
-            Action::Quit => self.quit = true,
+            Action::Quit => {
+                if let Some(creating) = &mut self.creating {
+                    creating.asked_to_quit = true;
+                    let id = creating.id;
+                    self.toast(
+                        format!("Waiting for GitHub on T{id}. Ctrl+C forces quit. Check GitHub before retrying."),
+                        Tone::Info,
+                    );
+                } else {
+                    self.quit = true;
+                }
+            }
             Action::Back => {
                 if self.help_open {
                     self.help_open = false;
@@ -2290,6 +2417,9 @@ impl App {
 
     /// Takes one key press, click or paste.
     pub fn handle(&mut self, event: &Event) {
+        if self.editing.is_some() {
+            return;
+        }
         self.take(event);
         self.read_what_is_open();
     }
@@ -2325,7 +2455,15 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if ctrl && key.code == KeyCode::Char('c') {
-            self.quit = true;
+            if self
+                .creating
+                .as_ref()
+                .is_some_and(|request| request.asked_to_quit)
+            {
+                self.quit = true;
+                return;
+            }
+            self.act(Action::Quit);
             return;
         }
         if let Some(editor) = &mut self.editor {
@@ -2356,10 +2494,10 @@ impl App {
             }
             return;
         }
-        if let Some(confirm) = &self.confirm {
+        if let Some(confirm) = &mut self.confirm {
             match confirm.key(key) {
                 confirm::Outcome::Continue => {}
-                confirm::Outcome::Yes => self.assign(),
+                confirm::Outcome::Yes => self.confirmed(),
                 confirm::Outcome::No => self.confirm = None,
             }
             return;
@@ -2384,11 +2522,7 @@ impl App {
                     self.searching = false;
                 }
                 KeyCode::Enter => self.searching = self.search_error.is_some(),
-                KeyCode::Backspace => {
-                    if search.pop().is_none() {
-                        self.searching = false;
-                    }
-                }
+                KeyCode::Backspace => self.searching = search.pop().is_some(),
                 KeyCode::Down => self.move_selection(1),
                 KeyCode::Up => self.move_selection(-1),
                 KeyCode::Char('u') if ctrl => search.clear(),
@@ -2410,7 +2544,7 @@ impl App {
     }
 
     fn action_for(&self, code: KeyCode) -> Option<Action> {
-        let detail = self.detail_open && self.selected_number().is_some();
+        let detail = self.detail_open && self.selected().is_some();
         let tab = self.here();
         Self::builtin_action(tab.keys(), code, detail).or_else(|| match code {
             KeyCode::Char(c) => self
@@ -2454,6 +2588,9 @@ impl App {
             KeyCode::Char('o') => Action::Open,
             KeyCode::Char('y') => Action::Copy,
             KeyCode::Char('r') => Action::Refresh,
+            KeyCode::Char('c') if keys.units => Action::AddTodo,
+            KeyCode::Char('x') if keys.units => Action::ToggleTodo,
+            KeyCode::Char('I') if keys.units => Action::TodoIssue,
             KeyCode::Char('n') => Action::Note,
             KeyCode::Char('a') => Action::Assign,
             KeyCode::Char('u') => Action::ToggleRead,
@@ -2518,7 +2655,7 @@ impl App {
                             editor::Outcome::Drop => self.editor = None,
                         }
                     }
-                    Hit::Confirm(confirm::Hit::Yes) => self.assign(),
+                    Hit::Confirm(confirm::Hit::Yes) => self.confirmed(),
                     Hit::Confirm(confirm::Hit::No) => self.confirm = None,
                     Hit::Rule(rule::RuleHit::Cond(place)) => {
                         if let Some(rule) = &mut self.rule {
@@ -2663,7 +2800,7 @@ impl App {
             }
         }
 
-        let detail = self.detail_open && self.selected_number().is_some();
+        let detail = self.detail_open && self.selected().is_some();
         let side = detail && area.width >= SIDE_DETAIL_FROM;
         let over = detail && !side;
         let popup = self.help_open
@@ -2695,6 +2832,7 @@ impl App {
             Ok(_) if issues_only && !self.issues_enabled => {
                 Some("This repository has issues turned off on GitHub.".to_owned())
             }
+            Ok(_) if tab.units && !self.units.is_empty() => None,
             Ok(_) if (tab.prs || tab.units) && self.fetched_at.is_none() => {
                 reading("pull requests")
             }
@@ -2747,10 +2885,19 @@ impl App {
                 .extend(hits.into_iter().map(|(rect, hit)| (rect, Hit::Editor(hit))));
         } else if let Some(confirm) = &self.confirm
             && let Some((title, assignees)) = self.confirm_context(confirm)
+            && let Some(confirm) = &mut self.confirm
         {
             let mut hits = Vec::new();
-            let popup =
-                confirm.render(frame, area, &p, &title, &assignees, &self.viewer, &mut hits);
+            let popup = confirm.render(
+                frame,
+                area,
+                &p,
+                &title,
+                &assignees,
+                &self.viewer,
+                &self.repo,
+                &mut hits,
+            );
             // A click beside the popup says no.
             self.hits.push((area, Hit::Confirm(confirm::Hit::No)));
             self.hits.push((popup, Hit::Nothing));
@@ -3053,9 +3200,38 @@ mod tests {
         assert_eq!(app.here().view.name, "work");
         assert_eq!(
             app.here().selected,
-            Some(Id::unit(72)),
+            Some(Id::unit(Key::GitHub(72))),
             "and does what it does"
         );
+        let _ = std::fs::remove_file(&app.records_path);
+    }
+
+    #[test]
+    fn queued_keys_cannot_hide_the_issue_question_or_abandon_a_draft() {
+        let mut app = fixture_app("draft-keys");
+        let (records, _) = crate::todo::add(
+            &app.records_path,
+            "Call cy".into(),
+            "private".into(),
+            "ann".into(),
+            app.now(),
+        )
+        .unwrap();
+        app.take_event(worker::Event::Records(Ok(records)));
+        app.select(Id::unit(Key::Todo(1)));
+        app.live = true;
+        app.editor_command = Some("true".into());
+        for key in ['I', '?', 'q', 'I'] {
+            app.handle(&Event::Key(KeyEvent::new(
+                KeyCode::Char(key),
+                KeyModifiers::NONE,
+            )));
+        }
+        assert!(!app.quit && !app.help_open);
+        let edit = app.editing.take().unwrap();
+        app.run_external(edit);
+        assert!(matches!(app.confirm, Some(Confirm::Issue { id: 1, .. })));
+        assert!(app.creating.is_none());
         let _ = std::fs::remove_file(&app.records_path);
     }
 

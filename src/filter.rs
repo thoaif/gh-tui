@@ -11,11 +11,11 @@
 //!   "or" within one condition.
 //! - `FIELD:VALUE` compares a field with a value. `>=`, `<=`, `>` or `<` can go in front
 //!   of the value.
-//! - `is:pr`, `is:issue` and `is:unit` ask for a kind of item, and `is:unread` and
-//!   `is:read` whether it changed since you read it. Any other `is:NAME` asks whether the
-//!   yes/no field NAME says yes, as in `is:quiet`.
+//! - `is:pr`, `is:issue` and `is:unit` ask for a kind of item, `is:todo` for an open todo,
+//!   and `is:unread` and `is:read` whether it changed since you read it. Any other
+//!   `is:NAME` asks whether the yes/no field NAME says yes, as in `is:quiet`.
 //! - `has:FIELD` and `no:FIELD` ask whether a field has a value.
-//! - On a unit, `issue.`, `pr.` and `merged.` in front of a field reach its open issues, its
+//! - On a unit, `todo.`, `issue.`, `pr.` and `merged.` reach its todos, its open issues, its
 //!   open pull requests and those merged lately: `pr.draft:no` holds when one of them is no
 //!   draft. `all:pr.draft:no` holds when there is one and none is. `has:pr` and `no:issue`
 //!   ask whether it has such parts.
@@ -128,7 +128,12 @@ impl Key {
             .into_iter()
             .find(|part| part.name().eq_ignore_ascii_case(prefix))?;
         let field = field.map(|field| Key {
-            name: field.to_owned(),
+            // Other parts can have a field of their own called `by`.
+            name: if part == Part::Todo && field.eq_ignore_ascii_case("by") {
+                "author".to_owned()
+            } else {
+                field.to_owned()
+            },
             span: self.span.end - field.len()..self.span.end,
         });
         Some((part, field))
@@ -601,6 +606,7 @@ enum Node {
 #[derive(Clone, Debug)]
 enum Check {
     Kind(Kind),
+    Todo,
     Unread(bool),
     Has(Field),
     Field(Field, Want),
@@ -659,7 +665,7 @@ impl Query {
         let Some(picked) = self.root.picks(item, cx, part) else {
             return Vec::new();
         };
-        let parts = item.parts(part).into_iter().map(Item::number);
+        let parts = item.parts(part).into_iter().filter_map(Item::number);
         parts.filter(|number| picked.contains(number)).collect()
     }
 }
@@ -685,7 +691,7 @@ impl Node {
                 item.parts(part)
                     .into_iter()
                     .filter(|&one| node.matches(one, cx))
-                    .map(Item::number)
+                    .filter_map(Item::number)
                     .collect(),
             ),
             Self::Not(_) | Self::Check(_) | Self::Parts { .. } => None,
@@ -727,8 +733,11 @@ impl Node {
             Self::Any(nodes) => decide(nodes, true),
             Self::Not(node) => node.kind_decides(kind).map(|passes| !passes),
             Self::Check(Check::Kind(wanted)) => Some(*wanted == kind),
+            Self::Check(Check::Has(field) | Check::Field(field, _)) => {
+                (field.only == Some(Kind::Unit) && kind != Kind::Unit).then_some(false)
+            }
+            Self::Check(Check::Todo) | Self::Parts { .. } => (kind != Kind::Unit).then_some(false),
             Self::Check(_) => None,
-            Self::Parts { .. } => (kind != Kind::Unit).then_some(false),
         }
     }
 
@@ -745,7 +754,10 @@ impl Check {
     fn matches(&self, item: Item, cx: &Context) -> bool {
         match self {
             Self::Kind(kind) => item.kind() == *kind,
-            Self::Unread(unread) => is_unread(item, cx) == *unread,
+            Self::Todo => {
+                matches!(item, Item::Unit(unit) if unit.todo().is_some_and(|todo| todo.done.is_none()))
+            }
+            Self::Unread(unread) => item.is_unread(cx.records) == *unread,
             Self::Has(field) => field.value(item, cx).is_some(),
             Self::Field(field, want) => field
                 .value(item, cx)
@@ -761,13 +773,6 @@ impl Check {
                 found(item) || all_parts(item).any(found)
             }
         }
-    }
-}
-
-fn is_unread(item: Item, cx: &Context) -> bool {
-    match item {
-        Item::Unit(_) => all_parts(item).any(|part| cx.records.is_unread(part.number())),
-        _ => cx.records.is_unread(item.number()),
     }
 }
 
@@ -847,6 +852,9 @@ fn node(filter: &Filter, registry: &Registry, within: Option<Part>) -> Result<No
             }
         }
         Filter::Cond(cond) => match cond.test.key().and_then(Key::part) {
+            Some((Part::Todo, None)) if matches!(cond.test, Test::Yes(_)) => {
+                Node::Check(Check::Todo)
+            }
             Some((_, Some(field))) if within.is_some() => {
                 Node::Check(check(&cond.test.with_key(field), registry)?)
             }
@@ -952,7 +960,7 @@ fn is_yes(key: &Key, registry: &Registry) -> Result<Check, Error> {
                 .filter(|field| field.ty == Type::YesNo)
                 .map(|field| field.key.as_str());
             format!(
-                "is: takes pr, issue, unit, read, unread or a yes/no field, and {} is none of \
+                "is: takes pr, issue, unit, todo, read, unread or a yes/no field, and {} is none of \
                  them. The yes/no fields are {}.",
                 key.name,
                 join(yes_no)
@@ -1625,7 +1633,7 @@ mod tests {
             };
             rows.iter()
                 .filter(|&&item| query.matches(item, &cx))
-                .map(|item| item.number())
+                .filter_map(|item| item.number())
                 .collect()
         }
 
@@ -1875,6 +1883,9 @@ mod tests {
             assert_eq!(at, "efort");
             assert!(message.starts_with("efort is not a field."), "{message}");
             assert_eq!(fails("has:issue.nope").0, "nope");
+            assert_eq!(fails("has:todo.nope").0, "nope");
+            assert_eq!(fails("is:issue.todo").0, "todo");
+            assert_eq!(fails("issue.by:@me").0, "by");
             assert_eq!(
                 fails("pr.draft:maybe"),
                 ("maybe", "draft takes yes or no, not maybe.".into())
@@ -1934,7 +1945,7 @@ mod tests {
             assert_eq!(part, "open");
             assert!(
                 message.starts_with(
-                    "is: takes pr, issue, unit, read, unread or a yes/no field, and open is \
+                    "is: takes pr, issue, unit, todo, read, unread or a yes/no field, and open is \
                      none of them. The yes/no fields are draft, "
                 ),
                 "{message}"

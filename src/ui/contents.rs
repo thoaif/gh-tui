@@ -296,7 +296,7 @@ impl App {
     /// The item's number, its status in its colour and, for a pull request, its checks.
     fn status_spans(&self, id: Id, width: usize) -> Vec<Span<'static>> {
         let p = self.palette;
-        let mut spans = vec![Span::styled(format!("#{}  ", id.number), p.overlay1)];
+        let mut spans = vec![Span::styled(format!("{}  ", id.key), p.overlay1)];
         let Some(item) = self.item(id) else {
             spans.push(Span::styled("no longer open", p.overlay1));
             return spans;

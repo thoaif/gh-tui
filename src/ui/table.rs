@@ -267,6 +267,25 @@ pub(super) struct Laid {
     selected: Option<usize>,
 }
 
+fn issue_label(unit: &crate::units::Unit) -> Option<(String, String, bool)> {
+    if let crate::units::Key::Todo(id) = unit.key() {
+        return Some((format!("T{id}"), String::new(), true));
+    }
+    let open = unit.issues.first().map(|&number| (number, true));
+    let closed = unit
+        .closed_issues
+        .first()
+        .map(|issue| (issue.number, false));
+    let more = (unit.issues.len() + unit.closed_issues.len()).saturating_sub(1);
+    let more = if more > 0 {
+        format!(" +{more}")
+    } else {
+        String::new()
+    };
+    open.or(closed)
+        .map(|(number, open)| (format!("#{number}"), more, open))
+}
+
 impl App {
     pub(super) fn status_field(&self) -> &computed::Field {
         let status = self.rules.computed.get("status");
@@ -312,13 +331,36 @@ impl App {
             .iter()
             .filter_map(|column| Some((column, self.fields.get(&column.key)?)))
             .unzip();
+        let issue_width = std::cell::LazyCell::new(|| {
+            self.units
+                .iter()
+                .filter_map(issue_label)
+                .map(|(number, more, _)| number.len() + more.len())
+                .max()
+                .unwrap_or(0)
+        });
+        let cell = |column: &Column, field: &Field, item, size, selected| {
+            if column.draw == Draw::Refs {
+                self.unit_refs(item, *issue_width)
+            } else {
+                self.cell(column, field, item, &cx, size, selected)
+            }
+        };
         let natural: Vec<usize> = columns
             .iter()
             .zip(&fields)
             .map(|(column, field)| match column.width {
                 Width::Fit { most, .. } => items
                     .iter()
-                    .map(|&item| self.natural(column, field, item, &cx, most))
+                    .map(|&item| {
+                        let drawn = spans_width(&cell(column, field, item, most, false));
+                        match &field.ty {
+                            Type::Select(_) => {
+                                longest_option(field, item.kind(), &self.fields).max(drawn)
+                            }
+                            _ => drawn,
+                        }
+                    })
                     .max()
                     .unwrap_or(0),
                 Width::Fixed(_) | Width::Rest(_) => 0,
@@ -342,7 +384,7 @@ impl App {
             .map(|&item| {
                 let bold = selected == Some(Id::of(item));
                 TableRow::new(shown.iter().map(|&(i, size)| {
-                    let spans = self.cell(columns[i], fields[i], item, &cx, size, bold);
+                    let spans = cell(columns[i], fields[i], item, size, bold);
                     let spans = if columns[i].right {
                         let used = spans_width(&spans).min(size);
                         let mut padded = vec![Span::raw(" ".repeat(size - used))];
@@ -365,12 +407,12 @@ impl App {
                     Item::Pr(row) => Hit::Row(row.pr.number),
                     Item::Issue(row) => Hit::Issue(row.issue.number),
                     Item::Unit(unit) => Hit::Unit(unit.unit.key()),
-                    Item::Merged(_) => Hit::Nothing,
+                    Item::Merged(_) | Item::Todo(..) => Hit::Nothing,
                 })
                 .collect(),
             unread: items
                 .iter()
-                .map(|&item| self.is_unread(Id::of(item)))
+                .map(|&item| item.is_unread(&self.records))
                 .collect(),
             selected: items
                 .iter()
@@ -420,21 +462,6 @@ impl App {
                 .thumb_style(Style::new().fg(p.overlay1));
             let track = area.inner(Margin::new(0, 2));
             frame.render_stateful_widget(bar, track, &mut state);
-        }
-    }
-
-    fn natural(
-        &self,
-        column: &Column,
-        field: &Field,
-        item: Item,
-        cx: &Context,
-        most: usize,
-    ) -> usize {
-        let drawn = spans_width(&self.cell(column, field, item, cx, most, false));
-        match &field.ty {
-            Type::Select(_) => longest_option(field, item.kind(), &self.fields).max(drawn),
-            _ => drawn,
         }
     }
 
@@ -531,7 +558,6 @@ impl App {
                     vec![Span::styled(age, p.overlay1)]
                 }
             }
-            (Draw::Refs, _) => self.unit_refs(item),
             (Draw::Strip, Value::Select(id)) => self.pips(field, &id),
             (Draw::Next, Value::People(logins)) => {
                 let mut spans = Vec::new();
@@ -606,37 +632,16 @@ impl App {
         spans
     }
 
-    fn unit_refs(&self, item: Item) -> Vec<Span<'static>> {
+    fn unit_refs(&self, item: Item, room: usize) -> Vec<Span<'static>> {
         let p = self.palette;
         let Item::Unit(unit) = item else {
             return Vec::new();
         };
         let unit = unit.unit;
-        let issue = |unit: &crate::units::Unit| {
-            let open = unit.issues.first().map(|&number| (number, true));
-            let closed = unit
-                .closed_issues
-                .first()
-                .map(|issue| (issue.number, false));
-            let more = (unit.issues.len() + unit.closed_issues.len()).saturating_sub(1);
-            let more = if more > 0 {
-                format!(" +{more}")
-            } else {
-                String::new()
-            };
-            open.or(closed)
-                .map(|(number, open)| (format!("#{number}"), more, open))
-        };
-        let room = self
-            .units
-            .iter()
-            .filter_map(|unit| issue(unit).map(|(number, more, _)| width(&number) + width(&more)))
-            .max()
-            .unwrap_or(0);
         let mut spans = Vec::new();
-        let used = match issue(unit) {
+        let used = match issue_label(unit) {
             Some((number, more, open)) => {
-                let used = width(&number) + width(&more);
+                let used = number.len() + more.len();
                 spans.push(Span::styled(number, if open { p.text } else { p.overlay0 }));
                 spans.push(Span::styled(more, p.overlay1));
                 used
@@ -941,10 +946,10 @@ mod tests {
         let stage = fields.get("stage").unwrap();
         assert_eq!(
             columns[2].width,
-            Width::Fixed(8 + 1 + "Addressed".len()),
+            Width::Fixed(9 + 1 + "Addressed".len()),
             "a pip for each stage, then the longest name"
         );
-        assert_eq!(strip_width(stage), 18);
+        assert_eq!(strip_width(stage), 19);
         let room = |room| keys_of(&shown(&columns, Kind::Unit, room));
         assert_eq!(room(200), ["refs", "title", "stage", "next", "updated"]);
         assert_eq!(

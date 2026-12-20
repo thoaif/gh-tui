@@ -1,8 +1,6 @@
-//! The TUI's background thread. It reads GitHub when asked and at a set interval, makes
-//! the changes to GitHub the user confirmed, and watches the records file for writes from
-//! the command line. Changes and reads take turns, so a read never shows a pull request as
-//! it was before a change that has been made. It keeps the lists each read gives in the
-//! cache, for the next start.
+//! The worker serializes GitHub reads and confirmed writes, and caches the lists
+//! for the next start. The TUI polls the records file independently so a slow
+//! request can't delay local edits.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -13,7 +11,7 @@ use jiff::Timestamp;
 use crate::cache::Cached;
 use crate::github;
 use crate::model::{Issue, IssueRef, Issues, Merged, Pr, Snapshot};
-use crate::records::{self, Records};
+use crate::records::{self, Records, Todo};
 use crate::units::{self, UnitSettings};
 
 /// How often the records file is checked for a change.
@@ -31,6 +29,7 @@ pub enum Event {
     /// The viewer was assigned to a pull request or an issue, which has these assignees
     /// now.
     Assigned(u64, Result<Vec<String>, String>),
+    Created(u64, Box<Result<(Records, Issue), String>>),
 }
 
 enum Request {
@@ -40,11 +39,14 @@ enum Request {
     Units,
     /// Assign this login to this pull request or issue.
     Assign(u64, String),
+    CreateIssue(u64, Todo, String, String),
 }
 
 pub struct Worker {
     requests: Sender<Request>,
     events: Receiver<Event>,
+    records: RecordsWatch,
+    next_check: Instant,
 }
 
 impl Worker {
@@ -61,13 +63,13 @@ impl Worker {
     ) -> Self {
         let (requests, wanted) = mpsc::channel();
         let (send, events) = mpsc::channel();
+        let records = RecordsWatch::new(records_path.clone());
         std::thread::spawn(move || {
             let emit = |event| {
                 let sent = send.send(event).is_ok();
                 wake();
                 sent
             };
-            let mut records_watch = RecordsWatch::new(records_path);
             let mut fetched: Option<Instant> = None;
             let mut read_prs = true;
             let mut issues_wanted = false;
@@ -137,7 +139,7 @@ impl Worker {
                 }
                 if read_units {
                     emit(Event::Fetching);
-                    let read = read_merged(&repo, &units, &records_watch.path, &prs, &issues);
+                    let read = read_merged(&repo, &units, &records_path, &prs, &issues);
                     if let (Ok(read), Some(cache)) = (&read, &mut cache) {
                         cache.merged = Some(read.clone());
                         changed = true;
@@ -149,11 +151,6 @@ impl Worker {
                 // Lists that cannot be kept cost the next start only its head start.
                 if changed && let Some(cache) = &cache {
                     let _ = cache.write();
-                }
-                if let Some(records) = records_watch.changed()
-                    && !emit(Event::Records(records))
-                {
-                    return;
                 }
                 let first = match wanted.recv_timeout(RECORDS_CHECK) {
                     Ok(request) => Some(request),
@@ -169,7 +166,7 @@ impl Worker {
                     match request {
                         Request::Refresh => read_prs = true,
                         Request::Issues => {
-                            read_issues |= !issues_wanted;
+                            read_issues = true;
                             issues_wanted = true;
                         }
                         Request::Units => {
@@ -177,11 +174,30 @@ impl Worker {
                             units_wanted = true;
                         }
                         Request::Assign(number, login) => assigns.push((number, login)),
+                        Request::CreateIssue(id, expected, title, body) => {
+                            let created = crate::todo::create_issue(
+                                &records_path,
+                                &repo,
+                                id,
+                                &expected,
+                                &title,
+                                &body,
+                            )
+                            .map_err(|error| format!("{error:#}"));
+                            if !emit(Event::Created(id, Box::new(created))) {
+                                return;
+                            }
+                        }
                     }
                 }
             }
         });
-        Self { requests, events }
+        Self {
+            requests,
+            events,
+            records,
+            next_check: Instant::now(),
+        }
     }
 
     /// Asks for a read of GitHub now.
@@ -204,9 +220,21 @@ impl Worker {
         let _ = self.requests.send(Request::Assign(number, login));
     }
 
+    pub fn create_issue(&self, id: u64, expected: Todo, title: String, body: String) -> bool {
+        self.requests
+            .send(Request::CreateIssue(id, expected, title, body))
+            .is_ok()
+    }
+
     /// The events that have arrived since the last call.
-    pub fn events(&self) -> impl Iterator<Item = Event> + '_ {
-        self.events.try_iter()
+    pub fn events(&mut self) -> impl Iterator<Item = Event> + '_ {
+        let local = if Instant::now() >= self.next_check {
+            self.next_check = Instant::now() + RECORDS_CHECK;
+            self.records.changed().map(Event::Records)
+        } else {
+            None
+        };
+        local.into_iter().chain(self.events.try_iter())
     }
 }
 
@@ -239,8 +267,8 @@ struct RecordsWatch {
 
 impl RecordsWatch {
     fn new(path: PathBuf) -> Self {
-        let seen = records::modified(&path);
-        Self { path, seen }
+        // Include writes between App::new and the first frame.
+        Self { path, seen: None }
     }
 
     fn changed(&mut self) -> Option<Result<Records, String>> {
@@ -289,6 +317,8 @@ mod tests {
         let records = watch.changed().expect("the file was written").unwrap();
         assert_eq!(records.field(114, "addressed").unwrap().v, "partly");
         assert!(watch.changed().is_none(), "once for each write");
+        let mut started = RecordsWatch::new(path);
+        assert!(started.changed().is_some(), "catch writes during startup");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

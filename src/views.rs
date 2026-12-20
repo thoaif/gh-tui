@@ -118,7 +118,7 @@ impl Sort {
             None => Ordering::Equal,
         };
         by_value
-            .then(a.number().cmp(&b.number()))
+            .then(a.key().cmp(&b.key()))
             .then((a.kind() == Kind::Issue).cmp(&(b.kind() == Kind::Issue)))
     }
 }
@@ -598,7 +598,7 @@ mod tests {
             .chain(issues.iter().map(Item::Issue));
         items
             .filter(|&item| query.matches(item, &cx))
-            .map(Item::number)
+            .map(|item| item.number().unwrap())
             .collect()
     }
 
@@ -1043,7 +1043,10 @@ mod tests {
             let mut items: Vec<Item> = rows.iter().map(Item::Pr).collect();
             items.extend(issues.iter().take(3).map(Item::Issue));
             items.sort_by(|&a, &b| sort.compare(a, b, &registry, &cx));
-            items.into_iter().map(Item::number).collect()
+            items
+                .into_iter()
+                .map(|item| item.number().unwrap())
+                .collect()
         };
         let by_number = sorted("number");
         assert!(by_number.is_sorted(), "{by_number:?}");

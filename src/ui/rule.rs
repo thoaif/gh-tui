@@ -69,7 +69,7 @@ impl App {
         let Some(item) = self.target().and_then(|id| self.item(id)) else {
             return;
         };
-        let number = item.number();
+        let Some(number) = item.number() else { return };
         let cx = self.context(&self.records);
         let hand = self.rules.computed.fields().iter().find_map(|field| {
             let kept = field.by_hand(item, &cx)?;
@@ -125,6 +125,9 @@ impl App {
         let mut by_hand = Vec::new();
         let mut others = Vec::new();
         for other in items {
+            let Some(number) = other.number() else {
+                continue;
+            };
             let first = field.rule(other, &cx).map(|(place, _)| place - 1);
             let said = field.rules_say(other, &cx);
             let gives = query.matches(other, &cx) && first.is_none_or(|first| first >= at);
@@ -135,8 +138,8 @@ impl App {
                 .hand(other, &cx)
                 .filter(|h| h.state == HandState::Live);
             match hand.and_then(|hand| hand.kept.v.as_str()) {
-                Some(set) => by_hand.push((other.number(), set.to_owned())),
-                None => others.push((other.number(), said.unwrap_or_default().to_owned())),
+                Some(set) => by_hand.push((number, set.to_owned())),
+                None => others.push((number, said.unwrap_or_default().to_owned())),
             }
         }
         Ok(Effect {

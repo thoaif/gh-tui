@@ -7,8 +7,7 @@
 # unless the repository's include_drafts is true, and -base:"NAME" for each branch in its
 # skip_bases. A view of units keeps its drafts: a unit with only a draft has started.
 
-# Each issue with the open pull requests that close it, on one line, and each pull request
-# that closes no issue.
+# Each todo, issue with its open pull requests, or pull request that closes no issue.
 [view.work]
 filter = "is:unit"
 columns = ["refs", "plugin.*", "title", "stage", "next", "updated"]
@@ -133,6 +132,7 @@ rules = [
 [field.stage]
 on = "unit"
 options = [
+  { id = "todo",      name = "Todo",      color = "overlay2" },
   { id = "new",       name = "New",       color = "overlay2" },
   { id = "assigned",  name = "Assigned",  color = "blue" },
   { id = "started",   name = "Started",   color = "blue" },
@@ -152,6 +152,8 @@ rules = [
   { when = "has:merged",                                            then = "started" },
   { when = "issue.started:yes",                                     then = "started" },
   { when = "has:issue.assignees",                                   then = "assigned" },
+  { when = "is:todo",                                               then = "todo" },
+  { when = "has:todo no:issue no:pr no:merged",                     then = "done" },
   { when = "is:unit",                                               then = "new" },
 ]
 
@@ -167,6 +169,7 @@ rules = [
   { when = "stage:reviewed",                            then = "pr.author" },
   { when = "stage:addressed",                           then = "pr.changes_by" },
   { when = "stage:approved",                            then = "pr.author" },
+  { when = "stage:todo",                                then = "todo.by" },
 ]
 
 # Fields you set with `e` in the TUI or with `gh-tui set`. A [field.KEY] of your own with the

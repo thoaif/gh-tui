@@ -12,10 +12,10 @@ use jiff::Timestamp;
 use crate::computed;
 use crate::model::{Checks, Decision, MergedPr, ReviewState};
 use crate::plugins::{Plugin, Shown};
-use crate::records::{self, Records, Seen, Standing};
+use crate::records::{self, Records, Seen, Standing, Todo};
 use crate::rules::{ChangesAsked, IssueRow, Row};
 use crate::stored::{self, StoredField};
-use crate::units::Parts;
+use crate::units::{Key, Parts};
 
 const PLUGIN: &str = "plugin.";
 
@@ -38,19 +38,21 @@ pub enum Kind {
     Unit,
 }
 
-/// The parts of a unit that `issue.`, `pr.` and `merged.` reach in a filter.
+/// The parts of a unit that `todo.`, `issue.`, `pr.` and `merged.` reach in a filter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
+    Todo,
     Issue,
     Pr,
     Merged,
 }
 
 impl Part {
-    pub const ALL: [Self; 3] = [Self::Issue, Self::Pr, Self::Merged];
+    pub const ALL: [Self; 4] = [Self::Todo, Self::Issue, Self::Pr, Self::Merged];
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Todo => "todo",
             Self::Issue => "issue",
             Self::Pr => "pr",
             Self::Merged => "merged",
@@ -64,6 +66,7 @@ pub enum Item<'a> {
     Issue(&'a IssueRow),
     Unit(&'a Parts<'a>),
     Merged(&'a MergedPr),
+    Todo(u64, &'a Todo),
 }
 
 impl<'a> Item<'a> {
@@ -71,19 +74,36 @@ impl<'a> Item<'a> {
         match self {
             Self::Pr(_) | Self::Merged(_) => Kind::Pr,
             Self::Issue(_) => Kind::Issue,
-            Self::Unit(_) => Kind::Unit,
+            Self::Unit(_) | Self::Todo(..) => Kind::Unit,
         }
     }
 
-    /// GitHub numbers pull requests and issues from one sequence, so the number names the
-    /// item. A unit's is its key, the number of one of its parts.
-    pub fn number(self) -> u64 {
+    pub fn key(self) -> Key {
         match self {
-            Self::Pr(row) => row.pr.number,
-            Self::Issue(row) => row.issue.number,
+            Self::Pr(row) => Key::GitHub(row.pr.number),
+            Self::Issue(row) => Key::GitHub(row.issue.number),
             Self::Unit(unit) => unit.unit.key(),
-            Self::Merged(pr) => pr.number,
+            Self::Merged(pr) => Key::GitHub(pr.number),
+            Self::Todo(id, _) => Key::Todo(id),
         }
+    }
+
+    pub(crate) fn is_unread(self, records: &Records) -> bool {
+        match self {
+            Self::Unit(parts) => parts
+                .unit
+                .issues
+                .iter()
+                .chain(&parts.unit.prs)
+                .any(|&number| records.is_unread(number)),
+            _ => self
+                .number()
+                .is_some_and(|number| records.is_unread(number)),
+        }
+    }
+
+    pub fn number(self) -> Option<u64> {
+        self.key().number()
     }
 
     pub fn pr(self) -> Option<&'a Row> {
@@ -105,6 +125,11 @@ impl<'a> Item<'a> {
             return Vec::new();
         };
         match part {
+            Part::Todo => unit
+                .todos
+                .iter()
+                .map(|&(id, todo)| Self::Todo(id, todo))
+                .collect(),
             Part::Issue => unit.issues.iter().map(|row| Self::Issue(row)).collect(),
             Part::Pr => unit.prs.iter().map(|row| Self::Pr(row)).collect(),
             Part::Merged => unit.merged.iter().map(|pr| Self::Merged(pr)).collect(),
@@ -112,12 +137,12 @@ impl<'a> Item<'a> {
     }
 
     /// The basis of an open pull request or issue as it is now, which a value kept on it was
-    /// set against. `None` for a unit or a merged pull request.
+    /// set against. `None` for a unit, a todo or a merged pull request.
     pub fn basis(self) -> Option<String> {
         match self {
             Self::Pr(row) => Some(records::basis(&row.pr)),
             Self::Issue(row) => Some(records::issue_basis(&row.issue)),
-            Self::Unit(_) | Self::Merged(_) => None,
+            Self::Unit(_) | Self::Merged(_) | Self::Todo(..) => None,
         }
     }
 }
@@ -257,7 +282,7 @@ impl Field {
                     return None;
                 }
                 let (_, shown) = cx.marks.iter().find(|(name, _)| name == plugin)?;
-                stored::value(&self.ty, shown.get(&item.number())?.fields.get(key)?)
+                stored::value(&self.ty, shown.get(&item.number()?)?.fields.get(key)?)
             }
             Source::Mark { .. } => Some(Value::Text(self.shown(item, cx)?.1.mark?.to_string())),
             Source::Stored => self.stored(item, cx),
@@ -296,7 +321,7 @@ impl Field {
             let number = match item {
                 Item::Pr(row) => row.pr.number,
                 Item::Issue(row) => row.issue.number,
-                Item::Merged(_) | Item::Unit(_) => return None,
+                Item::Merged(_) | Item::Unit(_) | Item::Todo(..) => return None,
             };
             return Some((number, shown.get(&number)?));
         };
@@ -532,7 +557,7 @@ fn field(
 fn builtin() -> Vec<Field> {
     vec![
         field("number", "#", Type::Number, None, |item, _| {
-            i64::try_from(item.number()).ok().map(Value::Number)
+            i64::try_from(item.number()?).ok().map(Value::Number)
         }),
         field("kind", "Kind", Type::Select(kinds()), None, |item, _| {
             Some(Value::Select(kind_id(item.kind()).to_owned()))
@@ -543,6 +568,7 @@ fn builtin() -> Vec<Field> {
                 Item::Issue(row) => row.issue.title.clone(),
                 Item::Unit(unit) => unit.title().to_owned(),
                 Item::Merged(pr) => pr.title.clone(),
+                Item::Todo(_, todo) => todo.title.clone(),
             }))
         }),
         field("notes", "Notes", Type::Select(notes()), None, |item, cx| {
@@ -554,16 +580,21 @@ fn builtin() -> Vec<Field> {
             Some(Value::Select(word.to_owned()))
         }),
         field("note", "Note", Type::Text, None, |item, cx| {
-            Some(Value::Text(standing(item, cx)?.record().note.clone()))
+            let note = match item {
+                Item::Todo(_, todo) => &todo.note,
+                _ => &standing(item, cx)?.record().note,
+            };
+            Some(Value::Text(note.clone()))
         }),
-        field("author", "Author", Type::People, None, |item, _| {
+        field("author", "Author", Type::People, None, |item, cx| {
             let author = match item {
                 Item::Pr(row) => &row.pr.author,
                 Item::Issue(row) => &row.issue.author,
                 Item::Merged(pr) => &pr.author,
+                Item::Todo(_, todo) => todo.author(cx.viewer),
                 Item::Unit(_) => return None,
             };
-            Some(Value::People(vec![author.clone()]))
+            Some(Value::People(vec![author.to_owned()]))
         }),
         field("base", "Target", Type::Text, Some(Kind::Pr), |item, _| {
             let base = match item {
@@ -605,18 +636,18 @@ fn builtin() -> Vec<Field> {
             Some(Value::People(match item {
                 Item::Pr(row) => row.pr.assignees.clone(),
                 Item::Issue(row) => row.issue.assignees.clone(),
-                Item::Unit(_) | Item::Merged(_) => return None,
+                Item::Unit(_) | Item::Merged(_) | Item::Todo(..) => return None,
             }))
         })
         .also_named(&["assignee"]),
-        field("involves", "Involves", Type::People, None, |item, _| {
-            Some(Value::People(involved(item)))
+        field("involves", "Involves", Type::People, None, |item, cx| {
+            Some(Value::People(involved(item, cx.viewer)))
         }),
         field("labels", "Labels", Type::Tags, None, |item, _| {
             Some(Value::Tags(match item {
                 Item::Pr(row) => row.pr.labels.clone(),
                 Item::Issue(row) => row.issue.labels.clone(),
-                Item::Unit(_) | Item::Merged(_) => return None,
+                Item::Unit(_) | Item::Merged(_) | Item::Todo(..) => return None,
             }))
         })
         .also_named(&["label"]),
@@ -637,6 +668,7 @@ fn builtin() -> Vec<Field> {
                 Item::Issue(row) => row.issue.updated_at,
                 Item::Unit(unit) => unit.updated()?,
                 Item::Merged(pr) => pr.merged_at,
+                Item::Todo(_, todo) => todo.done.unwrap_or(todo.at),
             }))
         }),
         field("was", "Was", Type::Select(Vec::new()), None, |item, cx| {
@@ -776,7 +808,10 @@ fn roles(unit: &Parts, viewer: &str) -> Vec<String> {
         .iter()
         .any(|row| row.issue.assignees.iter().any(me))
         || unit.prs.iter().any(|row| me(&row.pr.author))
-        || unit.merged.iter().any(|pr| me(&pr.author));
+        || unit.merged.iter().any(|pr| me(&pr.author))
+        || unit
+            .todo()
+            .is_some_and(|todo| todo.author(viewer).eq_ignore_ascii_case(viewer));
     let reviewer = unit.prs.iter().any(|row| {
         row.pr.requested.iter().any(me) || row.standing.iter().any(|(login, _)| me(login))
     });
@@ -826,16 +861,16 @@ fn standing<'c>(item: Item, cx: &Context<'c>) -> Option<Standing<'c>> {
     match item {
         Item::Pr(row) => cx.records.standing(&row.pr),
         Item::Issue(row) => cx.records.issue_standing(&row.issue),
-        Item::Unit(_) | Item::Merged(_) => None,
+        Item::Unit(_) | Item::Merged(_) | Item::Todo(..) => None,
     }
 }
 
 /// The number an item's own records are kept under.
 fn own(item: Item) -> Option<u64> {
-    (item.kind() != Kind::Unit).then(|| item.number())
+    item.number().filter(|_| item.kind() != Kind::Unit)
 }
 
-fn involved(item: Item) -> Vec<String> {
+fn involved(item: Item, viewer: &str) -> Vec<String> {
     let logins: Vec<&String> = match item {
         Item::Pr(row) => std::iter::once(&row.pr.author)
             .chain(&row.pr.requested)
@@ -847,6 +882,7 @@ fn involved(item: Item) -> Vec<String> {
             .chain(row.issue.comments.iter().map(|comment| &comment.author))
             .collect(),
         Item::Merged(pr) => vec![&pr.author],
+        Item::Todo(_, todo) => return vec![todo.author(viewer).into()],
         Item::Unit(_) => Vec::new(),
     };
     let mut people: Vec<String> = Vec::new();
@@ -1398,13 +1434,13 @@ mod tests {
                 seen: BTreeMap::new(),
             };
             let mut records = Records::default();
-            records.set_field(item.number(), "area", Some(value));
+            records.set_field(item.number().unwrap(), "area", Some(value));
             let marks = BTreeMap::new();
             let cx = Context {
                 now,
                 ..context(&records, &marks)
             };
-            let case = format!("until {until} on #{} at {now}", item.number());
+            let case = format!("until {until} on {} at {now}", item.key());
             assert_eq!(area.value(item, &cx).is_some(), reads, "{case}");
         }
     }

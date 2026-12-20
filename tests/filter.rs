@@ -170,7 +170,10 @@ fn listed_by(
     if let Some(sort) = sort {
         items.sort_by(|&a, &b| sort.compare(a, b, &registry, &cx));
     }
-    items.into_iter().map(Item::number).collect()
+    items
+        .into_iter()
+        .map(|item| item.number().unwrap())
+        .collect()
 }
 
 fn view(name: &str) -> views::View {
@@ -198,11 +201,13 @@ fn listed_units(query: &str, records: &Records, snapshot: &Snapshot) -> Vec<u64>
         records,
         marks: Vec::new(),
     };
-    let parts = units::parts(&grouped, &prs, &issues, &[]);
+    let parts = units::parts(&grouped, &prs, &issues, &[], &records.todos);
     let passing = parts
         .iter()
         .filter(|unit| query.matches(Item::Unit(unit), &cx));
-    passing.map(|unit| unit.unit.key()).collect()
+    passing
+        .map(|unit| unit.unit.key().number().unwrap())
+        .collect()
 }
 
 fn targets() -> Vec<String> {

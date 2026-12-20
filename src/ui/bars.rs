@@ -536,21 +536,20 @@ impl App {
             }
             return;
         }
-        let detail = self.detail_open && self.selected_number().is_some();
+        let detail = self.detail_open && self.selected().is_some();
         let tab = self.here();
         let selected = tab.selected.map(|id| id.kind);
         // What `u` would make the selected item.
-        let unread = self
-            .selected_number()
-            .is_some_and(|number| self.records.is_unread(number));
+        let unread = self.selected().is_some_and(|id| self.is_unread(id));
         let mark = if unread { "read" } else { "unread" };
         // A plugin's keys are named after the plugin. They come after the note's key,
         // as actions on the selected item that someone installed to use.
+        let todo = self.selected_todo();
         let plugin_keys: Vec<(String, String, Action)> = self
             .plugin_keys
             .iter()
             .enumerate()
-            .filter(|(_, (index, _))| self.plugin_works_in(*index, tab))
+            .filter(|(_, (index, _))| todo.is_none() && self.plugin_works_in(*index, tab))
             .map(|(i, (index, key))| {
                 let name = self.plugins[*index].plugin.name.clone();
                 (key.key.to_string(), name, Action::Plugin(i))
@@ -601,9 +600,9 @@ impl App {
                 ],
                 Vec::new(),
             )
-        } else if self.confirm.is_some() {
+        } else if let Some(confirm) = &self.confirm {
             (
-                vec![("y/enter", "assign", None), ("n/esc", "cancel", None)],
+                vec![("y/enter", confirm.verb(), None), ("n/esc", "cancel", None)],
                 Vec::new(),
             )
         } else if self.help_open {
@@ -621,22 +620,39 @@ impl App {
                 if detail { "close" } else { "details" },
                 Some(Action::ToggleDetail),
             );
-            let mut hints: Vec<Hint> = vec![
-                ("j/k", "move", None),
-                enter,
-                ("p", "page", Some(Action::Preview)),
-                ("n", "note", Some(Action::Note)),
-                ("e", "edit", Some(Action::Edit)),
-                ("a", "assign", Some(Action::Assign)),
-                ("u", mark, Some(Action::ToggleRead)),
-            ];
+            let mut hints: Vec<Hint> = vec![("j/k", "move", None), enter];
             if tab.units {
-                hints.push(("[ ]", "part", Some(Action::Focus(1))));
+                hints.push(("c", "todo", Some(Action::AddTodo)));
             }
-            hints.push(("/", "search", Some(Action::Search)));
+            if let Some((_, todo)) = todo {
+                hints.extend([
+                    (
+                        "x",
+                        if todo.done.is_some() { "undo" } else { "done" },
+                        Some(Action::ToggleTodo),
+                    ),
+                    ("n", "note", Some(Action::Note)),
+                    ("e", "title", Some(Action::Edit)),
+                ]);
+                if todo.done.is_none() {
+                    hints.push(("I", "issue", Some(Action::TodoIssue)));
+                }
+            } else {
+                hints.extend([
+                    ("p", "page", Some(Action::Preview)),
+                    ("n", "note", Some(Action::Note)),
+                    ("e", "edit", Some(Action::Edit)),
+                    ("a", "assign", Some(Action::Assign)),
+                    ("u", mark, Some(Action::ToggleRead)),
+                ]);
+                if tab.units {
+                    hints.push(("[ ]", "part", Some(Action::Focus(1))));
+                }
+            }
             if !tab.tiles.is_empty() {
                 hints.push((tile_keys.as_str(), tile_field.as_str(), None));
             }
+            hints.push(("/", "search", Some(Action::Search)));
             if tab.prs {
                 hints.push(("t", "target", Some(Action::Target)));
             }
@@ -651,11 +667,13 @@ impl App {
             if tab.issues && (selected == Some(Kind::Issue) || !tab.prs) {
                 hints.push(("f", "fix", Some(Action::GoToFix)));
             }
-            hints.extend([
-                ("o", "open", Some(Action::Open)),
-                ("y", "copy link", Some(Action::Copy)),
-                ("r", "reload", Some(Action::Refresh)),
-            ]);
+            if todo.is_none() {
+                hints.extend([
+                    ("o", "open", Some(Action::Open)),
+                    ("y", "copy link", Some(Action::Copy)),
+                ]);
+            }
+            hints.push(("r", "reload", Some(Action::Refresh)));
             let after_note = hints
                 .iter()
                 .position(|h| h.0 == "n")
@@ -836,6 +854,10 @@ impl App {
         keys.push(("/".into(), "Search, or a filter: label:bug".into()));
         if tab.units {
             keys.push(("[ ]".into(), "Focus the previous or next part".into()));
+            keys.push(("c".into(), "Add a local todo".into()));
+            keys.push(("x".into(), "Finish or reopen a todo".into()));
+            keys.push(("n e".into(), "Edit a todo’s note or title".into()));
+            keys.push(("I".into(), "Turn a todo into a GitHub issue".into()));
         }
         keys.push(("p".into(), format!("The page of {one}")));
         for (k, h) in [

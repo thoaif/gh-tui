@@ -249,11 +249,11 @@ impl App {
     pub(super) fn talk_of(&mut self, id: Id) -> Option<Preview> {
         let subject = match id.kind {
             ItemKind::Issue => Subject::Issue {
-                row: Box::new(self.issue_row(id.number)?.clone()),
+                row: Box::new(self.issue_row(id.key.number()?)?.clone()),
                 thread: None,
             },
             ItemKind::Pr => Subject::Pull {
-                row: Box::new(self.row(id.number)?.clone()),
+                row: Box::new(self.row(id.key.number()?)?.clone()),
                 conversation: None,
             },
             ItemKind::Unit => return None,

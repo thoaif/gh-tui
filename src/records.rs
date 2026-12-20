@@ -1,4 +1,4 @@
-//! Notes on pull requests and issues, each with the basis it was written on; the values of
+//! Local todos, notes on pull requests and issues with their basis, the values of
 //! fields of your own, kept the same way; and the inbox: the values gh-tui last saw on each
 //! open one of the fields that make it unread, and whether you have read it since. Records
 //! are kept in one JSON file per repository, which the TUI and the commands all write.
@@ -6,7 +6,8 @@
 //! docs/adr/0003-unread-is-a-status-change.md says how the inbox decides what is unread.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::ErrorKind;
+use std::fs::File;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -33,8 +34,31 @@ pub struct Record {
     pub basis: String,
 }
 
+/// A local todo stays in the file after it becomes an issue, as the start of its unit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Todo {
+    pub title: String,
+    pub note: String,
+    pub by: String,
+    pub at: Timestamp,
+    pub done: Option<Timestamp>,
+    pub issue: Option<u64>,
+}
+
+impl Todo {
+    /// The local login can still be unknown when a todo is added offline.
+    pub(crate) fn author<'a>(&'a self, viewer: &'a str) -> &'a str {
+        if self.by == "@me" { viewer } else { &self.by }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Records {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub todos: BTreeMap<u64, Todo>,
+    /// Zero before the first todo. Never reset, even after the last todo is removed.
+    #[serde(default)]
+    pub next_todo: u64,
     #[serde(default)]
     pub records: BTreeMap<u64, Record>,
     /// What each plugin keeps about pull requests and issues: by plugin name, then number,
@@ -370,22 +394,53 @@ impl Records {
     /// the TUI and one from the command line do not undo each other. A change that changes
     /// nothing leaves the file as it is.
     pub fn update(path: &Path, change: impl FnOnce(&mut Self)) -> Result<Self> {
+        Self::try_update(path, |records| {
+            change(records);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn try_update(
+        path: &Path,
+        change: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Self> {
+        let lock = lock_file(&path.with_extension("json.lock"))?;
+        lock.lock()
+            .with_context(|| format!("could not lock {}", path.display()))?;
         let mut records = Self::load(path)?;
         let before = records.clone();
-        change(&mut records);
+        change(&mut records)?;
         if records == before {
             return Ok(records);
         }
-        let dir = path.parent().context("the records path has no folder")?;
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("could not create {}", dir.display()))?;
         let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         let text = serde_json::to_string_pretty(&records)? + "\n";
-        std::fs::write(&temp, text)
-            .and_then(|()| std::fs::rename(&temp, path))
-            .with_context(|| format!("could not write {}", path.display()))?;
+        let mut options = File::options();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options
+            .open(&temp)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .and_then(|()| std::fs::rename(&temp, path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        written.with_context(|| format!("could not write {}", path.display()))?;
         Ok(records)
     }
+}
+
+pub(crate) fn lock_file(path: &Path) -> Result<File> {
+    let dir = path.parent().context("the records path has no folder")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("could not open {}", path.display()))
 }
 
 /// When the file was last written, or `None` when it does not exist.

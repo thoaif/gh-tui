@@ -11,8 +11,8 @@ its details and in tabs with the notes kept for it.
 It is a [ratatui](https://ratatui.rs) app in [Catppuccin](https://catppuccin.com) colors:
 Mocha in the dark theme, Latte in the light one.
 
-> **Status: early.** It reads GitHub. The one change it makes there is to assign you to a
-> pull request or an issue, and it asks first.
+> **Early release.** gh-tui can assign you to a pull request or issue and open an issue
+> from a todo. The TUI asks first. `gh-tui todo issue` creates the issue immediately.
 
 ![The list of pull requests, with the status tiles above it and the details of #103 beside it](docs/screenshots/list.png)
 
@@ -71,9 +71,9 @@ item a tab is named after in a popup.
 
 ## What it shows
 
-Each tab is a [view](#views). gh-tui opens on the first: **Work**, each issue with the pull
+Each tab is a [view](#views). gh-tui opens on the first: **Work**, with local [todos](#todos), each issue with the pull
 requests that close it on one line, and each pull request that closes no issue. Its stage
-in the workflow is drawn as a strip, `▮▮▮▮▮▯▯▯ Reviewed`, and Next says whose move it is,
+in the workflow is drawn as a strip, `▮▮▮▮▮▮▯▯▯ Reviewed`, and Next says whose move it is,
 you as `you`. Above the table, a strip splits the units by stage, and the tiles count each
 stage and filter the table. On a narrow terminal the tiles fold into one line, and the table
 drops Updated, then Next. **My move** is the units whose next move is yours, and
@@ -412,6 +412,56 @@ unread), and `was` the values as you last read them. `kind` says
 whether the number is a pull request or an issue, since each read of GitHub reads one kind.
 A pull request or an issue that closes leaves the map.
 
+## Todos
+
+Press `c` in Work to add a private todo. Type a title on the first line. Press `Enter` to
+add a note, or `Ctrl+S` to save right away. `Esc` cancels. Your todo appears in Work and
+My move, with Next set to `you`. It never appears in the Inbox. In views of units, the built-in keys take precedence
+over plugin shortcuts.
+
+- `Enter` shows the note, who added the todo and when. Use `n` to edit the note and `e` to
+  change the title.
+- `x` marks it Done. Press `x` again to reopen it. After [`keep_done`](#config) it leaves
+  Work. You can still find it with `todo list --all` and reopen it with `todo done T3 --undo`.
+- `I` opens a draft in `$VISUAL` or `$EDITOR`. The first line is the issue title and the
+  rest is the body, starting with your note. **Remove anything private before sharing.**
+  Save and quit the editor, check the repository and text, then press `y` or `Enter` to
+  create the issue on GitHub. `n` or `Esc` cancels. The original note stays local as the
+  issue’s note. The details show where the issue came from, for example `from T3`.
+
+Scripts can use the same todos. Only `todo issue` contacts GitHub. It sends the saved title
+and note as written, without an editor or confirmation, and prints the issue number.
+
+```sh
+gh-tui todo add "Ask cy which gimbal limits are safe" --note "Before #93 merges." --by ann
+gh-tui todo list                 # open todos
+gh-tui todo list --all --json    # include done and linked todos
+gh-tui todo edit T3 --title "Check the gimbal limits" --note "Ask cy"
+gh-tui todo done T3
+gh-tui todo done T3 --undo
+gh-tui todo issue T3
+gh-tui todo link T4 95           # an issue you opened another way
+gh-tui todo link T4 --remove
+gh-tui todo remove T4
+```
+
+`add` prints the new id. Without `--by`, it uses the login available from gh’s local
+configuration. If the login is unknown, `@me` keeps the todo in My move even after you sign in.
+An open TUI checks for edits every two seconds. When a new link points to an issue
+missing from its list, the TUI refreshes its open issues.
+`list --json` returns an array with `id`, `title`, `note`, `by`, `at`, `done` and `issue`.
+
+Linking copies the todo’s note after any existing issue note. Use an issue number from
+this repository. The command works offline, so it cannot check the number on GitHub.
+Once linked, the todo follows the issue and its pull requests. Removing the link or
+the todo leaves the issue and its note alone. If GitHub’s reply was lost, check for the
+issue and link it before trying to create it again.
+
+Todos live under `todos` in `~/.local/share/gh-tui/OWNER/NAME.json`. Each repository has
+its own `next_todo` counter. T3 is separate from #3, and removing it never frees its id.
+Upgrade every copy of gh-tui that writes these records before adding todos. Older versions
+drop fields they don’t recognize when they save.
+
 ## Units of work
 
 An issue and the open pull requests that will close it are one unit of work, and Work, My
@@ -419,9 +469,10 @@ move and Reviewing list units, one line each:
 
 ```
   Issue ← PR  Title                                Stage               Next
-  #81         Star tracker loses lock near the moon ▮▮▯▯▯▯▯▯ Assigned   you
-  #93  ←#114  Gimbal overshoots on cold starts      ▮▮▮▮▮▯▯▯ Reviewed   cy
-        #101  Parse launch windows from the sch…    ▮▮▮▮▯▯▯▯ PR open    you
+  T3          Ask cy which gimbal limits are safe    ▮▯▯▯▯▯▯▯▯ Todo       you
+  #81         Star tracker loses lock near the moon ▮▮▮▯▯▯▯▯▯ Assigned   you
+  #93  ←#114  Gimbal overshoots on cold starts      ▮▮▮▮▮▮▯▯▯ Reviewed   cy
+        #101  Parse launch windows from the sch…    ▮▮▮▮▮▯▯▯▯ PR open    you
 ```
 
 A pull request joins an issue through GitHub's closing references: `Closes #95` in its
@@ -467,12 +518,16 @@ that closes issues of more than one unit stays as it is.
 gh-tui list --units
 gh-tui list --units --filter "role:reviewer pr.requested:@me"
 gh-tui list --units --filter "has:merged no:pr no:issue"
+gh-tui list --units --filter "is:todo todo.by:@me"
+gh-tui list --units --filter "has:todo todo.note:gimbal"
 gh-tui list --view my_move
 ```
 
-A filter reaches the parts of a unit through `issue.`, `pr.` and `merged.` in front of a
-field:
+A prefix on a field reaches the parts of a unit.
 
+- `todo.` reaches the original `todo.title`, `todo.note` and `todo.by`, even after linking.
+  `is:todo` and `stage:todo` select open local todos. `has:todo` also finds units that
+  started as todos and have since become issues or reached Done.
 - `issue.` reaches its open issues. A closed issue has no fields.
 - `pr.` reaches its open pull requests, drafts included.
 - `merged.` reaches its pull requests merged within `keep_done`. GitHub gives only their
@@ -484,17 +539,17 @@ it, and that there is one: `all:pr.draft:no`. `has:pr`, `no:issue` and `has:merg
 whether the unit has such parts, and `has:issue.assignees` whether one of its issues has
 assignees.
 
-A unit has a few fields of its own: `number` is its key, `title` the title of the issue
-it is saved under (or of its pull request), `updated` the latest change to one of its
-parts, `refs` the numbers of its parts, and `role` what you do in it:
+A unit’s `title` comes from its issue, its pull request or its local todo. Only GitHub
+items contribute to `number` and `refs`. The `updated` field gives the latest change and
+`role` says what you do in the unit.
 
 | Role | You are |
 |---|---|
-| `implementer` | Assigned to one of its issues, or the author of one of its pull requests |
+| `implementer` | The creator of a local todo, an issue assignee or a pull request author |
 | `reviewer` | Asked for a review on one of its pull requests, or with a review there that stands |
 | `reporter` | The author of one of its issues |
 
-`stage` says where a unit is in the workflow: `new`, `assigned`, `started`, `pr_open`,
+`stage` says where a unit is in the workflow: `todo`, `new`, `assigned`, `started`, `pr_open`,
 `reviewed`, `addressed`, `approved` or `done`. `next` says whose move it is: those asked to
 review, the author, or whoever asked for changes. Rules in
 [`src/defaults.toml`](src/defaults.toml) work both out: see
@@ -697,8 +752,11 @@ A plugin runs as you. Read one before you install it.
 | `[` `]` | Move the focus to the previous or next part of a unit, in its details |
 | `o` | Open the pull request or issue in the browser |
 | `y` | Copy its link, with OSC 52 |
+| `c` | Add a todo in a view of units |
+| `x` | Mark a todo done or reopen it |
+| `I` | Edit and confirm a new GitHub issue from a todo |
 | `n` | Write a note (`Ctrl+S` saves it, `Esc` drops it) |
-| `e` | Set the status or a field of yours by hand: type to narrow the values, `Tab` changes how long it lasts, `Enter` sets it. "Back to the rules" clears a status set by hand |
+| `e` | Change a todo’s title. On a GitHub item, set the status or a field of yours by hand: type to narrow the values, `Tab` changes how long it lasts, `Enter` sets it. "Back to the rules" clears a status set by hand |
 | `R` | Make a rule from the value set by hand on the pull request or issue: `Space` ticks a condition, `Enter` adds the rule to the config file |
 | `a` | Assign yourself on GitHub, after you say yes (`y` or `Enter` assigns, `n` or `Esc` does not) |
 | `u` | Mark the pull request or issue read, or unread again |
@@ -860,7 +918,7 @@ issues, so gh-tui reads them from the start, and the pull requests merged within
 
 ## Limitations
 
-- Apart from assigning you, it cannot change a pull request or an issue: it cannot request a
+- gh-tui can open an issue and assign you to an issue or pull request. It cannot request a
   review, assign someone else, comment or close. GitHub assigns you only if you have write
   access to the repository.
 - One repository per session.
