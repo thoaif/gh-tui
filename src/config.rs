@@ -22,6 +22,14 @@ pub enum Theme {
     Light,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffView {
+    #[default]
+    Unified,
+    Split,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -30,6 +38,7 @@ pub struct Config {
     pub theme: Theme,
     /// The theme a preview opens in. `t` switches it for the session.
     pub preview_theme: Theme,
+    pub diff_view: DiffView,
     /// An issue with no comment or change for this many days is quiet. 0 turns that off.
     pub quiet_days: u32,
     /// The command whose Neovim draws the note tabs of an item's page, such as `["nvim"]`.
@@ -53,6 +62,7 @@ impl Default for Config {
             refresh_minutes: 5,
             theme: Theme::default(),
             preview_theme: Theme::Dark,
+            diff_view: DiffView::default(),
             quiet_days: 30,
             neovim: None,
             repo: BTreeMap::new(),

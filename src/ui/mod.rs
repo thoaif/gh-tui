@@ -8,8 +8,10 @@ mod bars;
 mod confirm;
 mod contents;
 mod detail;
+mod diff;
 mod editor;
 mod hand;
+mod hunk;
 mod issues;
 mod list;
 mod neovim;
@@ -227,6 +229,8 @@ enum Action {
     PageDetails,
     /// Goes to an entry of the open file's contents, by its place.
     PageSection(usize),
+    DiffLine(usize),
+    Diff(diff::Command),
     /// Goes from an issue to the pull request that will close it.
     GoToFix,
     /// Goes from a pull request to the issue it will close.
@@ -330,6 +334,10 @@ pub struct App {
     records_path: PathBuf,
     /// Started by `run`, so an `App` drawn without a terminal has none.
     worker: Option<Worker>,
+    diffs: Option<worker::diffs::Worker>,
+    // A GitHub write can finish after the user has left the page.
+    marking: Option<(u64, worker::diffs::Pending)>,
+    split: bool,
     /// Runs in a terminal, so the page reads its text and pictures in the background and
     /// hands the terminal to the editor. Without it, as in a headless render, nothing is
     /// read and the editor runs at once.
@@ -473,6 +481,9 @@ impl App {
             records_path,
             repo,
             worker: None,
+            diffs: None,
+            marking: None,
+            split: config.diff_view == crate::config::DiffView::Split,
             live: false,
             alone: false,
             plugins: Vec::new(),
@@ -614,6 +625,8 @@ impl App {
             }
         }
         self.rows = rows;
+        self.refresh_talks();
+        self.refresh_diffs();
         self.stacks = rules::stacks(&self.rows);
         if origin == Origin::GitHub {
             let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
@@ -1139,6 +1152,7 @@ impl App {
     pub fn take_events(&mut self) {
         self.take_lookup();
         self.take_preview_events();
+        self.take_diff_events();
         self.take_neovim_events();
         let answers: Vec<Answer> = self
             .host
@@ -2406,6 +2420,10 @@ impl App {
                 self.hits.clear();
                 self.repo_search = Some(repo_search::Search::default());
             }
+            Action::Open | Action::Copy if self.on_diff() => self.use_diff_path(action),
+            Action::Edit if self.on_diff() => {}
+            Action::DiffLine(index) => self.open_diff_line(index),
+            Action::Diff(command) => self.diff_command(command),
             Action::Open if self.open_file_tab().is_some() => self.open_file(),
             Action::Open => self.open_in_browser(),
             Action::Copy if self.open_file_tab().is_some() => self.copy_path(),

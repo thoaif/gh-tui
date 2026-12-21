@@ -104,6 +104,22 @@ A plugin's keys work on the page too, on the item of the open tab, unless the pa
 key. The key of a plugin's `preview` action, such as notes-dir's `N`, goes to the first of
 its files kept for that item.
 
+On a pull request's [Files tab](#changed-files), the usual scrolling, search and
+tab keys work. The following keys act on the diff. Editing with `e` is disabled.
+
+| Key | Action |
+|---|---|
+| `J` `K` | Jump to the next or previous file |
+| `}` `{` | Jump to the next or previous hunk |
+| `c` `C` | Jump to the next or previous thread, wrapping around and unfolding resolved threads |
+| `v` | Mark the file viewed on GitHub or clear the mark |
+| `z` `Z` | Fold or unfold the current file or all files |
+| `s` | Switch between unified and split views for the session |
+| `d` | Choose all commits, changes since review or a single commit |
+| `Enter` | Show or hide the files panel |
+| `o` `y` | Open the file on GitHub or copy its path |
+| `r` | Reload files from GitHub |
+
 ## Views
 
 Use `v` to pick any view, including tabs that don’t fit on screen. Each view keeps its
@@ -334,8 +350,9 @@ rules that depend on them.
 
 ## Item pages
 
-Press `p` on a GitHub item to open its conversation. A unit has a tab for each open
-issue and pull request, followed by any files from [plugins](#plugins).
+Press `p` on a GitHub item to open its conversation. A unit has a conversation for
+each open issue and pull request. Each pull request has its own **Files** tab
+immediately after its conversation. Files from [plugins](#plugins) come last for each item.
 Each tab remembers its scroll position. `[` and `]` move between conversations.
 At 110 columns or wider, details appear alongside the conversation. Press `Enter`
 to toggle the panel. See [page keys](#page-keys) for search and navigation.
@@ -344,19 +361,46 @@ to toggle the panel. See [page keys](#page-keys) for search and navigation.
   alerts, images and Mermaid diagrams.
 - Pull requests show the description, branches, checks and review history. Each
   review thread includes the relevant lines of code, suggestions and replies.
-  Press `z` to unfold resolved threads and bot activity. Press `o` for the full
-  diff on GitHub.
+  Press `z` to unfold resolved threads and bot activity. Click a thread's
+  `path:line` to jump to the line in **Files**.
 - A [local note](#notes) appears where you wrote it in the timeline. New replies
   to earlier threads are marked `new`.
 - On a file tab, the side panel lists sections and checklist progress, or files and
   line counts for a patch. Click a heading or use `J` and `K` to move between sections.
 
 Run `gh-tui preview NUMBER` for a single item, including a closed issue or merged
-pull request. Press `Tab` or `Shift+Tab` to move between the conversation and files
+pull request. Press `Tab` or `Shift+Tab` to move between the conversation, changed files and files
 from plugins such as [notes-dir](../plugins/notes-dir). The preview calculates status
 from the item alone and leaves its read mark unchanged. It uses the built-in reader
 with editing and plugin keys disabled.
 Press `q` or `Esc` to exit.
+
+### Changed files
+
+Press `Tab` from a pull request's conversation to load its diff. Each file's bar stays
+at the top while you scroll. Review threads appear under their lines. Click a
+resolved thread to expand it. Outdated threads stay in the conversation.
+
+Press `d` and choose **Since your review** to see what the author changed after
+your last submitted review. On your own pull request, this starts at the latest
+review by someone else. The picker explains when no review is available or a
+force push has separated the two histories. You can also pick a single commit.
+Threads appear only where their line numbers still apply.
+
+`v` changes your personal **Viewed** mark on GitHub immediately, in every range.
+Marking a file folds it and moves to the next unviewed file. A check mark means
+viewed and `◐` means the file changed since you viewed it. The standalone preview
+and repository search pages are read-only.
+
+Viewed files, deletions and files with more than 400 changed lines start folded.
+Press `z` to unfold one. For a binary file or a missing patch, press `o` to open
+the file on GitHub. GitHub returns up to 3,000 files for a pull request and 300
+for a comparison. The summary flags results that reach those limits.
+
+Click a file in the right panel to jump to it. Below 110 columns, press `Enter`
+to show the panel over the diff. Split view hides the panel when it needs the
+space and uses unified view below 120 columns. New and deleted files always use
+one column. See [page keys](#page-keys) for navigation.
 
 ### Pictures and diagrams
 
@@ -417,6 +461,7 @@ or compare the [built-in views and rules](../src/defaults.toml).
 refresh_minutes = 5      # 0 disables automatic refresh
 theme = "dark"           # Catppuccin Mocha, or "light" for Latte
 preview_theme = "dark"   # initial theme for item pages
+diff_view = "unified"    # or "split" for side-by-side changes
 quiet_days = 30          # 0 disables the Quiet flag
 # neovim = ["nvim"]      # optional editor for file tabs
 

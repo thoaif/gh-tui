@@ -1,11 +1,9 @@
 //! The page of a pull request, an issue or a unit of work: `p` opens it in place of the
 //! list, and Esc goes back to the same row.
 //!
-//! Under a header that names the item, a row of tabs: each part's conversation, then the
-//! files plugins keep for it, as the reader's tabs were. The item's details stay beside the
-//! open tab from [`SIDE_DETAIL_FROM`] columns, and over it on Enter below that, so its
-//! status, checks and reviews are in view while a note is read. A plugin whose manifest
-//! names a `preview` action is asked for its files when the page opens, in the background.
+//! Each part has a conversation, a Files tab for a pull request, then its plugin files.
+//! The side panel shows details, changed files or a note's contents. On narrow screens
+//! Enter opens it over the page. Plugins supply their files in the background.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -16,6 +14,7 @@ use ratatui::widgets::{Block, BorderType};
 
 use super::bars::{Hint, put_line};
 use super::detail::PanelAction;
+use super::diff::{self, Command};
 use super::neovim::Drawer;
 use super::preview::{Got, Preview};
 use super::reader::FileTab;
@@ -42,6 +41,7 @@ pub(super) struct Page {
     pub(super) on: Id,
     /// The conversation of each part, the issues first: one for an item alone.
     pub(super) talks: Vec<Preview>,
+    pub(super) diffs: Vec<diff::Tab>,
     /// The files plugins named, each kept for a part, in the order the tab row shows them.
     pub(super) files: Vec<FileTab>,
     pub(super) open: Open,
@@ -52,7 +52,7 @@ pub(super) struct Page {
     /// Enter hid the details beside the open tab.
     hidden: bool,
     /// Enter showed the details over the page, on a narrow terminal.
-    over: bool,
+    pub(super) over: bool,
     /// The last frame had room for the details beside the open tab.
     wide: bool,
     /// How many rows of the open tab the last frame showed, for paging.
@@ -81,17 +81,41 @@ struct Search {
 pub(super) enum Open {
     /// A part's conversation, by its place.
     Talk(usize),
+    /// The changed files of a pull request.
+    Diff(usize),
     /// A file, by its place in [`Page::files`].
     File(usize),
 }
 
 impl Page {
-    /// The tabs in the order the tab row shows them: each part's conversation, then its
-    /// files.
+    pub(super) fn clear_matches(&mut self) {
+        if self.search.as_ref().is_some_and(|s| !s.typing) {
+            self.search = None;
+        }
+    }
+
+    pub(super) fn diff(&self) -> Option<&diff::Tab> {
+        let Open::Diff(part) = self.open else {
+            return None;
+        };
+        self.diffs.get(part)
+    }
+
+    pub(super) fn diff_mut(&mut self) -> Option<&mut diff::Tab> {
+        let Open::Diff(part) = self.open else {
+            return None;
+        };
+        self.diffs.get_mut(part)
+    }
+
+    /// The tabs in display order.
     pub(super) fn tabs(&self) -> Vec<Open> {
-        let mut tabs = Vec::with_capacity(self.talks.len() + self.files.len());
+        let mut tabs = Vec::with_capacity(self.talks.len() * 2 + self.files.len());
         for part in 0..self.talks.len() {
             tabs.push(Open::Talk(part));
+            if self.talks[part].is_pull() {
+                tabs.push(Open::Diff(part));
+            }
             let files = self.files.iter().enumerate();
             tabs.extend(
                 files
@@ -105,7 +129,7 @@ impl Page {
     /// The part the open tab is kept for.
     pub(super) fn open_part(&self) -> usize {
         match self.open {
-            Open::Talk(part) => part,
+            Open::Talk(part) | Open::Diff(part) => part,
             Open::File(index) => self.files[index].part,
         }
     }
@@ -118,21 +142,21 @@ impl Page {
     pub(super) fn open_file_mut(&mut self) -> Option<&mut FileTab> {
         match self.open {
             Open::File(index) => self.files.get_mut(index),
-            Open::Talk(_) => None,
+            Open::Talk(_) | Open::Diff(_) => None,
         }
     }
 
     pub(super) fn open_file(&self) -> Option<&FileTab> {
         match self.open {
             Open::File(index) => self.files.get(index),
-            Open::Talk(_) => None,
+            Open::Talk(_) | Open::Diff(_) => None,
         }
     }
 
     fn open_talk_mut(&mut self) -> Option<&mut Preview> {
         match self.open {
             Open::Talk(part) => self.talks.get_mut(part),
-            Open::File(_) => None,
+            Open::Diff(_) | Open::File(_) => None,
         }
     }
 
@@ -155,6 +179,7 @@ impl Page {
     pub(super) fn go(&mut self, to: Open) {
         let exists = match to {
             Open::Talk(part) => part < self.talks.len(),
+            Open::Diff(part) => self.talks.get(part).is_some_and(Preview::is_pull),
             Open::File(index) => index < self.files.len(),
         };
         if exists {
@@ -186,6 +211,7 @@ impl Page {
     fn top(&self) -> usize {
         match self.open {
             Open::Talk(part) => self.talks[part].top,
+            Open::Diff(part) => self.diffs[part].top,
             Open::File(index) => self.files[index].top,
         }
     }
@@ -198,6 +224,7 @@ impl Page {
     fn scroll_to(&mut self, to: usize) {
         match self.open {
             Open::Talk(part) => self.talks[part].top = to,
+            Open::Diff(part) => self.diffs[part].top = to,
             Open::File(index) => {
                 let file = &mut self.files[index];
                 file.top = to;
@@ -210,6 +237,7 @@ impl Page {
     fn open_page(&self) -> Option<&ratatui_gfm::Page> {
         match self.open {
             Open::Talk(part) => self.talks[part].built(),
+            Open::Diff(_) => None,
             Open::File(index) => self.files[index].built(),
         }
     }
@@ -258,6 +286,9 @@ impl Page {
         let top = self.top();
         let found = match (&self.search, self.open_page()) {
             (Some(search), Some(page)) => page.find(&search.query),
+            (Some(search), None) => self
+                .diff()
+                .map_or_else(Vec::new, |tab| tab.find(&search.query)),
             _ => Vec::new(),
         };
         let Some(search) = &mut self.search else {
@@ -323,6 +354,10 @@ impl Page {
     fn label(&self, tab: Open) -> String {
         match tab {
             Open::Talk(part) => format!("#{}", self.talks[part].number()),
+            Open::Diff(part) => self.talks[part].conversation().map_or_else(
+                || "Files".to_owned(),
+                |talk| format!("Files {}", talk.changed_files),
+            ),
             Open::File(index) => self.files[index].label.clone(),
         }
     }
@@ -428,6 +463,7 @@ impl App {
         let list_scroll = std::mem::take(&mut self.detail_scroll);
         self.page = Some(Page {
             on,
+            diffs: talks.iter().map(|_| diff::Tab::default()).collect(),
             talks,
             files: Vec::new(),
             open: Open::Talk(0),
@@ -630,6 +666,7 @@ impl App {
             return;
         };
         page.search = None;
+        page.over = false;
         if page.on.kind != ItemKind::Unit {
             return;
         }
@@ -710,7 +747,7 @@ impl App {
     /// Takes a key while the page is open.
     pub(super) fn page_key(&mut self, key: KeyEvent) {
         let read_only = self.read_only_page();
-        if self.neovim_key(key) {
+        if self.changes_key(key.code) || self.neovim_key(key) {
             return;
         }
         let Some(page) = &mut self.page else {
@@ -731,6 +768,27 @@ impl App {
         }
         let searching = page.search.is_some();
         let on_file = page.open_file().is_some();
+        if matches!(page.open, Open::Diff(_)) {
+            let command = match key.code {
+                KeyCode::Char('J') => Some(Command::StepFile(1)),
+                KeyCode::Char('K') => Some(Command::StepFile(-1)),
+                KeyCode::Char('}') => Some(Command::Hunk(false)),
+                KeyCode::Char('{') => Some(Command::Hunk(true)),
+                KeyCode::Char('c') => Some(Command::Thread(false)),
+                KeyCode::Char('C') => Some(Command::Thread(true)),
+                KeyCode::Char('v') => Some(Command::Viewed),
+                KeyCode::Char('z') => Some(Command::Fold),
+                KeyCode::Char('Z') => Some(Command::FoldAll),
+                KeyCode::Char('s') => Some(Command::Split),
+                KeyCode::Char('d') => Some(Command::Changes),
+                KeyCode::Char('r') => Some(Command::Retry),
+                _ => None,
+            };
+            if let Some(command) = command {
+                self.diff_command(command);
+                return;
+            }
+        }
         match key.code {
             KeyCode::Char('n') if searching => page.step_match(1),
             KeyCode::Char('N') if searching => page.step_match(-1),
@@ -826,6 +884,9 @@ impl App {
                 }
                 talk.picture_keys()
             }
+            Open::Diff(part) => {
+                return page.diffs[part].busy() || self.saving_viewed(page.talks[part].number());
+            }
             Open::File(index) => page.files[index].picture_keys(),
         };
         keys.iter()
@@ -847,6 +908,43 @@ impl App {
                 ),
             ];
             return Some((hints, Vec::new()));
+        }
+        if let Some(tab) = page.diff() {
+            if tab.picking.is_some() {
+                return Some((
+                    vec![
+                        ("↑/↓", "move", None),
+                        ("enter", "show", None),
+                        ("esc", "close", None),
+                    ],
+                    Vec::new(),
+                ));
+            }
+            let mut keys = vec![
+                ("tab", "next", Some(Action::PageStep(1))),
+                ("j/k", "scroll", None),
+                ("J/K", "file", Some(Action::Diff(Command::StepFile(1)))),
+                ("c", "thread", Some(Action::Diff(Command::Thread(false)))),
+            ];
+            if !self.read_only_page() {
+                keys.push(("v", "viewed", Some(Action::Diff(Command::Viewed))));
+            }
+            keys.extend([
+                ("z", "fold", Some(Action::Diff(Command::Fold))),
+                (
+                    "s",
+                    if self.split { "unified" } else { "split" },
+                    Some(Action::Diff(Command::Split)),
+                ),
+                ("d", "changes", Some(Action::Diff(Command::Changes))),
+                ("enter", "files", Some(Action::PageDetails)),
+                ("esc", "back", Some(Action::ClosePage)),
+                ("o", "open", Some(Action::Open)),
+            ]);
+            if !self.read_only_page() {
+                keys.push(("n", "note", Some(Action::Note)));
+            }
+            return Some((keys, vec![("?", "keys", Some(Action::Help))]));
         }
         let tabs = page.tabs().len();
         let other = if page.light { "dark" } else { "light" };
@@ -879,7 +977,7 @@ impl App {
                 hints.push(("e", "edit", Some(Action::Edit)));
                 hints.push(("o", "open", Some(Action::Open)));
             }
-            Open::File(_) => {}
+            Open::Diff(_) | Open::File(_) => {}
         }
         if !read_only {
             hints.push(("n", "note", Some(Action::Note)));
@@ -890,8 +988,8 @@ impl App {
         }
         let sections = matches!(page.open, Open::File(_));
         hints.push(("J/K", if sections { "section" } else { "details" }, None));
-        hints.push(("/", "search", None));
         hints.push(("y", "copy", Some(Action::Copy)));
+        hints.push(("/", "search", None));
         Some((hints, vec![("?", "keys", Some(Action::Help))]))
     }
 
@@ -929,43 +1027,65 @@ impl App {
 
     /// The keys the list of keys gives while the page is open.
     pub(super) fn page_help_keys(&self) -> Vec<(String, String)> {
-        let common = [
+        let mut keys = vec![
             ("tab", "The next tab"),
             ("shift+tab", "The tab before"),
             ("1 to 9", "A tab, by its number"),
             ("j k ↑ ↓", "Scroll"),
             ("space PgDn", "A page down"),
             ("g G", "Top and bottom"),
-            ("enter", "Show or hide the details"),
-            ("J K", "Move by section or scroll panel"),
             ("ctrl+d u", "Half a page down or up"),
             ("/", "Search the open tab"),
             ("n N", "Next and last match, in a search"),
-            ("z", "Unfold or fold the conversation"),
-            ("y", "Copy its path, or the link"),
             ("t", "Light or dark"),
         ];
-        let actions: &[(&str, &str)] = if self.alone {
-            &[
-                ("o", "Open on GitHub (conversation)"),
-                ("esc q p", "Close the preview"),
-            ]
-        } else if self.repo_search.is_some() {
-            &[("o", "Open on GitHub"), ("esc q p", "Back to results")]
+        if self.on_diff() {
+            keys.extend([
+                ("J K", "Next or previous file"),
+                ("} {", "Next or previous hunk"),
+                ("c C", "Next or previous thread"),
+                ("z Z", "Fold this file or all files"),
+                ("s", "Split or unified (120 columns)"),
+                ("d", "Choose commits"),
+                ("enter", "Show or hide the files panel"),
+                ("o", "Open this file on GitHub"),
+                ("y", "Copy this path"),
+                ("r", "Reload files"),
+            ]);
+            if !self.read_only_page() {
+                keys.push(("v", "Toggle Viewed on GitHub"));
+            }
         } else {
-            &[
+            keys.extend([
+                ("enter", "Show or hide the details"),
+                ("J K", "Move by section or scroll panel"),
+                ("z", "Unfold or fold the conversation"),
+                ("y", "Copy its path, or the link"),
+            ]);
+            if self.read_only_page() {
+                keys.push(("o", "Open on GitHub"));
+            } else {
+                keys.extend([
+                    ("e", "Edit the note file, or the fields"),
+                    ("o", "Open the note file, or on GitHub"),
+                ]);
+            }
+        }
+        if self.alone {
+            keys.push(("esc q p", "Close the preview"));
+        } else if self.repo_search.is_some() {
+            keys.push(("esc q p", "Back to results"));
+        } else {
+            keys.extend([
                 ("[ ]", "The other part's conversation"),
-                ("e", "Edit the note file, or the fields"),
-                ("o", "Open the note file, or on GitHub"),
                 ("n", "Note"),
                 ("u", "Mark read, or unread again"),
                 ("esc q p", "Back to the list"),
-            ]
-        };
-        let mut keys: Vec<_> = common
-            .iter()
-            .chain(actions)
-            .map(|&(k, h)| (k.to_owned(), h.to_owned()))
+            ]);
+        }
+        let mut keys: Vec<_> = keys
+            .into_iter()
+            .map(|(k, h)| (k.to_owned(), h.to_owned()))
             .collect();
         if !self.read_only_page() {
             for (_, key) in &self.plugin_keys {
@@ -994,7 +1114,11 @@ impl App {
         if tabs > 1 {
             self.page_tab_row(frame, tab_row.inner(Margin::new(1, 0)));
         }
-        let wide = area.width >= SIDE_DETAIL_FROM;
+        let diff = self.on_diff();
+        let files_width = (main.width.saturating_mul(29) / 100).clamp(36, 46);
+        let full =
+            diff && self.split && main.width >= 120 && main.width.saturating_sub(files_width) < 120;
+        let wide = area.width >= SIDE_DETAIL_FROM && !full;
         let (side, over) = match &mut self.page {
             Some(page) => {
                 page.wide = wide;
@@ -1003,7 +1127,11 @@ impl App {
             None => return,
         };
         let side_width = if side {
-            (main.width * 36 / 100).clamp(40, 56)
+            if diff {
+                files_width
+            } else {
+                (main.width * 36 / 100).clamp(40, 56)
+            }
         } else {
             0
         };
@@ -1012,15 +1140,16 @@ impl App {
         self.page_tab(frame, open);
         let file = self.page.as_ref().and_then(|page| match page.open {
             Open::File(index) => Some(index),
-            Open::Talk(_) => None,
+            Open::Talk(_) | Open::Diff(_) => None,
         });
         let below_title = Rect {
             y: area.y + 1,
             height: area.height.saturating_sub(2),
             ..area
         };
-        // A note's contents in place of the details.
         match (side, over, file) {
+            (true, _, _) if diff => self.files_panel(frame, detail, false),
+            (_, true, _) if diff => self.files_panel(frame, below_title, true),
             (true, _, Some(index)) => self.page_contents(frame, detail, false, index),
             (true, _, None) => self.page_details(frame, detail, false),
             (_, true, Some(index)) => self.page_contents(frame, below_title, true, index),
@@ -1028,6 +1157,7 @@ impl App {
             _ => {}
         }
         self.key_bar(frame, keys);
+        self.changes_popup(frame, area);
     }
 
     /// The line under the title bar: what the page is of, its title, and where Esc goes.
@@ -1113,7 +1243,7 @@ impl App {
             if i > 0 {
                 let between = match tab {
                     Open::Talk(_) => Span::styled(NEXT_PART, p.overlay1),
-                    Open::File(_) => Span::styled(BETWEEN, p.surface2),
+                    Open::File(_) | Open::Diff(_) => Span::styled(BETWEEN, p.surface2),
                 };
                 let at = put_line(frame, area, x, Line::from(between));
                 x = at.right();
@@ -1150,6 +1280,10 @@ impl App {
         let p = Palette::new(flavour, self.truecolor);
         let (title, folder) = match page.open {
             Open::Talk(_) => ("Conversation".to_owned(), None),
+            Open::Diff(part) => (
+                "Files changed".to_owned(),
+                page.diffs[part].title(&page.talks[part]),
+            ),
             Open::File(index) => {
                 let path = &page.files[index].path;
                 let name = path.file_name().map(|name| name.to_string_lossy());
@@ -1197,11 +1331,20 @@ impl App {
         }
         let (top, most) = match open {
             Open::Talk(part) => self.render_talk(frame, part, inner, &p, light),
+            Open::Diff(part) => self.render_diff(frame, part, inner, &p, light),
             Open::File(index) => self.render_file(frame, index, inner, &p, light),
         };
         let shown = match open {
             Open::Talk(_) => inner.height,
             Open::File(_) => inner.height.saturating_sub(2),
+            Open::Diff(_) => {
+                let sticky = self
+                    .page
+                    .as_ref()
+                    .and_then(Page::diff)
+                    .is_some_and(diff::Tab::sticky);
+                inner.height.saturating_sub(2 + u16::from(sticky))
+            }
         };
         if let Some(page) = &mut self.page {
             page.rows = shown as usize;
@@ -1373,6 +1516,7 @@ impl Page {
     fn for_test(talks: Vec<Preview>) -> Self {
         Self {
             on: talks[0].id(),
+            diffs: talks.iter().map(|_| diff::Tab::default()).collect(),
             talks,
             files: Vec::new(),
             open: Open::Talk(0),

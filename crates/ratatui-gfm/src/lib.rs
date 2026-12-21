@@ -17,6 +17,7 @@ mod table;
 mod theme;
 mod wrap;
 
+pub use code::highlight;
 pub use image::DynamicImage;
 pub use page::Page;
 pub use ratatui_image::picker::{Picker, ProtocolType};

@@ -1,5 +1,8 @@
 # An item is one page, with its details, its conversation and its notes
 
+[ADR 0026](0026-a-pull-request-shows-its-changed-files.md) adds a Files tab after each
+pull request's conversation.
+
 Reading a pull request took three places (#42): the details beside the list, the preview
 popup for the conversation, and the reader popup for the notes kept for it. Only one popup
 could be open, so the status and the reviews were hidden while the conversation or a note

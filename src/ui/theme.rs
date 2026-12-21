@@ -39,6 +39,11 @@ pub struct Palette {
     pub pink: Color,
     pub rosewater: Color,
     pub sapphire: Color,
+    pub added: Color,
+    pub added_word: Color,
+    pub removed: Color,
+    pub removed_word: Color,
+    pub hunk: Color,
 }
 
 /// A flavour as hex values, from catppuccin.com/palette.
@@ -63,6 +68,15 @@ impl Palette {
         let Flavour(hex) = match theme {
             Theme::Dark => MOCHA,
             Theme::Light => LATTE,
+        };
+        // Mix before rounding to the terminal's 256 colours.
+        let tint = |accent: u32, percent: u32| {
+            let channel = |shift: u32| {
+                let base = (hex[0] >> shift) & 255;
+                let ink = (accent >> shift) & 255;
+                (base * (100 - percent) + ink * percent + 50) / 100
+            };
+            color(channel(16) << 16 | channel(8) << 8 | channel(0), truecolor)
         };
         let c = hex.map(|hex| color(hex, truecolor));
         Self {
@@ -90,6 +104,11 @@ impl Palette {
             pink: c[21],
             rosewater: c[22],
             sapphire: c[23],
+            added: tint(hex[16], 15),
+            added_word: tint(hex[16], 36),
+            removed: tint(hex[19], 15),
+            removed_word: tint(hex[19], 36),
+            hunk: tint(hex[13], 13),
         }
     }
 
@@ -200,6 +219,22 @@ fn nearest_256(r: u8, g: u8, b: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_tints_mix_the_base_with_each_flavours_own_colours() {
+        let dark = Palette::new(Theme::Dark, true);
+        let light = Palette::new(Theme::Light, true);
+        assert_eq!(dark.hunk, Color::Rgb(44, 50, 73));
+        assert_eq!(dark.added, Color::Rgb(50, 60, 63));
+        assert_eq!(dark.removed_word, Color::Rgb(107, 69, 90));
+        assert_eq!(light.hunk, Color::Rgb(212, 223, 245));
+        assert_eq!(light.removed, Color::Rgb(235, 207, 217));
+        assert_eq!(light.added_word, Color::Rgb(176, 212, 172));
+        assert_eq!(
+            Palette::new(Theme::Light, false).added,
+            nearest(213, 229, 215)
+        );
+    }
 
     #[test]
     fn the_nearest_of_256_takes_the_gray_ramp_for_grays_and_the_cube_for_hues() {

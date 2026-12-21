@@ -1,0 +1,17 @@
+[
+  {
+    "filename": "src/tracker/cache.rs", "status": "modified",
+    "additions": 3, "deletions": 2,
+    "patch": "@@ -20,4 +20,5 @@ impl FrameCache {\n     fn trim(&mut self) {\n-        self.frames.clear();\n+        // Hold four frames.\n+        self.frames.truncate(4);\n     }\n \n@@ -29,4 +30,4 @@ impl FrameCache {\n     fn key(&self, frame: &Frame) -> u64 {\n-        frame.gain\n+        frame.exposure_us\n     }\n }"
+  },
+  {
+    "filename": "src/tracker/mod.rs", "status": "modified",
+    "additions": 1, "deletions": 1,
+    "patch": "@@ -98,3 +98,3 @@ impl Tracker {\n         let raw = self.camera.read();\n-        let frame = self.decode(raw);\n+        let frame = self.cache.get_or_decode(raw);\n         self.fix(frame)"
+  },
+  {
+    "filename": "tests/tracker.rs", "status": "added",
+    "additions": 1, "deletions": 0,
+    "patch": "@@ -0,0 +1 @@\n+fn test_cache() {}"
+  }
+]

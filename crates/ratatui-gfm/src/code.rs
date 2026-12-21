@@ -54,7 +54,7 @@ fn syntax(language: &str) -> Option<&'static SyntaxReference> {
 
 /// `code` coloured as `language`, one row per source line, without a background. Tabs
 /// become four spaces. Unknown languages come back in the plain text colour.
-pub(crate) fn highlight(code: &str, language: &str, theme: &Theme) -> Vec<Row> {
+pub fn highlight(code: &str, language: &str, theme: &Theme) -> Vec<Row> {
     let code = code.replace('\t', "    ");
     let plain = Style::new().fg(theme.text);
     let Some(syntax) = syntax(language) else {
