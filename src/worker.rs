@@ -318,3 +318,107 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// Diff reads can span many REST pages and also run in a standalone preview, where
+/// the list worker never starts. One queue keeps reads and viewed writes in order.
+pub(crate) mod diffs {
+    use std::collections::HashMap;
+    use std::sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender},
+    };
+
+    use crate::github::diff;
+    use crate::model::{Diff, DiffInfo};
+
+    pub enum Request {
+        All(u64),
+        Since(String, String),
+        Commit(String),
+        Viewed {
+            number: u64,
+            info: Arc<DiffInfo>,
+            path: String,
+            mark: bool,
+        },
+    }
+
+    pub enum Reply {
+        All(Arc<DiffInfo>, Arc<Diff>),
+        Since(Result<Arc<Diff>, String>),
+        Commit(Arc<Diff>),
+        Viewed(String, bool),
+    }
+
+    pub type Pending = Receiver<Result<Reply, String>>;
+    pub struct Worker(Sender<(Request, Sender<Result<Reply, String>>)>);
+
+    impl Worker {
+        pub fn start(repo: String) -> Self {
+            let (send, receive) = mpsc::channel::<(Request, Sender<_>)>();
+            std::thread::spawn(move || {
+                let mut patches = HashMap::new();
+                for (request, reply) in receive {
+                    let result = read(&repo, request, &mut patches);
+                    let _ = reply.send(result.map_err(|e| format!("{e:#}")));
+                }
+            });
+            Self(send)
+        }
+
+        pub fn send(&self, request: Request) -> Pending {
+            let (send, receive) = mpsc::channel();
+            let _ = self.0.send((request, send));
+            receive
+        }
+    }
+
+    #[derive(Hash, PartialEq, Eq)]
+    enum Key {
+        Pull(u64, String, String),
+        Compare(String, String),
+        Commit(String),
+    }
+
+    fn read(
+        repo: &str,
+        request: Request,
+        patches: &mut HashMap<Key, Arc<Diff>>,
+    ) -> anyhow::Result<Reply> {
+        let mut cached = |key: Key, fetch: &dyn Fn() -> anyhow::Result<Diff>| {
+            if let Some(patch) = patches.get(&key) {
+                return Ok::<_, anyhow::Error>(Arc::clone(patch));
+            }
+            let patch = Arc::new(fetch()?);
+            patches.insert(key, Arc::clone(&patch));
+            Ok(patch)
+        };
+        Ok(match request {
+            Request::All(number) => {
+                let info = diff::info(repo, number)?;
+                let key = Key::Pull(number, info.base.clone(), info.head.clone());
+                let changes = cached(key, &|| diff::all(repo, number, &info))?;
+                Reply::All(Arc::new(info), changes)
+            }
+            Request::Since(base, head) => {
+                let key = Key::Compare(base.clone(), head.clone());
+                Reply::Since(
+                    cached(key, &|| diff::since(repo, &base, &head)).map_err(|e| format!("{e:#}")),
+                )
+            }
+            Request::Commit(oid) => Reply::Commit(cached(Key::Commit(oid.clone()), &|| {
+                diff::commit(repo, &oid)
+            })?),
+            Request::Viewed {
+                number,
+                info,
+                path,
+                mark,
+            } => {
+                diff::check_revision(repo, number, &info)?;
+                diff::set_viewed(&info.id, &path, mark)?;
+                Reply::Viewed(path, mark)
+            }
+        })
+    }
+}

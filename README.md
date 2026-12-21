@@ -39,7 +39,8 @@ In **Work**, each issue shares a row with the pull requests that close it.
   **Work** or `label:bug no:assignees` in **Issues**.
 - Move with `j` and `k`. Press `Enter` to see why an item has its status or `e` to
   override it locally. Press `p` to read the conversation, including review threads,
-  images and Mermaid diagrams.
+  images and Mermaid diagrams. On a pull request, press `Tab` to see the
+  [changed files](docs/guide.md#changed-files) and `d` to see changes since your review.
 
 ![A review thread shows a suggested change and the author’s reply beside passing checks and the rule for Author Responded](docs/screenshots/review.png)
 

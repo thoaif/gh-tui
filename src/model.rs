@@ -1,6 +1,8 @@
 //! What GitHub says about the pull requests and issues of one repository: the open ones,
 //! and one read by its number. Nothing here is decided by this program.
 
+use std::collections::HashMap;
+
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +27,9 @@ pub struct Pr {
     pub author: String,
     pub base: String,
     pub head: String,
+    /// Only live reads can validate the base of a diff.
+    #[serde(skip)]
+    pub base_oid: String,
     pub head_oid: String,
     pub is_draft: bool,
     /// The head branch is in a fork, so its name says nothing about branches here.
@@ -285,6 +290,8 @@ pub struct ReviewPost {
 #[derive(Clone, Debug)]
 pub struct ReviewThread {
     pub path: String,
+    /// A line on the old side of the diff.
+    pub left: bool,
     /// The line it is on, or was on before the code changed under it.
     pub line: Option<u32>,
     /// How many lines it covers, ending at `line`: the lines a suggestion replaces.
@@ -304,6 +311,60 @@ pub struct Commit {
     pub headline: String,
     /// The author's login, or their name when GitHub links no account to them.
     pub author: String,
+    pub at: Timestamp,
+}
+
+/// The patches between two commits. GitHub caps the number of files it returns.
+#[derive(Clone, Debug)]
+pub(crate) struct Diff {
+    pub base: String,
+    pub head: String,
+    pub files: Vec<ChangedFile>,
+    pub commits: usize,
+    /// The number of files reached the API limit, so there may be more.
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ChangedFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: String,
+    pub additions: u32,
+    pub deletions: u32,
+    /// Empty for a binary file or a patch GitHub left out.
+    pub hunks: Vec<crate::diff::Hunk>,
+    pub url: String,
+}
+
+/// The viewer's state belongs to the pull request, shared by every range of commits.
+#[derive(Clone, Debug)]
+pub(crate) struct DiffInfo {
+    pub id: String,
+    pub viewer: String,
+    pub base: String,
+    pub head: String,
+    /// Oldest first.
+    pub commits: Vec<Commit>,
+    pub review: Option<ReviewPoint>,
+    pub viewed: HashMap<String, ViewedState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum ViewedState {
+    Viewed,
+    Unviewed,
+    /// The file changed after it was marked viewed.
+    Dismissed,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ReviewPoint {
+    /// Empty when GitHub no longer has the commit the review read.
+    pub oid: String,
+    pub author: String,
+    pub state: ReviewState,
     pub at: Timestamp,
 }
 

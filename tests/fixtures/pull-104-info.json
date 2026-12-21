@@ -1,0 +1,25 @@
+{
+  "data": {
+    "viewer": {"login":"ann"},
+    "repository": {
+      "pullRequest": {
+        "id":"PR_104", "author":{"login":"ann"},
+        "baseRefOid":"0000000000000000000000000000000000000000",
+        "headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa68",
+        "files":{"nodes":[
+          {"path":"src/tracker/cache.rs","changeType":"MODIFIED","viewerViewedState":"DISMISSED"},
+          {"path":"src/tracker/mod.rs","changeType":"MODIFIED","viewerViewedState":"VIEWED"},
+          {"path":"tests/tracker.rs","changeType":"ADDED","viewerViewedState":"UNVIEWED"}
+        ]},
+        "commits":{"nodes":[
+          {"commit":{"oid":"1111111111111111111111111111111111111111","messageHeadline":"Cache decoded frames","committedDate":"2026-11-28T09:50:00Z","author":{"name":"Ann"}}},
+          {"commit":{"oid":"2222222222222222222222222222222222222222","messageHeadline":"Reuse frames in the health check","committedDate":"2026-11-28T09:55:00Z","author":{"name":"Ann"}}},
+          {"commit":{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa68","messageHeadline":"Bound the frame cache at 4 frames","committedDate":"2026-12-05T14:00:00Z","author":{"name":"Ann"}}}
+        ]},
+        "reviews":{"nodes":[
+          {"author":{"login":"bob"},"state":"CHANGES_REQUESTED","submittedAt":"2026-12-03T09:30:00Z","commit":{"oid":"2222222222222222222222222222222222222222"}}
+        ]}
+      }
+    }
+  }
+}

@@ -116,6 +116,15 @@ impl Page {
         before.map(|entry| self.rows(entry)).sum()
     }
 
+    /// The start row of each item in order, accounting for the current picture heights.
+    pub fn item_rows(&self) -> impl Iterator<Item = usize> {
+        self.entries.iter().scan(0, |row, entry| {
+            let start = *row;
+            *row += self.rows(entry);
+            Some(start)
+        })
+    }
+
     /// The rows of text that hold `needle`, ignoring case, in order. Rows a picture takes
     /// are not searched.
     pub fn find(&self, needle: &str) -> Vec<usize> {

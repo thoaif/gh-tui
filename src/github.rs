@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use jiff::Timestamp;
 use serde::Deserialize;
 
+pub(crate) mod diff;
 pub(crate) mod search;
 
 use crate::cache::Account;
@@ -42,7 +43,7 @@ macro_rules! pr_fields {
     () => {
         "number title url isDraft isCrossRepository updatedAt
         author { login }
-        baseRefName headRefName headRefOid
+        baseRefName headRefName baseRefOid headRefOid
         closingIssuesReferences(first: 5) {
           nodes { number title repository { nameWithOwner } }
         }
@@ -159,7 +160,7 @@ const CONVERSATION_QUERY: &str = "query($owner: String!, $name: String!, $number
         }
       }
       reviewThreads(first: 50) { nodes {
-        isResolved isOutdated path line originalLine startLine originalStartLine
+        isResolved isOutdated path line originalLine startLine originalStartLine diffSide startDiffSide
         comments(first: 20) { nodes {
           author { __typename login } authorAssociation createdAt body bodyHTML diffHunk
           pullRequestReview { id }
@@ -691,6 +692,7 @@ fn pr(repo: &str, raw: RawPr) -> Pr {
         url: raw.url,
         base: raw.base_ref_name,
         head: raw.head_ref_name,
+        base_oid: raw.base_ref_oid,
         head_oid: raw.head_ref_oid,
         is_draft: raw.is_draft,
         is_fork: raw.is_cross_repository,
@@ -1033,16 +1035,7 @@ pub fn parse_conversation(repo: &str, number: u64, answer: &str) -> Result<Conve
                 }));
             }
             RawTimelineItem::PullRequestCommit(node) => {
-                let commit = node.commit;
-                let commit = Commit {
-                    oid: commit.oid,
-                    headline: commit.message_headline,
-                    author: commit
-                        .author
-                        .and_then(|a| a.user.map(|u| u.login).or(a.name))
-                        .unwrap_or_else(|| "ghost".to_owned()),
-                    at: commit.committed_date,
-                };
+                let commit = Commit::from(node);
                 match timeline.last_mut() {
                     Some(TimelineItem::Commits(run)) => run.push(commit),
                     _ => timeline.push(TimelineItem::Commits(vec![commit])),
@@ -1086,12 +1079,16 @@ fn post(
 fn review_thread(raw: RawReviewThread) -> ReviewThread {
     let comments: Vec<RawThreadPost> = raw.comments.into_iter().collect();
     let line = raw.line.or(raw.original_line);
-    let start = raw.start_line.or(raw.original_start_line);
+    let start = raw
+        .start_line
+        .or(raw.original_start_line)
+        .filter(|_| raw.start_diff_side.is_none() || raw.start_diff_side == raw.diff_side);
     ReviewThread {
         path: raw.path,
+        left: raw.diff_side.as_deref() == Some("LEFT"),
         line,
         lines: match (start, line) {
-            (Some(start), Some(line)) if start <= line => line - start + 1,
+            (Some(start), Some(line)) if start > 0 && start <= line => line - start + 1,
             _ => 1,
         },
         resolved: raw.is_resolved,
@@ -1178,6 +1175,8 @@ struct RawPr {
     author: Option<Author>,
     base_ref_name: String,
     head_ref_name: String,
+    #[serde(default)]
+    base_ref_oid: String,
     head_ref_oid: String,
     closing_issues_references: Nodes<RawClosingIssue>,
     review_decision: Option<String>,
@@ -1563,6 +1562,21 @@ struct RawTimelineCommit {
     author: Option<RawGitActor>,
 }
 
+impl From<RawPrCommit> for Commit {
+    fn from(node: RawPrCommit) -> Self {
+        let commit = node.commit;
+        Self {
+            oid: commit.oid,
+            headline: commit.message_headline,
+            author: commit
+                .author
+                .and_then(|a| a.user.map(|u| u.login).or(a.name))
+                .unwrap_or_else(|| "ghost".to_owned()),
+            at: commit.committed_date,
+        }
+    }
+}
+
 /// The author of a commit as git records it, and the account GitHub links to it.
 #[derive(Deserialize)]
 struct RawGitActor {
@@ -1583,6 +1597,8 @@ struct RawReviewThread {
     path: String,
     line: Option<u32>,
     original_line: Option<u32>,
+    diff_side: Option<String>,
+    start_diff_side: Option<String>,
     start_line: Option<u32>,
     original_start_line: Option<u32>,
     comments: Nodes<RawThreadPost>,
@@ -1755,6 +1771,7 @@ mod tests {
             format!(
                 r#"{{"isResolved": false, "isOutdated": false, "path": "a.rs", "line": 9,
                 "originalLine": 9, "startLine": 7, "originalStartLine": 7,
+                "diffSide": "LEFT", "startDiffSide": "LEFT",
                 "comments": {{"nodes": [{{"author": {{"__typename": "User", "login": "bob"}},
                 "authorAssociation": "MEMBER", "createdAt": "2026-12-01T09:00:00Z",
                 "body": "Hm.", "bodyHTML": "<p>Hm.</p>", "diffHunk": "@@ -1 +1 @@",
@@ -1780,6 +1797,7 @@ mod tests {
         assert_eq!(talk.earlier, 138);
         assert_eq!(talk.loose_threads.len(), 2);
         assert_eq!(talk.loose_threads[0].lines, 3, "lines 7 to 9");
+        assert!(talk.loose_threads[0].left, "a thread on the old file");
         let missing = r#"{"data": {"repository": {"pullRequest": null}}}"#;
         assert_eq!(
             parse_conversation("acme/rocket", 7, missing)

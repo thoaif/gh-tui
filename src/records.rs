@@ -480,6 +480,7 @@ mod tests {
             author: "author".into(),
             base: "main".into(),
             head: "branch".into(),
+            base_oid: String::new(),
             head_oid: "0123456789abcdef".into(),
             is_draft: false,
             is_fork: false,

@@ -9,6 +9,7 @@
 pub mod cache;
 pub mod computed;
 pub mod config;
+pub(crate) mod diff;
 pub mod fields;
 pub mod filter;
 pub mod github;

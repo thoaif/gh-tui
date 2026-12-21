@@ -488,6 +488,7 @@ mod tests {
             author: "author".into(),
             base: "main".into(),
             head: format!("branch-{number}"),
+            base_oid: String::new(),
             head_oid: format!("{number:040x}"),
             is_draft: false,
             is_fork: false,

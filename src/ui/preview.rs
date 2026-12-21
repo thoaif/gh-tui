@@ -4,7 +4,7 @@
 //! session.
 //!
 //! An issue shows every comment. A pull request shows its comments, its reviews with the
-//! threads each started, and its runs of commits, but not its changed files. Resolved
+//! threads each started, and its runs of commits. A thread links to its line in Files. Resolved
 //! threads and what bots wrote fold to one line each, and `z` unfolds them. A note on the
 //! pull request sits where its basis puts it in the timeline.
 //!
@@ -30,7 +30,7 @@ use ratatui_gfm::{DynamicImage, Item, Options, Page, Picker, ProtocolType, Sourc
 use super::tab::Id;
 use super::text::{fit, truncate, wrap};
 use super::theme::{self, Palette};
-use super::{App, ItemKind, ago, day};
+use super::{Action, App, Hit, ItemKind, ago, day};
 use crate::github::{self, PictureLink};
 use crate::model::{
     Checks, Commit, Conversation, Found, FoundItem, IssueComment, ReviewPost, ReviewState,
@@ -68,6 +68,8 @@ pub(super) fn panic_is_guarded() -> bool {
 /// The conversation of one item of a page.
 pub(super) struct Preview {
     subject: Subject,
+    /// A push or reopening the page starts a new read with its own tag.
+    tag: u64,
     /// Open in the TUI, which lists only open items. A page of one item read by its
     /// number can be of one that is closed or merged.
     state: State,
@@ -104,6 +106,16 @@ impl Preview {
 
     pub(super) fn is_pull(&self) -> bool {
         self.subject.is_pull()
+    }
+
+    pub(super) fn conversation(&self) -> Option<&Conversation> {
+        match &self.subject {
+            Subject::Pull {
+                conversation: Some(Ok(talk)),
+                ..
+            } => Some(talk),
+            _ => None,
+        }
     }
 
     /// How the item ended, as GitHub names and colours it: `None` while it is open.
@@ -193,6 +205,25 @@ struct Built {
     status: Option<String>,
     page: Page,
     keys: Vec<String>,
+    /// One per thread, including a gap for one hidden by a folded bot review.
+    thread_links: Vec<Option<ThreadLink>>,
+}
+
+/// The path and line of a thread. Keep the item because pictures above it can grow.
+struct ThreadLink {
+    item: usize,
+    width: u16,
+}
+
+/// The order used both for conversation links and for threads in Files.
+pub(super) fn threads(talk: &Conversation) -> impl Iterator<Item = &ReviewThread> {
+    talk.timeline
+        .iter()
+        .flat_map(|item| match item {
+            TimelineItem::Review(review) => review.threads.as_slice(),
+            _ => &[],
+        })
+        .chain(&talk.loose_threads)
 }
 
 /// What the background sends back.
@@ -238,6 +269,21 @@ pub(super) struct Pictures {
 }
 
 impl Pictures {
+    fn ask(&self, repo: &str, subject: &Subject, tag: u64) {
+        let (number, pull) = (subject.number(), subject.is_pull());
+        let send = self.send.clone();
+        let repo = repo.to_owned();
+        std::thread::spawn(move || {
+            let why = |e: anyhow::Error| format!("{e:#}");
+            let loaded = if pull {
+                Loaded::Conversation(tag, github::fetch_conversation(&repo, number).map_err(why))
+            } else {
+                Loaded::Thread(number, github::fetch_thread(&repo, number).map_err(why))
+            };
+            let _ = send.send(loaded);
+        });
+    }
+
     pub fn new() -> Self {
         let (send, receive) = mpsc::channel();
         Self {
@@ -332,29 +378,48 @@ impl App {
             }
             _ => {}
         }
-        let (number, pull) = (subject.number(), subject.is_pull());
+        self.last_tag += 1;
+        let tag = self.last_tag;
         if !headless {
-            let send = self.pictures.send.clone();
-            let repo = self.repo.clone();
-            std::thread::spawn(move || {
-                let why = |e: anyhow::Error| format!("{e:#}");
-                let loaded = if pull {
-                    Loaded::Conversation(
-                        number,
-                        github::fetch_conversation(&repo, number).map_err(why),
-                    )
-                } else {
-                    Loaded::Thread(number, github::fetch_thread(&repo, number).map_err(why))
-                };
-                let _ = send.send(loaded);
-            });
+            self.pictures.ask(&self.repo, &subject, tag);
         }
         Preview {
             subject,
+            tag,
             state,
             unfolded: false,
             top: 0,
             page: None,
+        }
+    }
+
+    /// A push or a new base can move the lines of a review thread. Keep the tab and its
+    /// scroll position, but discard its old text and any reply still on the way.
+    pub(super) fn refresh_talks(&mut self) {
+        if self.read_only_page() {
+            return;
+        }
+        let Some(page) = &mut self.page else { return };
+        for talk in &mut page.talks {
+            let Subject::Pull { row, conversation } = &mut talk.subject else {
+                continue;
+            };
+            let Some(latest) = self.rows.iter().find(|r| r.pr.number == row.pr.number) else {
+                continue;
+            };
+            if latest.pr.head_oid == row.pr.head_oid && latest.pr.base_oid == row.pr.base_oid {
+                continue;
+            }
+            row.as_mut().clone_from(latest);
+            *conversation = None;
+            talk.page = None;
+            self.last_tag += 1;
+            talk.tag = self.last_tag;
+            if self.live {
+                self.pictures.ask(&self.repo, &talk.subject, talk.tag);
+            } else {
+                self.pictures.given_conversations.remove(&row.pr.number);
+            }
         }
     }
 
@@ -371,7 +436,11 @@ impl App {
         self.pictures
             .given_conversations
             .insert(number, conversation.clone());
-        self.conversation_read(number, Ok(conversation));
+        if let Some(page) = &self.page
+            && let Some(part) = page.part_of(number)
+        {
+            self.conversation_read(page.talks[part].tag, Ok(conversation));
+        }
     }
 
     /// Draws pictures for the terminal `picker` describes. The TUI asks the terminal at
@@ -401,14 +470,15 @@ impl App {
         }
     }
 
-    fn conversation_read(&mut self, number: u64, read: Result<Conversation, String>) {
-        for talk in self.talks_mut() {
-            if let Subject::Pull { row, conversation } = &mut talk.subject
-                && row.pr.number == number
-            {
-                *conversation = Some(read.clone());
-                talk.page = None;
-            }
+    fn conversation_read(&mut self, tag: u64, read: Result<Conversation, String>) {
+        if let Some(page) = &mut self.page
+            && let Some(talk) = page.talks.iter_mut().find(|talk| talk.tag == tag)
+            && let Subject::Pull { row, conversation } = &mut talk.subject
+        {
+            let number = row.pr.number;
+            *conversation = Some(read);
+            talk.page = None;
+            self.invalidate_diff(number);
         }
     }
 
@@ -438,7 +508,7 @@ impl App {
         for loaded in loaded {
             match loaded {
                 Loaded::Thread(number, thread) => self.thread_read(number, thread),
-                Loaded::Conversation(number, read) => self.conversation_read(number, read),
+                Loaded::Conversation(tag, read) => self.conversation_read(tag, read),
                 Loaded::Picture(key, got) => self.picture_got(key, got),
             }
         }
@@ -493,6 +563,21 @@ impl App {
         let most = built.page.height().saturating_sub(area.height as usize);
         talk.top = talk.top.min(most);
         built.page.render(area, frame.buffer_mut(), talk.top);
+        let mut items = built.page.item_rows().enumerate();
+        for (index, link) in built.thread_links.iter().enumerate() {
+            let Some(link) = link else { continue };
+            let Some((_, row)) = items.find(|(i, _)| *i == link.item) else {
+                break;
+            };
+            if row >= talk.top + usize::from(area.height) {
+                break;
+            }
+            if row >= talk.top {
+                let y = area.y + (row - talk.top) as u16;
+                let at = Rect::new(area.x + BAR as u16, y, link.width, 1);
+                self.hits.push((at, Hit::Act(Action::DiffLine(index))));
+            }
+        }
         (talk.top, most)
     }
 
@@ -561,6 +646,7 @@ impl App {
         };
         let status = status.map(str::to_owned);
         let mut jobs = Vec::new();
+        let mut thread_links = Vec::new();
         let items = match &talk.subject {
             Subject::Issue {
                 row,
@@ -569,7 +655,14 @@ impl App {
             Subject::Pull {
                 row,
                 conversation: Some(Ok(conversation)),
-            } => self.pull_items(&pen, row, conversation, unfolded, &mut jobs),
+            } => self.pull_items(
+                &pen,
+                row,
+                conversation,
+                unfolded,
+                &mut jobs,
+                &mut thread_links,
+            ),
             _ => return,
         };
         let mut page = Page::new(items, width, &gfm);
@@ -583,6 +676,7 @@ impl App {
                 status,
                 page,
                 keys,
+                thread_links,
             });
         }
     }
@@ -733,6 +827,7 @@ impl App {
         talk: &Conversation,
         unfolded: bool,
         jobs: &mut Vec<Job>,
+        thread_links: &mut Vec<Option<ThreadLink>>,
     ) -> Vec<Item> {
         let (p, width) = (&pen.p, pen.width());
         let number = row.pr.number;
@@ -791,7 +886,7 @@ impl App {
                     add_post(&mut items, jobs, text, pen, width, None);
                 }
                 TimelineItem::Review(review) => {
-                    add_review(&mut items, jobs, pen, review, unfolded, since);
+                    add_review(&mut items, jobs, pen, review, unfolded, since, thread_links);
                 }
             }
             if place == Some(index + 1) {
@@ -813,7 +908,14 @@ impl App {
             items.push(Item::Line(Line::from(rule(head, width, p.surface1))));
             for thread in &talk.loose_threads {
                 items.push(blank());
-                add_thread(&mut items, jobs, pen, thread, unfolded, since);
+                thread_links.push(add_thread(
+                    &mut items,
+                    jobs,
+                    pen,
+                    thread,
+                    unfolded,
+                    ThreadIn::Talk(since),
+                ));
             }
         }
         if let Some(record) = record
@@ -824,7 +926,7 @@ impl App {
         }
         items.push(blank());
         items.push(Item::Line(Line::styled(
-            format!("End of #{number}. o opens the changed files on GitHub."),
+            format!("End of #{number}. Tab shows the changed files."),
             p.overlay0,
         )));
         items
@@ -995,6 +1097,7 @@ fn add_review(
     review: &ReviewPost,
     unfolded: bool,
     since: Option<Timestamp>,
+    thread_links: &mut Vec<Option<ThreadLink>>,
 ) {
     let p = &pen.p;
     let (words, style) = match review.state {
@@ -1010,6 +1113,7 @@ fn add_review(
             hint = format!("{n} {}", if n == 1 { "thread" } else { "threads" });
         }
         items.push(folded(pen, &review.by, Some(words), &hint));
+        thread_links.extend(review.threads.iter().map(|_| None));
         return;
     }
     let new = since.is_some_and(|since| review.by.at > since);
@@ -1026,26 +1130,88 @@ fn add_review(
     }
     for thread in &review.threads {
         items.push(blank());
-        add_thread(items, jobs, pen, thread, unfolded, since);
+        thread_links.push(add_thread(
+            items,
+            jobs,
+            pen,
+            thread,
+            unfolded,
+            ThreadIn::Talk(since),
+        ));
     }
 }
 
-/// Adds a review thread: one line when it is resolved, unless `unfolded`; else a frame
-/// with its place, the diff it is on, and each comment, marked new when it came after
-/// `since`.
+enum ThreadIn {
+    /// Show the last few lines of code and mark comments after a stale note.
+    Talk(Option<Timestamp>),
+    /// The code is already above the thread.
+    Files,
+}
+
+impl App {
+    /// The conversation's frame under the code in Files. A picture keeps its caption.
+    pub(super) fn diff_thread(
+        &self,
+        thread: &ReviewThread,
+        width: u16,
+        p: &Palette,
+        theme: &ratatui_gfm::Theme,
+        unfolded: bool,
+    ) -> Vec<Line<'static>> {
+        let pen = Pen {
+            options: Options {
+                width,
+                theme,
+                repo: Some(&self.repo),
+            },
+            p: *p,
+            now: self.now(),
+            viewer: &self.viewer,
+            pictures_shown: false,
+            status: ("", None),
+            open: true,
+        };
+        let mut items = Vec::new();
+        add_thread(
+            &mut items,
+            &mut Vec::new(),
+            &pen,
+            thread,
+            unfolded,
+            ThreadIn::Files,
+        );
+        items
+            .into_iter()
+            .map(|item| match item {
+                Item::Line(line) => line,
+                Item::Picture(_) => Line::from(vec![
+                    Span::styled(" │ ", p.surface2),
+                    Span::styled("[picture]", p.overlay1),
+                ]),
+            })
+            .collect()
+    }
+}
+
+/// A resolved thread folds to one line. The conversation links its path to Files
+/// when GitHub still knows which line it belongs to.
 fn add_thread(
     items: &mut Vec<Item>,
     jobs: &mut Vec<Job>,
     pen: &Pen,
     thread: &ReviewThread,
     unfolded: bool,
-    since: Option<Timestamp>,
-) {
+    location: ThreadIn,
+) -> Option<ThreadLink> {
     let (p, width) = (&pen.p, pen.width());
     let place = match thread.line {
         Some(line) => format!("{}:{line}", thread.path),
         None => thread.path.clone(),
     };
+    let link = (thread.line.is_some() && !thread.outdated && width > BAR).then(|| ThreadLink {
+        item: items.len(),
+        width: super::text::width(&place).min(width - BAR) as u16,
+    });
     if thread.resolved && !unfolded {
         let n = thread.comments.len();
         let line = vec![
@@ -1060,7 +1226,7 @@ fn add_thread(
             ),
         ];
         items.push(Item::Line(Line::from(fit(line, width))));
-        return;
+        return link;
     }
     let mut top = vec![
         Span::styled(" ┌ ", p.surface2),
@@ -1075,7 +1241,42 @@ fn add_thread(
     items.push(Item::Line(Line::from(fit(top, width))));
     let bar = || Span::styled(" │ ", p.surface2);
     let inner = width.saturating_sub(BAR).max(1);
-    let hunk: Vec<&str> = thread.hunk.lines().collect();
+    let since = match location {
+        ThreadIn::Talk(since) => {
+            add_hunk(items, &thread.hunk, inner, p);
+            since
+        }
+        ThreadIn::Files => None,
+    };
+    let replaced = replaced_lines(&thread.hunk, thread.lines);
+    for (index, (by, text)) in thread.comments.iter().enumerate() {
+        if index > 0 || matches!(location, ThreadIn::Talk(_)) {
+            items.push(Item::Line(Line::from(vec![bar()])));
+        }
+        let new = since.is_some_and(|since| by.at > since);
+        let head = byline(pen, by, None, new, inner);
+        items.push(Item::Line(Line::from([vec![bar()], head.spans].concat())));
+        let text = Text {
+            markdown: with_suggestions(&text.markdown, &replaced),
+            html: text.html.clone(),
+        };
+        let mut post = Vec::new();
+        add_post(&mut post, jobs, &text, pen, inner, None);
+        items.extend(post.into_iter().map(|item| match item {
+            Item::Line(line) => {
+                let style = line.style;
+                Item::Line(Line::from([vec![bar()], line.spans].concat()).style(style))
+            }
+            picture => picture,
+        }));
+    }
+    let bottom = "─".repeat(12.min(width.saturating_sub(2)));
+    items.push(Item::Line(Line::styled(format!(" └{bottom}"), p.surface2)));
+    link
+}
+
+fn add_hunk(items: &mut Vec<Item>, hunk: &str, inner: usize, p: &Palette) {
+    let hunk: Vec<&str> = hunk.lines().collect();
     let shown: Vec<&str> = if hunk.len() > HUNK_LINES {
         let mut shown = vec![hunk[0]];
         shown.extend(&hunk[hunk.len() - (HUNK_LINES - 1)..]);
@@ -1096,32 +1297,10 @@ fn add_thread(
         let text = truncate(&format!(" {}", line.replace('\t', "    ")), inner);
         let text = format!("{text:inner$}");
         items.push(Item::Line(Line::from(vec![
-            bar(),
+            Span::styled(" │ ", p.surface2),
             Span::styled(text, Style::new().fg(color).bg(p.mantle)),
         ])));
     }
-    let replaced = replaced_lines(&thread.hunk, thread.lines);
-    for (by, text) in &thread.comments {
-        items.push(Item::Line(Line::from(vec![bar()])));
-        let new = since.is_some_and(|since| by.at > since);
-        let head = byline(pen, by, None, new, inner);
-        items.push(Item::Line(Line::from([vec![bar()], head.spans].concat())));
-        let text = Text {
-            markdown: with_suggestions(&text.markdown, &replaced),
-            html: text.html.clone(),
-        };
-        let mut post = Vec::new();
-        add_post(&mut post, jobs, &text, pen, inner, None);
-        items.extend(post.into_iter().map(|item| match item {
-            Item::Line(line) => {
-                let style = line.style;
-                Item::Line(Line::from([vec![bar()], line.spans].concat()).style(style))
-            }
-            picture => picture,
-        }));
-    }
-    let bottom = "─".repeat(12.min(width.saturating_sub(2)));
-    items.push(Item::Line(Line::styled(format!(" └{bottom}"), p.surface2)));
 }
 
 /// Adds a note on the pull request: who wrote it when, its text, and whether anything came
@@ -1574,6 +1753,7 @@ impl Preview {
         let mut row = rules::issue_row(&issues.issues[0], now, 30);
         row.issue.number = number;
         Self {
+            tag: 0,
             subject: Subject::Issue {
                 row: Box::new(row),
                 thread: None,
@@ -1589,6 +1769,99 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn conversation() -> Conversation {
+        let json = include_str!("../../tests/fixtures/pull-104.json");
+        github::parse_conversation("acme/rocket", 104, json).unwrap()
+    }
+
+    fn app(name: &str) -> App {
+        let path = std::env::temp_dir().join(format!("gh-tui-{name}-{}.json", std::process::id()));
+        let mut app = App::new(
+            "acme/rocket".to_owned(),
+            &crate::config::Config::default(),
+            path,
+        )
+        .unwrap();
+        app.set_headless("2026-12-08T09:00:00Z".parse().unwrap());
+        let json = include_str!("../../tests/fixtures/rocket.json");
+        let snapshot = github::parse("acme/rocket", json, app.now()).unwrap();
+        app.rows = units::rows(&snapshot, &app.rules);
+        let talk = app.talk_of(Id::pr(104)).unwrap();
+        app.show_page(talk.id(), vec![talk], None);
+        app
+    }
+
+    #[test]
+    fn a_push_replaces_the_conversation_even_if_the_previous_read_finishes_last() {
+        let mut app = app("thread-after-push");
+        let old = app.page.as_ref().unwrap().talks[0].tag;
+        let row = app
+            .rows
+            .iter_mut()
+            .find(|row| row.pr.number == 104)
+            .unwrap();
+        row.pr.head_oid.push('a');
+        app.refresh_talks();
+        app.show_conversation(104, conversation());
+        app.conversation_read(old, Err("late".to_owned()));
+        let talk = &app.page.as_ref().unwrap().talks[0];
+        assert_eq!(threads(talk.conversation().unwrap()).count(), 3);
+    }
+
+    #[test]
+    fn only_a_current_threads_header_links_to_files_even_after_a_folded_review() {
+        let mut app = app("thread-links");
+        let mut talk = conversation();
+        talk.body.markdown = "src/tracker/cache.rs:31".to_owned();
+        for item in &mut talk.timeline {
+            if let TimelineItem::Review(review) = item {
+                review.by.is_bot = true;
+            }
+        }
+        let mut loose = threads(&talk).nth(1).unwrap().clone();
+        talk.loose_threads.push(loose.clone());
+        loose.line = None;
+        talk.loose_threads.push(loose);
+        app.show_conversation(104, talk);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 80)).unwrap();
+        let p = app.palette;
+        term.draw(|frame| {
+            app.render_talk(frame, 0, frame.area(), &p, false);
+        })
+        .unwrap();
+        let [(at, Hit::Act(Action::DiffLine(3)))] = app.hits.as_slice() else {
+            panic!("only the loose thread on line 31 has a link");
+        };
+        let row: String = (0..at.right())
+            .map(|x| term.backend().buffer()[(x, at.y)].symbol())
+            .collect();
+        assert_eq!(row, " ┌ src/tracker/cache.rs:31");
+        assert_eq!(at.x, BAR as u16);
+    }
+
+    #[test]
+    fn files_draws_the_suggestion_and_caption_without_repeating_the_hunk() {
+        let app = app("thread-in-files");
+        let p = app.palette;
+        let theme = gfm_theme(&p, true, true);
+        let talk = conversation();
+        let mut thread = threads(&talk).next().unwrap().clone();
+        assert_eq!(app.diff_thread(&thread, 80, &p, &theme, false).len(), 1);
+        thread.comments[0].1.markdown =
+            "Try:\n\n```suggestion\n    frames: VecDeque<Frame>,\n```\n\n![Frame times](plot.png)"
+                .to_owned();
+        let lines = app.diff_thread(&thread, 80, &p, &theme, true);
+        let text = lines
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("-    frames: Vec<Frame>,"), "{text}");
+        assert!(text.contains("+    frames: VecDeque<Frame>,"), "{text}");
+        assert!(text.contains("Frame times"), "{text}");
+        assert!(!text.contains("@@"), "{text}");
+    }
 
     #[test]
     fn a_panic_in_guarded_work_is_an_error() {

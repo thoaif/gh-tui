@@ -324,17 +324,146 @@ impl App {
 
 /// `Checklist ━━━━━━── 3 of 5`: how much of the whole checklist is ticked, in `width`.
 fn checklist(contents: &Contents, width: usize, p: &super::theme::Palette) -> Line<'static> {
-    let (ticked, tasks) = (contents.ticked, contents.tasks);
+    progress("Checklist", contents.ticked, contents.tasks, width, p)
+}
+
+fn progress(
+    label: &str,
+    ticked: usize,
+    tasks: usize,
+    width: usize,
+    p: &super::theme::Palette,
+) -> Line<'static> {
     let said = format!(" {ticked} of {tasks}");
-    let bar = width.saturating_sub("Checklist ".len() + said.len());
+    let bar = width.saturating_sub(label.len() + 1 + said.len());
     let done = bar * ticked / tasks.max(1);
     let color = if ticked == tasks { p.green } else { p.text };
     Line::from(vec![
-        Span::styled("Checklist ", p.overlay1),
+        Span::styled(format!("{label} "), p.overlay1),
         Span::styled("━".repeat(done), p.green),
         Span::styled("─".repeat(bar - done), p.surface2),
         Span::styled(said, color),
     ])
+}
+
+impl App {
+    pub(super) fn files_panel(&mut self, frame: &mut Frame, area: Rect, over: bool) {
+        use super::diff::{Command, Entry};
+        use crate::model::ViewedState;
+        let p = self.palette;
+        let Some(page) = &self.page else { return };
+        let Some(super::diff::Panel {
+            entries,
+            files,
+            info,
+            current,
+            count,
+            threads,
+        }) = page.diff().and_then(|tab| tab.panel())
+        else {
+            return;
+        };
+        let id = page.open_id();
+        let part = page.open_part();
+        let mut block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(if over { p.lavender } else { p.surface2 }))
+            .title(Line::styled(" Files ", Style::new().fg(p.text).bold()))
+            .style(Style::new().bg(p.base));
+        if over {
+            block = block.title_top(Line::styled(" esc ", p.overlay1).right_aligned());
+            self.hits.push((area, Hit::Nothing));
+        }
+        let inner = block.inner(area).inner(Margin::new(1, 0));
+        frame.render_widget(Clear, area);
+        frame.render_widget(block, area);
+        if inner.height < 5 || inner.width < 10 {
+            return;
+        }
+        let width = inner.width as usize;
+        let row = |y| Rect {
+            y,
+            height: 1,
+            ..inner
+        };
+        let status = row(inner.y);
+        frame.render_widget(Line::from(self.status_spans(id, width)), status);
+        self.hits
+            .push((status, Hit::Act(Action::PageTab(Open::Talk(part)))));
+        let rule = Line::styled("─".repeat(width), p.surface1);
+        frame.render_widget(rule.clone(), row(inner.y + 1));
+        frame.render_widget(rule, row(inner.bottom() - 2));
+        frame.render_widget(
+            progress("Viewed", count, files.len(), width, &p),
+            row(inner.bottom() - 1),
+        );
+
+        let selected = entries
+            .iter()
+            .position(|e| *e == Entry::File(current))
+            .unwrap_or(0);
+        let height = inner.height as usize - 4;
+        let first = selected
+            .saturating_sub(height / 2)
+            .min(entries.len().saturating_sub(height));
+        for (y, entry) in (inner.y + 2..inner.bottom() - 2).zip(entries.iter().skip(first)) {
+            let at = row(y);
+            let i = match entry {
+                Entry::Folder(dir) => {
+                    frame.render_widget(Line::styled(truncate(dir, width), p.overlay1), at);
+                    continue;
+                }
+                Entry::File(i) => *i,
+            };
+            let file = &files[i];
+            let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+            let (letter, color) = match file.status.as_str() {
+                "added" => ("A", p.green),
+                "removed" => ("D", p.red),
+                "renamed" => ("R", p.blue),
+                _ => ("M", p.yellow),
+            };
+            let (mark, mark_color) = match info.viewed.get(&file.path) {
+                Some(ViewedState::Viewed) => (" ✓", p.green),
+                Some(ViewedState::Dismissed) => (" ◐", p.yellow),
+                _ => ("  ", p.overlay1),
+            };
+            let mut end = vec![
+                Span::styled(format!(" +{}", file.additions), p.green),
+                Span::styled(format!(" −{}", file.deletions), p.red),
+                Span::styled(mark, mark_color),
+            ];
+            if let Some(&n) = threads.get(i).filter(|&&n| n > 0) {
+                end.insert(
+                    0,
+                    Span::styled(
+                        format!(" {n} thread{}", if n == 1 { "" } else { "s" }),
+                        p.subtext0,
+                    ),
+                );
+            }
+            let on = i == current;
+            if on {
+                frame.render_widget(Line::styled("▌", p.lavender), Rect::new(at.x - 1, y, 1, 1));
+            }
+            let style = if on {
+                Style::new().fg(p.lavender).bold()
+            } else {
+                Style::new().fg(p.text)
+            };
+            let mut spans = super::text::pad(
+                vec![
+                    Span::styled(format!(" {letter} "), color),
+                    Span::styled(name.to_owned(), style),
+                ],
+                width.saturating_sub(super::text::spans_width(&end)),
+            );
+            spans.extend(end);
+            frame.render_widget(Line::from(spans), at);
+            self.hits
+                .push((at, Hit::Act(Action::Diff(Command::File(i)))));
+        }
+    }
 }
 
 #[cfg(test)]

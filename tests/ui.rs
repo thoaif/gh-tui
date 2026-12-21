@@ -1548,6 +1548,10 @@ fn p_previews_an_issue_rendered_with_its_comments() {
     issues(&mut screen);
     screen.keys("jjjjjp");
     assert!(screen.has(" Issue #88 "), "{}", screen.text());
+    assert!(
+        !screen.has("1 #88") && !screen.has("tab next"),
+        "an issue without notes has one tab"
+    );
     assert!(screen.has("#88  kai opened 12 d ago  ·  2 comments  ·  bug, fusion"));
     assert!(screen.has("Fix Open   #108 will close it   assigned to cy"));
     assert!(screen.has("What happens"));
@@ -1655,7 +1659,7 @@ fn p_previews_a_pull_request_with_its_reviews_and_threads() {
         "a bot's comment folds"
     );
     assert!(!screen.has("96.4%"));
-    assert!(screen.has("End of #104. o opens the changed files on GitHub."));
+    assert!(screen.has("End of #104. Tab shows the changed files."));
     assert!(screen.has("z unfold"), "{}", screen.text());
 
     screen.keys("z");
@@ -3348,12 +3352,12 @@ fn n_opens_the_units_page_on_the_first_note_of_the_part_in_focus() {
         screen.text()
     );
     assert!(
-        screen.has("1 #88 │ 2 triage ┃ 3 #108 │ 4 review │ 5 fixes.patch │ 6 shot.png"),
+        screen.has("1 #88 │ 2 triage ┃ 3 #108 │ 4 Files │ 5 review │ 6 fixes.patch │ 7 shot.png"),
         "each part's conversation, then its files: {}",
         screen.text()
     );
     assert_eq!(
-        screen.color("4 review"),
+        screen.color("5 review"),
         Color::Rgb(0xb4, 0xbe, 0xfe),
         "the first file of #108, in focus, is open, in lavender"
     );
@@ -3394,7 +3398,7 @@ fn n_opens_the_units_page_on_the_first_note_of_the_part_in_focus() {
         "the contents name the part: {}",
         screen.text()
     );
-    screen.keys("6");
+    screen.keys("7");
     assert!(
         screen.has("It is not text, so it has no page here."),
         "{}",
@@ -3431,7 +3435,7 @@ fn e_edits_the_open_file_and_a_file_that_changes_is_read_again_in_its_place() {
     screen.keys("e");
     assert!(screen.has("Added by the editor."), "{}", screen.text());
 
-    screen.keys("4jjjj");
+    screen.keys("5jjjj");
     let place = page_top(&screen);
     assert!(screen.has("Point 9."), "{}", screen.text());
     let review = dir.join("notes/files/PR-108/review.md");
@@ -3456,7 +3460,7 @@ fn n_on_one_item_sends_it_alone_and_says_when_it_has_no_folder() {
     screen.keys("N");
     assert!(screen.has(" Pull request #108 "), "{}", screen.text());
     assert!(
-        screen.has("1 #108 │ 2 review │ 3 fixes.patch │ 4 shot.png"),
+        screen.has("1 #108 │ 2 Files │ 3 review │ 4 fixes.patch │ 5 shot.png"),
         "#88's file is not for this page: {}",
         screen.text()
     );
@@ -3511,7 +3515,7 @@ fn p_shows_the_page_with_its_tabs_and_the_details_beside_them() {
     );
     assert!(screen.has("esc back to List"), "{text}");
     assert!(
-        screen.has(" 1 #108 │ 2 review │ 3 fixes.patch │ 4 shot.png"),
+        screen.has(" 1 #108 │ 2 Files 3 │ 3 review │ 4 fixes.patch │ 5 shot.png"),
         "{text}"
     );
     assert!(screen.has("╭ Conversation "), "{text}");
@@ -3527,7 +3531,7 @@ fn p_shows_the_page_with_its_tabs_and_the_details_beside_them() {
     assert!(screen.has("│   review "), "{text}");
     assert!(screen.has("│   tab or a click opens one"), "{text}");
     assert!(screen.has("e fields") && screen.has("z unfold"), "{text}");
-    screen.keys("2");
+    screen.keys("3");
     assert!(
         screen.has("e edit"),
         "the keys follow the tab: {}",
@@ -3537,7 +3541,7 @@ fn p_shows_the_page_with_its_tabs_and_the_details_beside_them() {
     screen.keys("1y");
     assert!(screen.has("Copied the link to #108"), "{}", screen.text());
 
-    screen.keys("2");
+    screen.keys("3");
     assert!(screen.has("╭ review.md "), "{}", screen.text());
     assert!(
         screen.has("╭ Contents "),
@@ -3609,7 +3613,7 @@ fn p_on_a_unit_shows_each_parts_tabs_and_the_details_follow_the_open_part() {
     assert!(screen.has(" Issue #88 ← #108 "), "{}", screen.text());
     assert!(screen.has("esc back to Work"), "{}", screen.text());
     assert!(
-        screen.has("1 #88 │ 2 triage ┃ 3 #108 │ 4 review │ 5 fixes.patch │ 6 shot.png"),
+        screen.has("1 #88 │ 2 triage ┃ 3 #108 │ 4 Files │ 5 review │ 6 fixes.patch │ 7 shot.png"),
         "{}",
         screen.text()
     );
@@ -3643,19 +3647,19 @@ fn p_on_a_unit_shows_each_parts_tabs_and_the_details_follow_the_open_part() {
 }
 
 #[test]
-fn a_page_without_files_has_no_tab_row() {
+fn a_pull_request_has_files_even_without_a_preview_plugin() {
     let mut screen = Screen::new("page-plain", 132, 40);
     screen.keys("jjjp");
     assert!(screen.has(" Pull request #104 "), "{}", screen.text());
-    assert!(!screen.has("1 #104"), "no tabs: {}", screen.text());
-    assert!(!screen.has("tab next"), "{}", screen.text());
+    assert!(screen.has("1 #104 │ 2 Files 3"), "{}", screen.text());
+    assert!(screen.has("tab next"), "{}", screen.text());
     let plugins = fixture_plugins();
     let mut screen = Screen::with_plugins("page-no-preview", 132, 40, &plugins);
     screen.keys("jjjp");
     assert!(screen.has(" Pull request #104 "), "{}", screen.text());
     assert!(
-        !screen.has("1 #104"),
-        "a plugin without preview adds none: {}",
+        screen.has("1 #104 │ 2 Files 3") && !screen.has("Files 3 │ 3"),
+        "a plugin without preview adds no tabs: {}",
         screen.text()
     );
 }
@@ -3762,7 +3766,7 @@ esac
     std::thread::sleep(std::time::Duration::from_millis(400));
     screen.app.take_events();
     screen.draw();
-    assert!(screen.has("2 of-105"), "{}", screen.text());
+    assert!(screen.has("3 of-105"), "{}", screen.text());
     assert!(
         !screen.has("of-104"),
         "#104's answer came to nothing: {}",
@@ -3862,7 +3866,7 @@ fn note_top(screen: &Screen) -> String {
 fn a_notes_contents_stand_beside_it_and_mark_the_section_it_is_in() {
     let (mut screen, dir) = review_page("contents", 132, 40);
     assert!(screen.has("╭ Details "), "the conversation has the details");
-    screen.keys("2");
+    screen.keys("3");
     let text = screen.text();
     assert!(screen.has("╭ Contents "), "{text}");
     assert!(screen.has("│ #108  Not Reviewed   ✓ checks"), "{text}");
@@ -3929,17 +3933,17 @@ fn a_notes_contents_stand_beside_it_and_mark_the_section_it_is_in() {
 #[test]
 fn a_patchs_contents_are_its_files_and_a_note_may_have_no_checklist_or_headings() {
     let (mut screen, dir) = review_page("contents-kinds", 132, 30);
-    screen.keys("3");
+    screen.keys("4");
     let text = screen.text();
     assert!(screen.has("╭ fixes.patch "), "{text}");
     let gimbal = screen.find(" tests/gimbal.rs ");
     let line = &screen.lines()[usize::from(gimbal.1)];
     assert!(line.contains("+2 −1"), "{line}");
     assert!(!screen.has("Checklist"), "{text}");
-    screen.keys("4");
+    screen.keys("5");
     assert!(screen.has("│▌Plain "), "{}", screen.text());
     assert!(!screen.has("Checklist"), "no checklist, no foot");
-    screen.keys("5");
+    screen.keys("6");
     assert!(screen.has("│ No headings. "), "{}", screen.text());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -3947,7 +3951,7 @@ fn a_patchs_contents_are_its_files_and_a_note_may_have_no_checklist_or_headings(
 #[test]
 fn below_110_columns_enter_shows_the_contents_over_the_page() {
     let (mut screen, dir) = review_page("contents-narrow", 100, 30);
-    screen.keys("2");
+    screen.keys("3");
     assert!(!screen.has("╭ Contents "), "{}", screen.text());
     screen.press(KeyCode::Enter);
     assert!(screen.has("╭ Contents "), "{}", screen.text());
@@ -3969,7 +3973,7 @@ fn below_110_columns_enter_shows_the_contents_over_the_page() {
 #[test]
 fn slash_searches_the_open_tab_and_n_goes_between_matches_until_esc() {
     let (mut screen, dir) = review_page("contents-search", 132, 40);
-    screen.keys("2/overshoot");
+    screen.keys("3/overshoot");
     assert!(
         screen.has("/overshoot"),
         "typed in the key bar: {}",
@@ -4003,7 +4007,7 @@ fn slash_searches_the_open_tab_and_n_goes_between_matches_until_esc() {
 #[test]
 fn ctrl_d_and_ctrl_u_go_half_a_page() {
     let (mut screen, dir) = review_page("contents-half", 132, 24);
-    screen.keys("2");
+    screen.keys("3");
     let top = note_top(&screen);
     let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
     screen.send(ctrl('d'));
@@ -4057,7 +4061,7 @@ fn neovim_draws_the_notes_and_calls_back_for_tab_and_esc() {
     }
     let (mut screen, dir) = neovim_page("nvim-page", r#"["nvim", "--clean"]"#);
     assert!(screen.has("╭ Conversation "), "gh-tui's: {}", screen.text());
-    screen.keys("2");
+    screen.keys("3");
     let drawn = until(&mut screen, |s| s.has("│ # Rust review: acme/rocket #114"));
     assert!(drawn, "drawn by Neovim, as written: {}", screen.text());
     assert!(screen.has(" Neovim ╮"), "{}", screen.text());
@@ -4109,7 +4113,7 @@ fn neovim_draws_the_notes_and_calls_back_for_tab_and_esc() {
     let conversation = screen.find("1 #108");
     screen.click(conversation);
     assert!(screen.has("╭ Conversation "), "{}", screen.text());
-    screen.keys("2");
+    screen.keys("3");
     let back = until(&mut screen, |s| s.has("│ ## Minor"));
     assert!(
         back,
@@ -4129,7 +4133,7 @@ fn neovim_draws_the_notes_and_calls_back_for_tab_and_esc() {
 #[test]
 fn without_a_neovim_gh_tui_draws_the_notes_and_says_why() {
     let (mut screen, dir) = neovim_page("nvim-gone", r#"["not-there"]"#);
-    screen.keys("2");
+    screen.keys("3");
     assert!(
         screen.has("│ Rust review: acme/rocket #114"),
         "gh-tui's renderer: {}",
@@ -4266,9 +4270,11 @@ fn a_preview_alone_shows_only_its_own_files_and_keeps_them_read_only() {
     let records = dir.join("records.json");
     let found = found_pull(108, State::Open);
     let mut screen = Screen::alone_with(150, 40, found, records, Some(&dir));
-    assert!(until(&mut screen, |s| s
-        .has("1 #108 │ 2 review │ 3 fixes.patch │ 4 shot.png")));
+    assert!(until(&mut screen, |s| s.has(
+        "1 #108 │ 2 Files 3 │ 3 review │ 4 fixes.patch │ 5 shot.png"
+    )));
     assert!(screen.has("╭ Conversation ") && !screen.has("triage"));
+    screen.press(KeyCode::Tab);
     screen.press(KeyCode::Tab);
     assert!(screen.has("Review of #108"), "{}", screen.text());
     assert!(
@@ -4336,7 +4342,7 @@ fn a_preview_alone_gives_the_plugin_and_the_file_tab_the_same_final_status() {
             "pr",
             108,
             "Merged",
-            "2 review",
+            "3 review",
         ),
     ] {
         let mut screen = Screen::alone_with(132, 40, found, dir.join("records.json"), Some(&dir));
@@ -4348,7 +4354,7 @@ fn a_preview_alone_gives_the_plugin_and_the_file_tab_the_same_final_status() {
             "{}",
             screen.text()
         );
-        screen.press(KeyCode::BackTab);
+        screen.keys("1");
         assert!(screen.has("╭ Conversation "));
         let path = dir.join("notes/request");
         let request: serde_json::Value =
@@ -5178,4 +5184,378 @@ fn a_todo_added_before_the_first_read_stays_mine() {
     assert!(screen.has("Call cy"), "{}", screen.text());
     screen.take(Read::Loaded(Ok(fixture_pulls())));
     assert!(screen.has("Call cy"), "{}", screen.text());
+}
+
+#[test]
+fn files_follow_each_pull_conversation_and_wait_for_the_first_visit() {
+    let mut screen = Screen::new("files-loading", 132, 36);
+    screen.keys("jjjp");
+    assert!(screen.has("1 #104 │ 2 Files 3"), "{}", screen.text());
+    screen.press(KeyCode::Tab);
+    assert!(screen.has("Reading files"), "{}", screen.text());
+    screen.press(KeyCode::BackTab);
+    assert!(screen.has("╭ Conversation "));
+}
+
+#[test]
+fn the_files_tab_reads_github_on_demand_and_marks_the_current_path() {
+    // Only the child sees the stand-in gh. Other tests may run concurrently.
+    if std::env::var_os("GH_TUI_TEST_FILES").is_none() {
+        let dir = std::env::temp_dir().join(format!("gh-tui-files-{}", std::process::id()));
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let gh = dir.join("gh");
+        std::fs::write(&gh, include_str!("fixtures/files-gh.sh")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "the_files_tab_reads_github_on_demand_and_marks_the_current_path",
+                "--nocapture",
+            ])
+            .env(
+                "PATH",
+                format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("GH_TUI_TEST_FILES", &dir)
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.success());
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("GH_TUI_TEST_FILES").unwrap());
+    assert_eq!(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .next()
+            .as_ref(),
+        Some(&dir)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("gh")).unwrap(),
+        include_str!("fixtures/files-gh.sh")
+    );
+    let mut screen = Screen::new("files", 132, 36);
+    screen.app.start_diff_worker();
+    screen.keys("jjjp");
+    assert!(!dir.join("calls").exists());
+    screen.press(KeyCode::Tab);
+    assert!(until(&mut screen, |s| s.has("@@ -20")), "{}", screen.text());
+    navigate_files(&mut screen);
+    choose_changes(&mut screen);
+    mark_files(&mut screen, &dir);
+    refresh_files(&mut screen, &dir);
+    preview_files(&dir);
+    check_revisions(&dir);
+}
+
+fn navigate_files(screen: &mut Screen) {
+    assert!(screen.has("All 3 commits"));
+    assert!(screen.has("1 of 3 viewed"));
+    assert!(screen.has("changed since last view"));
+    assert!(screen.has("1 thread"));
+    assert!(screen.has("cache.rs:22  resolved"));
+    assert!(!screen.has("Bounded at 4 frames."));
+    assert!(screen.has("cache.rs:31"));
+    assert!(!screen.has("mod.rs:99"));
+    assert_eq!(
+        screen.find("frame.exposure_us").1 + 1,
+        screen.find("cache.rs:31").1
+    );
+    screen.click(screen.find("cache.rs:22"));
+    assert!(screen.has("Bounded at 4 frames."));
+    screen.click(screen.find("cache.rs:22"));
+    screen.keys("c");
+    assert!(screen.has("Bounded at 4 frames."));
+    screen.keys("c");
+    assert_eq!(screen.find("cache.rs:31").1, 7);
+    screen.keys("c");
+    assert_eq!(screen.find("cache.rs:22").1, 7);
+    screen.keys("C");
+    assert_eq!(screen.find("cache.rs:31").1, 7);
+    screen.keys("g}}");
+    assert!(!screen.has("@@ -20"));
+    assert!(screen.has("@@ -29"));
+    screen.keys("{");
+    assert!(screen.has("@@ -20"));
+    screen.keys("J");
+    assert!(screen.has("▸ src/tracker/mod.rs"));
+    assert!(!screen.has("self.fix(frame)"));
+    screen.keys("z");
+    assert!(screen.has("self.fix(frame)"));
+    screen.keys("K");
+    screen.click(screen.find("A tracker.rs"));
+    assert!(screen.has("▾ tests/tracker.rs"));
+    assert!(!screen.has("@@ -20"));
+    screen.app.handle(&Event::Key(KeyEvent::new(
+        KeyCode::Char('G'),
+        KeyModifiers::NONE,
+    )));
+    screen.keys("s");
+    assert!(screen.has("fn test_cache()"));
+    screen.keys("g");
+    assert!(screen.has("split  ·") && !screen.has("╭ Files ─"));
+    assert_eq!(
+        screen.find("frame.gain").1,
+        screen.find("frame.exposure_us").1
+    );
+    screen.keys("s");
+    screen.keys("/exposure_us");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("1 of 1"));
+    let y = screen.find("frame.exposure_us").1;
+    assert_eq!(screen.terminal.backend().buffer()[(1, y)].symbol(), "▌");
+    screen.press(KeyCode::Esc);
+    screen.keys("1g");
+    screen.click(screen.find("cache.rs:31"));
+    assert_eq!(screen.find("frame.exposure_us").1, 7, "{}", screen.text());
+    assert_eq!(screen.find("cache.rs:31").1, 8);
+}
+
+fn choose_changes(screen: &mut Screen) {
+    screen.keys("gd");
+    assert!(
+        until(screen, |s| s.has("1 commit   +1")),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("bob asked for changes here"));
+    screen.press(KeyCode::Down);
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("Since your review") && screen.has("cache.rs:31"));
+    assert!(!screen.has("cache.rs:22"));
+    screen.keys("dG");
+    screen.press(KeyCode::Enter);
+    screen.keys("1g");
+    screen.click(screen.find("cache.rs:31"));
+    // The earlier commit reply must not replace the target of the link.
+    screen.keys("d");
+    assert!(screen.has("Which changes") && screen.has("All 3 commits"));
+    screen.keys("G");
+    screen.press(KeyCode::Enter);
+    assert!(until(screen, |s| s.has("fn first()")), "{}", screen.text());
+    assert!(
+        !screen.has("cache.rs:31"),
+        "The same line number in a historical revision"
+    );
+    screen.keys("dg");
+    screen.press(KeyCode::Enter);
+}
+
+fn mark_files(screen: &mut Screen, dir: &Path) {
+    screen.keys("vv");
+    assert!(
+        until(screen, |s| s.has("2 of 3 viewed")),
+        "{}",
+        screen.text()
+    );
+    assert!(
+        std::fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .contains("path=src/tracker/cache.rs")
+    );
+
+    let calls = || std::fs::read_to_string(dir.join("calls")).unwrap();
+    assert_eq!(calls().matches("markFileAsViewed").count(), 1);
+    assert!(screen.has("▾ tests/tracker.rs"), "skip viewed files");
+    screen.keys("gdj");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("1 of 1 viewed") && !screen.has("frame.exposure_us"));
+    screen.keys("v");
+    assert!(until(screen, |s| s.has("0 of 1 viewed")));
+    assert!(screen.has("frame.exposure_us"));
+    assert!(calls().contains("unmarkFileAsViewed"));
+    std::fs::write(dir.join("deny"), "").unwrap();
+    screen.keys("v");
+    assert!(
+        until(screen, |s| s.has("No permission")),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("0 of 1 viewed") && screen.has("frame.exposure_us"));
+    screen.keys("vp");
+    assert!(until(screen, |s| s.has("Viewed on #104 failed")
+        && !s.has("Files changed")));
+}
+
+fn refresh_files(screen: &mut Screen, dir: &Path) {
+    let calls = || std::fs::read_to_string(dir.join("calls")).unwrap();
+    std::fs::write(dir.join("diverged"), "").unwrap();
+    // A different review SHA is no longer an ancestor of the head.
+    std::fs::write(
+        dir.join("info"),
+        include_str!("fixtures/pull-104-info.json").replace(
+            "2222222222222222222222222222222222222222",
+            "2222222222222222222222222222222222222223",
+        ),
+    )
+    .unwrap();
+    screen.keys("p2");
+    assert!(until(screen, |s| s.has("@@ -20")));
+    assert_eq!(
+        calls().matches("pulls/104/files").count(),
+        1,
+        "cached by revision"
+    );
+    screen.keys("d");
+    assert!(until(screen, |s| s.has("diverged")), "{}", screen.text());
+    screen.keys("j");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("Which changes") && screen.has("All 3 commits"));
+    screen.press(KeyCode::Esc);
+    screen.terminal.backend_mut().resize(100, 36);
+    screen
+        .terminal
+        .resize(ratatui::layout::Rect::new(0, 0, 100, 36))
+        .unwrap();
+    screen.keys("s");
+    assert!(screen.has("unified") && !screen.has("╭ Files ─"));
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("╭ Files ─") && screen.has("1 of 3"));
+    screen.click(screen.find("M mod.rs"));
+    assert!(screen.has("▸ src/tracker/mod.rs") && !screen.has("╭ Files ─"));
+    screen.keys("y");
+    assert!(screen.has("Copied src/tracker/mod.rs"));
+
+    // The terminal can deliver both keys before the next draw.
+    screen.app.handle(&Event::Key(KeyEvent::new(
+        KeyCode::Char('z'),
+        KeyModifiers::NONE,
+    )));
+    screen.keys("v");
+    assert!(
+        until(screen, |s| s.has("0 of 3 viewed")),
+        "{}",
+        screen.text()
+    );
+    assert!(calls().contains("path=src/tracker/mod.rs"));
+
+    let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    std::fs::write(
+        dir.join("info"),
+        include_str!("fixtures/pull-104-info.json")
+            .replace("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa68", head),
+    )
+    .unwrap();
+    std::fs::write(dir.join("files"),r#"[
+        {"filename":"new.rs","status":"added","additions":401,"deletions":0,"patch":"@@ -0,0 +1 @@\n+first"},
+        {"filename":"src/tracker/mod.rs","status":"removed","additions":0,"deletions":1,"patch":"@@ -1 +0,0 @@\n-old module"},
+        {"filename":"next.txt","previous_filename":"old.txt","status":"renamed","additions":1,"deletions":1,"patch":"@@ -1 +1 @@\n-old\n+next"},
+        {"filename":"diagram.png","status":"added","additions":0,"deletions":0}
+    ]"#).unwrap();
+    let before = calls().matches("markFileAsViewed").count();
+    screen.keys("v");
+    assert!(
+        until(screen, |s| s.has("Pull request or account changed")),
+        "{}",
+        screen.text()
+    );
+    assert_eq!(calls().matches("markFileAsViewed").count(), before);
+
+    let mut snapshot = fixture_pulls();
+    snapshot
+        .prs
+        .iter_mut()
+        .find(|p| p.number == 104)
+        .unwrap()
+        .head_oid = head.into();
+    screen.read(snapshot);
+    let talk =
+        github::parse_conversation("acme/rocket", 104, include_str!("fixtures/pull-104.json"))
+            .unwrap();
+    screen.app.show_conversation(104, talk);
+    assert!(until(screen, |s| s.has("deleted")), "{}", screen.text());
+    assert!(screen.has("old.txt → next.txt") && screen.has("Binary or no patch"));
+    assert!(!screen.has("new.rs"), "refresh keeps the file");
+    screen.keys("g");
+    assert!(screen.has("▸ new.rs") && !screen.has("old module"));
+    screen.keys("Z");
+    assert!(screen.has("old module") && screen.has("+ first"));
+}
+
+fn preview_files(dir: &Path) {
+    let calls = || std::fs::read_to_string(dir.join("calls")).unwrap();
+    let mut preview = Screen::alone("files-read-only", 132, 36, found_pull(104, State::Open));
+    preview.app.start_diff_worker();
+    std::fs::write(dir.join("info"), "{}").unwrap();
+    preview.keys("2");
+    assert!(until(&mut preview, |s| s.has("Could not read files")));
+    std::fs::write(
+        dir.join("info"),
+        include_str!("fixtures/pull-104-info.json"),
+    )
+    .unwrap();
+    preview.keys("r");
+    assert!(until(&mut preview, |s| s.has("deleted")));
+    let before = calls();
+    preview.keys("Jve");
+    assert!(!preview.has("v viewed"));
+    assert_eq!(calls(), before);
+}
+
+fn check_revisions(dir: &Path) {
+    let config = toml::from_str(r#"diff_view = "split""#).unwrap();
+    let mut screen = Screen::with_config("files-split", 119, 36, &config);
+    let talk = include_str!("fixtures/pull-104.json")
+        .replace(r#""line": 31,"#, r#""line": 30, "diffSide": "LEFT","#);
+    screen.app.show_conversation(
+        104,
+        github::parse_conversation("acme/rocket", 104, &talk).unwrap(),
+    );
+    screen.app.start_diff_worker();
+    let mut info: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/pull-104-info.json")).unwrap();
+    info["data"]["repository"]["pullRequest"]["reviews"]["nodes"] = serde_json::json!([]);
+    std::fs::write(dir.join("info"), info.to_string()).unwrap();
+    std::fs::write(
+        dir.join("moved"),
+        info.to_string().replace(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa68",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("files"), "[]").unwrap();
+    screen.keys("jjjp2");
+    assert!(
+        until(&mut screen, |s| s.has("Pull request or account changed")),
+        "{}",
+        screen.text()
+    );
+    std::fs::remove_file(dir.join("moved")).unwrap();
+    std::fs::remove_file(dir.join("files")).unwrap();
+    screen.keys("r");
+    assert!(
+        until(&mut screen, |s| s.has("frame.gain")),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.has("unified"));
+    assert_eq!(
+        screen.find("frame.gain").1 + 1,
+        screen.find("cache.rs:30").1
+    );
+    screen.terminal.backend_mut().resize(120, 36);
+    screen
+        .terminal
+        .resize(ratatui::layout::Rect::new(0, 0, 120, 36))
+        .unwrap();
+    screen.keys("t");
+    assert!(
+        screen.has("split  ·") && !screen.has("╭ Files ─"),
+        "{}",
+        screen.text()
+    );
+    screen.keys("dj");
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("No review yet") && screen.has("Which changes"));
+    screen.press(KeyCode::Esc);
+    std::fs::write(dir.join("files"), "[]").unwrap();
+    let mut empty = Screen::new("files-empty", 132, 36);
+    empty.app.start_diff_worker();
+    empty.keys("jjjp2");
+    assert!(until(&mut empty, |s| s.has("No files changed in this range.")));
+    empty.keys("GJvzs");
+    assert!(empty.has("No files changed in this range."));
 }

@@ -997,6 +997,7 @@ mod tests {
                 author: "ann".into(),
                 base: "feature".into(),
                 head: "fix-login".into(),
+                base_oid: String::new(),
                 head_oid: "0123456789abcdef".into(),
                 is_draft: false,
                 is_fork: false,
