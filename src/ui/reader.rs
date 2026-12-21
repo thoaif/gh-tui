@@ -145,12 +145,13 @@ impl FileTab {
     }
 
     /// Reads it when it has not been read, or has changed since.
-    pub(super) fn refresh(&mut self) {
+    fn refresh(&mut self, read_only: bool) {
         let now = stamp(&self.path);
         if self.file.as_ref().is_some_and(|file| file.stamp == now) {
             return;
         }
-        self.file = Some(read(&self.path, now));
+        self.file = Some(read(&self.path, now, read_only));
+        self.pinned = None;
         self.page = None;
     }
 
@@ -208,7 +209,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
 }
 
 /// Reads the first [`MOST`] bytes of the file at `path`, when they are text.
-fn read(path: &Path, stamp: Option<Stamp>) -> File {
+fn read(path: &Path, stamp: Option<Stamp>, read_only: bool) -> File {
     let text = (|| {
         let file = std::fs::File::open(path).map_err(|e| format!("Could not read it: {e}."))?;
         let mut bytes = Vec::new();
@@ -218,7 +219,8 @@ fn read(path: &Path, stamp: Option<Stamp>) -> File {
         let whole = stamp.map_or(bytes.len() as u64, |stamp| stamp.len);
         let head = &bytes[..bytes.len().min(SNIFF)];
         if !is_text(head, whole > head.len() as u64) {
-            return Err("It is not text, so it has no page here.".to_owned());
+            let hint = if read_only { "" } else { " o opens it." };
+            return Err(format!("It is not text, so it has no page here.{hint}"));
         }
         let cut = (whole > bytes.len() as u64).then_some(whole);
         if cut.is_some()
@@ -326,6 +328,7 @@ fn items(
     path: &Path,
     options: &Options,
     pictures_shown: bool,
+    read_only: bool,
     jobs: &mut Vec<Job>,
 ) -> (Vec<Item>, Option<Outline>) {
     let faint = Style::new().fg(options.theme.faint);
@@ -394,9 +397,10 @@ fn items(
         out.push(Item::Line(Line::styled("The file is empty.", faint)));
     }
     if let Some(whole) = text.cut {
+        let hint = if read_only { "" } else { " e opens all of it." };
         out.push(Item::Line(Line::default()));
         out.push(Item::Line(Line::styled(
-            format!("Cut here, at {} of {}.", size(MOST), size(whole)),
+            format!("Cut here, at {} of {}.{hint}", size(MOST), size(whole)),
             Style::new().fg(options.theme.alerts[3]),
         )));
     }
@@ -506,7 +510,7 @@ impl App {
         let Some(tab) = self.page.as_mut().map(|page| &mut page.files[index]) else {
             return (0, 0);
         };
-        tab.refresh();
+        tab.refresh(self.alone);
         let width = area.width as usize;
         let about = tab.about(now, width, p);
         frame.render_widget(about, Rect { height: 1, ..area });
@@ -555,7 +559,7 @@ impl App {
     /// while Neovim draws it.
     pub(super) fn build_file_for(&mut self, index: usize, width: u16, p: &Palette, light: bool) {
         if let Some(page) = &mut self.page {
-            page.files[index].refresh();
+            page.files[index].refresh(self.alone);
         }
         self.build_file(index, width, p, light);
     }
@@ -584,7 +588,14 @@ impl App {
         };
         let pictures_shown = self.picker().protocol_type() != ProtocolType::Halfblocks;
         let mut jobs = Vec::new();
-        let (items, outline) = items(text, &tab.path, &options, pictures_shown, &mut jobs);
+        let (items, outline) = items(
+            text,
+            &tab.path,
+            &options,
+            pictures_shown,
+            self.alone,
+            &mut jobs,
+        );
         let mut page = Page::new(items, width, &gfm);
         let contents = match outline {
             Some(outline) => Contents::of_outline(&outline),
@@ -645,7 +656,7 @@ mod tests {
         let mut bytes = vec![b'a'; MOST as usize - 1];
         bytes.extend("é and more".as_bytes());
         std::fs::write(&path, &bytes).unwrap();
-        let file = read(&path, stamp(&path));
+        let file = read(&path, stamp(&path), false);
         let text = file.text.unwrap();
         assert_eq!(
             text.text.len(),
@@ -654,7 +665,7 @@ mod tests {
         );
         assert_eq!(text.cut, Some(bytes.len() as u64));
         std::fs::write(&path, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
-        assert!(read(&path, stamp(&path)).text.is_err(), "a picture");
+        assert!(read(&path, stamp(&path), false).text.is_err(), "a picture");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

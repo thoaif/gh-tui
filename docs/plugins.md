@@ -27,7 +27,7 @@ names start with a dot. A symlink to a folder works.
   gh-tui-herdr
 ```
 
-A plugin that cannot be loaded is left out, and why is shown in red under the tabs.
+If a plugin fails to load, gh-tui skips it. Open the list to see why in red under the tabs.
 
 ## The manifest
 

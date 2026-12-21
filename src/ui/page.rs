@@ -917,7 +917,7 @@ impl App {
 
     /// The keys the list of keys gives while the page is open.
     pub(super) fn page_help_keys(&self) -> Vec<(String, String)> {
-        let mut keys: Vec<(String, String)> = [
+        let common = [
             ("tab", "The next tab"),
             ("shift+tab", "The tab before"),
             ("1 to 9", "A tab, by its number"),
@@ -932,16 +932,14 @@ impl App {
             ("z", "Unfold or fold the conversation"),
             ("y", "Copy its path, or the link"),
             ("t", "Light or dark"),
-        ]
-        .map(|(k, h)| (k.to_owned(), h.to_owned()))
-        .into();
-        if self.alone {
-            keys.push(("o".into(), "Open on GitHub (conversation)".into()));
-            keys.push(("esc q p".into(), "Close the preview".into()));
-            return keys;
-        }
-        keys.extend(
-            [
+        ];
+        let actions: &[(&str, &str)] = if self.alone {
+            &[
+                ("o", "Open on GitHub (conversation)"),
+                ("esc q p", "Close the preview"),
+            ]
+        } else {
+            &[
                 ("[ ]", "The other part's conversation"),
                 ("e", "Edit the note file, or the fields"),
                 ("o", "Open the note file, or on GitHub"),
@@ -949,10 +947,16 @@ impl App {
                 ("u", "Mark read, or unread again"),
                 ("esc q p", "Back to the list"),
             ]
-            .map(|(k, h)| (k.to_owned(), h.to_owned())),
-        );
-        for (_, key) in &self.plugin_keys {
-            keys.push((key.key.to_string(), key.help.clone()));
+        };
+        let mut keys: Vec<_> = common
+            .iter()
+            .chain(actions)
+            .map(|&(k, h)| (k.to_owned(), h.to_owned()))
+            .collect();
+        if !self.alone {
+            for (_, key) in &self.plugin_keys {
+                keys.push((key.key.to_string(), key.help.clone()));
+            }
         }
         keys
     }

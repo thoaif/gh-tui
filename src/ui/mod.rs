@@ -30,7 +30,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -91,29 +91,20 @@ pub fn run(repo: String, config: &Config, config_path: Option<PathBuf>) -> Resul
         .zip(account)
         .map(|(dir, account)| Cached::open(&dir, account, &repo));
     app.set_config_path(config_path);
-    let (plugins, problems) = configured_plugins(config);
-    app.use_plugins(plugins, problems);
+    if let Some(dir) = crate::config::dir() {
+        let (plugins, problems) = plugins::load(&dir.join("plugins"), &config.plugin);
+        app.use_plugins(plugins, problems);
+    }
     in_terminal(&mut app, |app| app.start(cache))
-}
-
-fn configured_plugins(config: &Config) -> (Vec<Plugin>, Vec<String>) {
-    crate::config::dir()
-        .map(|dir| plugins::load(&dir.join("plugins"), &config.plugin))
-        .unwrap_or_default()
 }
 
 /// Shows `found` and its files in the terminal until the user closes the page.
 pub fn run_preview(repo: String, config: &Config, found: Found) -> Result<()> {
     let records_path = records::path(&repo)?;
     let mut app = App::new(repo, config, records_path)?;
-    // Only the page asks for files. Leave plugin keys and live fields to the list.
-    let (plugins, _) = configured_plugins(config);
-    app.plugins = plugins
-        .into_iter()
-        .filter(|plugin| plugin.preview.is_some())
-        .map(Installed::new)
-        .collect();
-    app.start_plugins();
+    if let Some(dir) = crate::config::dir() {
+        app.start_preview_plugins(&dir.join("plugins"));
+    }
     // Before the page opens, so that its text is read in the background while the
     // terminal is asked how it shows pictures.
     app.live = true;
@@ -945,6 +936,14 @@ impl App {
         } else {
             self.toast(format!("gh-tui has not seen #{number} yet"), Tone::Bad);
         }
+    }
+
+    /// Starts file providers for [`App::preview_alone`] without registering keys or live fields.
+    pub fn start_preview_plugins(&mut self, dir: &Path) {
+        let (mut plugins, _) = plugins::load(dir, &self.config.plugin);
+        plugins.retain(|plugin| plugin.preview.is_some());
+        self.host = (!plugins.is_empty()).then(|| Host::spawn(&plugins));
+        self.plugins = plugins.into_iter().map(Installed::new).collect();
     }
 
     /// Adds `plugins`. A key that gh-tui or an earlier plugin has already is left out.
@@ -2350,8 +2349,10 @@ impl App {
 
     fn act(&mut self, action: Action) {
         match action {
-            Action::Note | Action::ToggleRead | Action::Edit | Action::Plugin(_) if self.alone => {}
-            Action::Open if self.alone && self.open_file_tab().is_some() => {}
+            Action::Note | Action::ToggleRead | Action::Edit | Action::Plugin(_) if self.alone => {
+                return;
+            }
+            Action::Open if self.alone && self.open_file_tab().is_some() => return,
             Action::Move(by) => self.move_selection(by),
             Action::First => self.move_selection(isize::MIN / 2),
             Action::Last => self.move_selection(isize::MAX / 2),
