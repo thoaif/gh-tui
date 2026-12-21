@@ -9,6 +9,8 @@ use anyhow::{Context as _, Result, bail};
 use jiff::Timestamp;
 use serde::Deserialize;
 
+pub(crate) mod search;
+
 use crate::cache::Account;
 use crate::model::{
     Checks, Comment, Commit, Conversation, Decision, Found, FoundItem, Issue, IssueComment,
@@ -330,20 +332,11 @@ pub fn parse_found(repo: &str, answer: &str, fetched_at: Timestamp) -> Result<Op
     };
     let (state, item) = match item {
         RawFound::PullRequest(raw) => {
-            let state = match raw.state.as_str() {
-                "OPEN" => State::Open,
-                "MERGED" => State::Merged,
-                _ => State::Closed,
-            };
+            let state = item_state(&raw.state, None);
             (state, FoundItem::Pr(pr(repo, raw.pr)))
         }
         RawFound::Issue(raw) => {
-            let state = match (raw.state.as_str(), raw.state_reason.as_deref()) {
-                ("OPEN", _) => State::Open,
-                (_, Some("NOT_PLANNED")) => State::NotPlanned,
-                (_, Some("DUPLICATE")) => State::Duplicate,
-                _ => State::Closed,
-            };
+            let state = item_state(&raw.state, raw.state_reason.as_deref());
             (state, FoundItem::Issue(issue(repo, raw.issue)))
         }
     };
@@ -353,6 +346,16 @@ pub fn parse_found(repo: &str, answer: &str, fetched_at: Timestamp) -> Result<Op
         state,
         item,
     }))
+}
+
+fn item_state(state: &str, reason: Option<&str>) -> State {
+    match (state, reason) {
+        ("OPEN", _) => State::Open,
+        ("MERGED", _) => State::Merged,
+        (_, Some("NOT_PLANNED")) => State::NotPlanned,
+        (_, Some("DUPLICATE")) => State::Duplicate,
+        _ => State::Closed,
+    }
 }
 
 /// Fetches issue `number` of `repo` with its comments.

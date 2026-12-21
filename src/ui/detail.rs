@@ -111,6 +111,10 @@ impl App {
     /// Beside a page that has the plugin's files for the item, a row whose text is a file's
     /// tab is marked while that tab is open, and a click on it opens it.
     pub(super) fn plugin_lines(&self, number: u64, width: usize) -> Vec<Line<'static>> {
+        // A search result may be at a different commit than the plugin saw in the list.
+        if self.repo_search.is_some() && self.page.is_some() {
+            return Vec::new();
+        }
         let p = self.palette;
         let mut lines = Vec::new();
         let plain = |text: &str| text.replace(['\n', '\r', '\t'], " ").trim().to_owned();
@@ -281,7 +285,12 @@ impl App {
         }
 
         if over {
-            actions.push(("esc".into(), "back".into(), Action::Back));
+            let back = if self.page.is_some() {
+                Action::PageDetails
+            } else {
+                Action::Back
+            };
+            actions.push(("esc".into(), "back".into(), back));
         }
         let bar = Rect {
             y: inner.bottom() - 1,
@@ -421,9 +430,9 @@ impl App {
         lines
     }
 
-    /// Only a standalone preview can show a closed issue or a merged or closed pull request.
+    /// A preview read by number can show a closed issue or a merged or closed pull request.
     pub(super) fn ended(&self, item: Item) -> Option<(&'static str, Color)> {
-        if !self.alone {
+        if !self.read_only_page() {
             return None;
         }
         let talk = self.page.as_ref()?.talks.first()?;

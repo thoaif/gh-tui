@@ -4164,6 +4164,25 @@ fn a_plugin_without_whole_units_is_sent_the_part_in_focus_alone() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn repository_search_leaves_the_view_and_its_filter_in_place() {
+    let mut screen = Screen::new("repo-search", 100, 26);
+    screen.keys("/104");
+    screen.press(KeyCode::Enter);
+    let before = screen.text();
+    screen.send(Event::Key(KeyEvent::new(
+        KeyCode::Char('f'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(screen.has("Search acme/rocket"), "{}", screen.text());
+    screen.send(Event::Paste("lift\noff".into()));
+    assert!(screen.has("lift off"));
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("Searching"), "{}", screen.text());
+    screen.press(KeyCode::Esc);
+    assert_eq!(screen.text(), before);
+}
+
 /// Pull request `number` of the fixture, as `gh-tui preview` reads it, ended as `state` says.
 fn found_pull(number: u64, state: State) -> Found {
     let pr = fixture_pulls()

@@ -25,6 +25,7 @@ use super::theme::Palette;
 use super::unit;
 use super::{Action, App, Hit, ItemKind, SIDE_DETAIL_FROM, Tone};
 use crate::config::Theme;
+use crate::fields::Item;
 use crate::plugins::{self, About};
 use crate::records::Kind;
 
@@ -415,6 +416,10 @@ impl App {
         Some((issues.chain(prs).collect(), self.focus(unit)))
     }
 
+    pub(super) fn read_only_page(&self) -> bool {
+        self.alone || self.repo_search.is_some()
+    }
+
     /// Shows the page on `on`, with the conversations `talks`, and asks each plugin with a
     /// `preview` for its files, but for plugin `asked`, whose files are here already.
     pub(super) fn show_page(&mut self, on: Id, talks: Vec<Preview>, asked: Option<usize>) {
@@ -436,6 +441,9 @@ impl App {
             search: None,
             drawer: None,
         });
+        if self.repo_search.is_some() {
+            return;
+        }
         self.start_neovim();
         for index in 0..self.plugins.len() {
             if Some(index) != asked && self.plugins[index].plugin.preview.is_some() {
@@ -500,6 +508,9 @@ impl App {
                 return;
             }
         };
+        if self.repo_search.is_some() {
+            return;
+        }
         let Some(page) = self.page.as_mut().filter(|page| page.on == on) else {
             return;
         };
@@ -698,6 +709,7 @@ impl App {
 
     /// Takes a key while the page is open.
     pub(super) fn page_key(&mut self, key: KeyEvent) {
+        let read_only = self.read_only_page();
         if self.neovim_key(key) {
             return;
         }
@@ -760,7 +772,7 @@ impl App {
             KeyCode::Char('o') => self.act(Action::Open),
             KeyCode::Char('y') => self.act(Action::Copy),
             KeyCode::Char('?') => self.act(Action::Help),
-            KeyCode::Char(c) if !self.alone => {
+            KeyCode::Char(c) if !read_only => {
                 if let Some(key) = self.page_plugin_key(c) {
                     self.press_on_page(key);
                 }
@@ -845,12 +857,12 @@ impl App {
         }
         hints.push(("j/k", "scroll", None));
         hints.push(("enter", "details", Some(Action::PageDetails)));
-        let alone = self.alone;
-        let close = if alone { "close" } else { "back" };
+        let read_only = self.read_only_page();
+        let close = if self.alone { "close" } else { "back" };
         hints.push(("esc", close, Some(Action::ClosePage)));
         match page.open {
             Open::Talk(part) => {
-                if !alone {
+                if !read_only {
                     hints.push(("e", "fields", Some(Action::Edit)));
                 }
                 hints.push(("o", "open", Some(Action::Open)));
@@ -863,13 +875,13 @@ impl App {
                     hints.push(("z", fold, Some(Action::Unfold)));
                 }
             }
-            Open::File(_) if !alone => {
+            Open::File(_) if !read_only => {
                 hints.push(("e", "edit", Some(Action::Edit)));
                 hints.push(("o", "open", Some(Action::Open)));
             }
             Open::File(_) => {}
         }
-        if !alone {
+        if !read_only {
             hints.push(("n", "note", Some(Action::Note)));
         }
         hints.push(("t", other, Some(Action::PreviewTheme)));
@@ -938,6 +950,8 @@ impl App {
                 ("o", "Open on GitHub (conversation)"),
                 ("esc q p", "Close the preview"),
             ]
+        } else if self.repo_search.is_some() {
+            &[("o", "Open on GitHub"), ("esc q p", "Back to results")]
         } else {
             &[
                 ("[ ]", "The other part's conversation"),
@@ -953,7 +967,7 @@ impl App {
             .chain(actions)
             .map(|&(k, h)| (k.to_owned(), h.to_owned()))
             .collect();
-        if !self.alone {
+        if !self.read_only_page() {
             for (_, key) in &self.plugin_keys {
                 keys.push((key.key.to_string(), key.help.clone()));
             }
@@ -1036,6 +1050,8 @@ impl App {
         let title = first.title().to_owned();
         let back = if self.alone {
             "esc close".to_owned()
+        } else if self.repo_search.is_some() {
+            "esc back to results".to_owned()
         } else {
             format!("esc back to {}", self.here().view.title())
         };
@@ -1222,7 +1238,7 @@ impl App {
         };
         let target = self.page.as_ref().map(Page::open_id);
         let mut actions: Vec<PanelAction> = Vec::new();
-        if !self.alone {
+        if !self.read_only_page() {
             let note = match target.and_then(|id| id.key.number()) {
                 Some(n) if self.records.records.contains_key(&n) => "edit note",
                 _ => "write note",
@@ -1234,6 +1250,19 @@ impl App {
         }
         if !over {
             actions.push(("enter".into(), "hide".into(), Action::PageDetails));
+        }
+        if self.repo_search.is_some() {
+            // A lookup can find a closed item with no row in the lists.
+            self.detail_panel(frame, area, over, "Details", actions, |app, width| {
+                let page = app.page.as_ref().expect("the page is open");
+                let lines = match page.talks[0].item() {
+                    Item::Pr(row) => app.pr_section(row, width),
+                    Item::Issue(row) => app.issue_section(row, width),
+                    _ => unreachable!("a conversation belongs to a PR or issue"),
+                };
+                (lines, None)
+            });
+            return;
         }
         match on.kind {
             ItemKind::Pr => match self.row(number).cloned() {

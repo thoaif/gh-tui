@@ -17,6 +17,7 @@ mod page;
 mod picker;
 mod preview;
 mod reader;
+mod repo_search;
 mod rule;
 mod stacks;
 mod tab;
@@ -197,6 +198,7 @@ enum Action {
     /// The next label of the issues, most used first.
     Label,
     Search,
+    SearchRepo,
     /// Opens the item in the browser, or on the page, the open file.
     Open,
     /// Copies the item's link, or on the page, the open file's path.
@@ -277,6 +279,7 @@ enum Hit {
     Confirm(confirm::Hit),
     /// An item of a plugin's pick, by its place.
     Pick(usize),
+    SearchResult(usize),
     Rule(rule::RuleHit),
     /// A popup's backdrop, which keeps the click from what is under it.
     Nothing,
@@ -386,6 +389,8 @@ pub struct App {
     /// The search is being typed in the key bar.
     searching: bool,
     search_error: Option<String>,
+    repo_search: Option<repo_search::Search>,
+    lookups: Option<repo_search::Lookups>,
     detail_open: bool,
     detail_scroll: u16,
     editor: Option<Editor>,
@@ -505,6 +510,8 @@ impl App {
             tab: 0,
             searching: false,
             search_error: None,
+            repo_search: None,
+            lookups: None,
             detail_open: false,
             detail_scroll: 0,
             editor: None,
@@ -839,6 +846,9 @@ impl App {
     }
 
     fn read_what_is_open(&mut self) {
+        if self.repo_search.is_some() {
+            return;
+        }
         let open = self.open_item();
         if open == self.opened {
             return;
@@ -1096,7 +1106,13 @@ impl App {
             // Often enough for the spinner and for "read 3 min ago", and to take a
             // plugin's answer soon after it comes.
             let plugins_busy = self.host.as_ref().is_some_and(Host::busy);
-            let busy = self.fetching || self.toast.is_some() || plugins_busy;
+            let busy = self.fetching
+                || self.toast.is_some()
+                || plugins_busy
+                || self
+                    .repo_search
+                    .as_ref()
+                    .is_some_and(repo_search::Search::busy);
             // Neovim draws on a thread of its own, which nothing here waits on.
             let wait = if self.neovim_busy() {
                 Duration::from_millis(16)
@@ -1121,6 +1137,7 @@ impl App {
     /// Takes what the background has sent since the last call: plugins' answers, reads of
     /// GitHub and changes to the records file. The TUI does this before each frame.
     pub fn take_events(&mut self) {
+        self.take_lookup();
         self.take_preview_events();
         self.take_neovim_events();
         let answers: Vec<Answer> = self
@@ -1844,7 +1861,9 @@ impl App {
     fn sent(&self, index: usize, numbers: &[u64]) -> plugins::Items<'_> {
         let plugin = &self.plugins[index].plugin;
         let status = |item: Item| {
-            if let Some((name, _)) = self.ended(item) {
+            if self.alone
+                && let Some((name, _)) = self.ended(item)
+            {
                 return Some(name);
             }
             let id = self.status_id(item)?;
@@ -2195,6 +2214,8 @@ impl App {
         if let Some(reader) = reader {
             let open = if self.editor.is_some() {
                 Some("a note")
+            } else if self.repo_search.is_some() {
+                Some("repository search")
             } else if self.picker.is_some() {
                 Some("a list to pick from")
             } else if self.confirm.is_some() || self.rule.is_some() {
@@ -2211,7 +2232,12 @@ impl App {
             }
         }
         if let Some(pick) = pick {
-            if self.editor.is_some() {
+            if self.repo_search.is_some() {
+                self.toast(
+                    format!("Plugin {name} asked you to pick during repository search"),
+                    Tone::Bad,
+                );
+            } else if self.editor.is_some() {
                 self.toast(
                     format!("Plugin {name} asked you to pick, but a note is open"),
                     Tone::Bad,
@@ -2349,7 +2375,9 @@ impl App {
 
     fn act(&mut self, action: Action) {
         match action {
-            Action::Note | Action::ToggleRead | Action::Edit | Action::Plugin(_) if self.alone => {
+            Action::Note | Action::ToggleRead | Action::Edit | Action::Plugin(_)
+                if self.read_only_page() =>
+            {
                 return;
             }
             Action::Open if self.alone && self.open_file_tab().is_some() => return,
@@ -2374,6 +2402,10 @@ impl App {
             Action::Target => self.cycle_target(),
             Action::Label => self.cycle_label(),
             Action::Search => self.searching = true,
+            Action::SearchRepo => {
+                self.searching = false;
+                self.repo_search = Some(repo_search::Search::default());
+            }
             Action::Open if self.open_file_tab().is_some() => self.open_file(),
             Action::Open => self.open_in_browser(),
             Action::Copy if self.open_file_tab().is_some() => self.copy_path(),
@@ -2451,6 +2483,11 @@ impl App {
             }
             Event::Mouse(mouse) => self.mouse(*mouse),
             Event::Paste(_) if self.confirm.is_some() => {}
+            Event::Paste(text) if self.page.is_none() && self.repo_search.is_some() => {
+                if let Some(search) = &mut self.repo_search {
+                    search.paste(text);
+                }
+            }
             Event::Paste(text) if self.picker.is_some() => {
                 if let Some(picker) = &mut self.picker {
                     picker.paste(text);
@@ -2533,6 +2570,10 @@ impl App {
             }
             return;
         }
+        if self.repo_search.is_some() {
+            self.repo_search_key(key);
+            return;
+        }
         if self.searching {
             let mut search = self.here().search.clone();
             match key.code {
@@ -2552,6 +2593,10 @@ impl App {
                 self.set_search(search);
             }
             self.keep_selection_listed();
+            return;
+        }
+        if ctrl && !alt && key.code == KeyCode::Char('f') {
+            self.act(Action::SearchRepo);
             return;
         }
         if ctrl || alt {
@@ -2642,6 +2687,7 @@ impl App {
                 self.last_click = Some((now, hit));
                 match hit {
                     Hit::Act(action) => self.act(action),
+                    Hit::SearchResult(index) => self.pick_result(index),
                     Hit::Row(number) => {
                         self.select(Id::pr(number));
                         self.detail_open = true;
@@ -2698,6 +2744,12 @@ impl App {
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let down = mouse.kind == MouseEventKind::ScrollDown;
+                if self.page.is_none()
+                    && let Some(search) = &mut self.repo_search
+                {
+                    search.move_by(if down { 1 } else { -1 });
+                    return;
+                }
                 if let Some(picker) = &mut self.picker {
                     picker.move_by(if down { 1 } else { -1 });
                     return;
@@ -2893,6 +2945,13 @@ impl App {
     /// a rule or a pick.
     fn popups(&mut self, frame: &mut Frame, area: Rect) {
         let p = self.palette;
+        if self.page.is_none()
+            && let Some(search) = &mut self.repo_search
+        {
+            self.hits.push((area, Hit::Nothing));
+            search.render(frame, area, &self.repo, &p, &mut self.hits);
+            return;
+        }
         if self.help_open {
             self.help(frame, area);
         } else if let Some(editor) = &self.editor {

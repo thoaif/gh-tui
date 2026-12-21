@@ -122,6 +122,13 @@ impl Preview {
         }
     }
 
+    pub(super) fn item(&self) -> crate::fields::Item<'_> {
+        match &self.subject {
+            Subject::Pull { row, .. } => crate::fields::Item::Pr(row),
+            Subject::Issue { row, .. } => crate::fields::Item::Issue(row),
+        }
+    }
+
     /// The item's link on GitHub.
     pub(super) fn url(&self) -> &str {
         match &self.subject {
@@ -268,8 +275,14 @@ impl App {
     pub fn preview_alone(&mut self, found: Found) {
         self.alone = true;
         self.read_on_open = false;
-        self.viewer.clone_from(&found.viewer);
-        let (subject, id) = match found.item {
+        self.show_found(found);
+    }
+
+    pub(super) fn show_found(&mut self, found: Found) {
+        if self.alone || self.viewer.is_empty() {
+            self.viewer.clone_from(&found.viewer);
+        }
+        let subject = match found.item {
             FoundItem::Pr(pr) => {
                 let snapshot = Snapshot {
                     repo: self.repo.clone(),
@@ -281,28 +294,27 @@ impl App {
                 // As the list's rows are made, which keeps drafts and every base.
                 let row = units::rows(&snapshot, &self.rules).into_iter().next();
                 let row = row.expect("units::rows keeps every pull request");
-                let id = Id::pr(row.pr.number);
-                // The details read the item from the list.
-                self.rows = vec![row.clone()];
-                let subject = Subject::Pull {
+                if self.alone {
+                    self.rows = vec![row.clone()];
+                }
+                Subject::Pull {
                     row: Box::new(row),
                     conversation: None,
-                };
-                (subject, id)
+                }
             }
             FoundItem::Issue(issue) => {
                 let row = rules::issue_row(&issue, self.now(), self.quiet_days);
-                let id = Id::issue(row.issue.number);
-                self.issue_rows = vec![row.clone()];
-                let subject = Subject::Issue {
+                if self.alone {
+                    self.issue_rows = vec![row.clone()];
+                }
+                Subject::Issue {
                     row: Box::new(row),
                     thread: None,
-                };
-                (subject, id)
+                }
             }
         };
         let talk = self.talk(subject, found.state);
-        self.show_page(id, vec![talk], None);
+        self.show_page(talk.id(), vec![talk], None);
     }
 
     /// The conversation of `subject`, with its text being read.
@@ -501,10 +513,7 @@ impl App {
         };
         // So can its status, when the rules read the records file. An item that is not
         // open shows how it ended instead.
-        let item = match &talk.subject {
-            Subject::Pull { row, .. } => crate::fields::Item::Pr(row),
-            Subject::Issue { row, .. } => crate::fields::Item::Issue(row),
-        };
+        let item = talk.item();
         let ended = how_it_ended(talk.state, talk.subject.is_pull());
         let status = self.status_id(item).filter(|_| ended.is_none());
         if talk.page.as_ref().is_some_and(|built| {
@@ -724,7 +733,7 @@ impl App {
         let (p, width) = (&pen.p, pen.width());
         let number = row.pr.number;
         // Alone, no issues are read: its own closing references say which it closes.
-        let closes: Vec<u64> = if self.alone {
+        let closes: Vec<u64> = if self.read_only_page() {
             row.pr.closes.iter().map(|issue| issue.number).collect()
         } else {
             self.issue_rows
