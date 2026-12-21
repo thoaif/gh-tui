@@ -702,21 +702,9 @@ impl App {
             Style::new().fg(p.text)
         };
         let marked = Style::new().fg(p.pink).bold().underlined();
-        let lower = title.to_lowercase();
-        let mut found: Vec<(usize, usize)> = Vec::new();
-        if lower.len() == title.len() {
-            for word in self.here().search_words() {
-                if let Some(start) = lower.find(&word)
-                    && title.is_char_boundary(start + word.len())
-                {
-                    found.push((start, start + word.len()));
-                }
-            }
-        }
-        found.sort_unstable();
         let mut spans = Vec::new();
         let mut at = 0;
-        for (start, end) in found {
+        for (start, end) in title_matches(title, &self.here().search_words()) {
             if start < at {
                 continue;
             }
@@ -731,6 +719,35 @@ impl App {
         }
         spans
     }
+}
+
+fn title_matches(title: &str, words: &[String]) -> Vec<(usize, usize)> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let lower = title.to_lowercase();
+    let mut found = Vec::new();
+    for word in words {
+        if !word.is_empty()
+            && let Some(start) = lower.find(word)
+        {
+            found.push((start, start + word.len()));
+        }
+    }
+    if !found.is_empty() && !title.is_ascii() {
+        // A final Σ lowercases to ς in a word and σ on its own. Both take two bytes.
+        let mut original = Vec::with_capacity(lower.len());
+        for (start, ch) in title.char_indices() {
+            let bytes = ch.to_lowercase().map(char::len_utf8).sum();
+            original.extend(std::iter::repeat_n(start..start + ch.len_utf8(), bytes));
+        }
+        for (start, end) in &mut found {
+            *start = original[*start].start;
+            *end = original[*end - 1].end;
+        }
+    }
+    found.sort_unstable();
+    found
 }
 
 pub(super) fn unread_dot(frame: &mut Frame, inner: Rect, y: u16, color: Color) {
