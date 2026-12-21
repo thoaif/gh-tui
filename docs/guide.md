@@ -45,7 +45,8 @@ in [config](#config) to refresh manually. The header shows your remaining API po
 | `m` | Only the pull requests or issues that involve you, or the units you have a part in |
 | `t` | Next target branch (views with pull requests) |
 | `l` | Next label, most used first (views with issues) |
-| `/` | Search or [filter](#filters) as you type. `Enter` keeps the search and `Esc` clears it |
+| `Ctrl+F` | [Search the repository](#repository-search) for issues and pull requests in any state |
+| `/` | Search or [filter](#filters) the current view as you type. `Enter` keeps the search and `Esc` clears it |
 | `Tab` | The next view (`Shift+Tab` goes back) |
 | `v` | Pick a view |
 | `s` | Sort the view by one of its columns |
@@ -61,6 +62,22 @@ focus, and `t`, `l`, `i` and `f` do nothing.
 
 Click a tab, tile, filter, row or shortcut to use it. Double-click a GitHub item to open
 it in the browser. The mouse wheel scrolls the list or panel under the pointer.
+
+### Repository search
+
+Press `Ctrl+F` in any list. Type words from the title, such as `star tracker`, or a
+number like `88` or `#88`, then press `Enter`. gh-tui asks GitHub directly, so the
+current view, its filters and the age of an item don’t limit the search.
+
+Each result shows its number, type, state and title. For a pull request, **Closed**
+means it was closed without merging. Use `↑` and `↓` to select a result and `Enter` to
+open its conversation. GitHub returns up to 100 matches at a time. When there are
+more, press `End` and `Enter` to load the next page. If the count shows only part of
+the results and there’s no next page, try more specific words.
+
+Like `gh-tui preview`, the conversation is read-only and leaves the inbox unchanged.
+Press `Esc` to return to the results, `Ctrl+U` to clear the query, or `Esc` again to
+return to the list.
 
 ### Page keys
 

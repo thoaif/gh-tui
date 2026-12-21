@@ -253,6 +253,14 @@ impl App {
             chips.push(("l", label, Action::Label));
         }
 
+        if !self.searching {
+            chips.push((
+                "ctrl+f",
+                vec![Span::styled("search repo", p.subtext1)],
+                Action::SearchRepo,
+            ));
+        }
+
         let mut right = area.right().saturating_sub(1);
         for (key, spans, action) in chips {
             let width = (key.len() + 1 + spans_width(&spans)) as u16;
@@ -580,6 +588,10 @@ impl App {
                 ],
                 Vec::new(),
             )
+        } else if self.page.is_none()
+            && let Some(search) = &self.repo_search
+        {
+            (search.hints(), vec![("esc", "back", None)])
         } else if self.picker.is_some() {
             (
                 vec![
@@ -652,7 +664,7 @@ impl App {
             if !tab.tiles.is_empty() {
                 hints.push((tile_keys.as_str(), tile_field.as_str(), None));
             }
-            hints.push(("/", "search", Some(Action::Search)));
+            hints.push(("/", "filter", Some(Action::Search)));
             if tab.prs {
                 hints.push(("t", "target", Some(Action::Target)));
             }
@@ -808,6 +820,7 @@ impl App {
             ("enter", "Open or close details"),
             ("tab", "The next view"),
             ("v", "Pick a view"),
+            ("ctrl+f", "Search all issues and PRs"),
             ("s", "Sort by a column"),
             ("esc", "Close; then clear search, filters"),
             ("PgUp PgDn", "Scroll details"),

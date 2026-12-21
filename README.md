@@ -33,7 +33,9 @@ In **Work**, each issue shares a row with the pull requests that close it.
   for everything you’re involved in, or **My move** for work waiting on you.
 - Open **Reviewing** for pull requests you’ve reviewed or been asked to review.
   **Stacks** shows which pull requests build on each other.
-- Press `/` to search or [filter](docs/guide.md#filters). Try `pr.requested:@me` in
+- Press `Ctrl+F` to [search the whole repository](docs/guide.md#repository-search)
+  by title or number, including closed issues and merged or closed pull requests.
+- Press `/` to [filter the current view](docs/guide.md#filters). Try `pr.requested:@me` in
   **Work** or `label:bug no:assignees` in **Issues**.
 - Move with `j` and `k`. Press `Enter` to see why an item has its status or `e` to
   override it locally. Press `p` to read the conversation, including review threads,

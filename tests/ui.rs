@@ -4164,6 +4164,27 @@ fn a_plugin_without_whole_units_is_sent_the_part_in_focus_alone() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn repository_search_leaves_the_view_and_its_filter_in_place() {
+    let mut screen = Screen::new("repo-search", 160, 26);
+    assert!(screen.has("ctrl+f search repo"));
+    screen.keys("/104");
+    assert!(!screen.has("ctrl+f search repo"));
+    screen.press(KeyCode::Enter);
+    let before = screen.text();
+    screen.send(Event::Key(KeyEvent::new(
+        KeyCode::Char('f'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(screen.has("Search acme/rocket"), "{}", screen.text());
+    screen.send(Event::Paste("lift\noff".into()));
+    assert!(screen.has("lift off"));
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("Searching"), "{}", screen.text());
+    screen.press(KeyCode::Esc);
+    assert_eq!(screen.text(), before);
+}
+
 /// Pull request `number` of the fixture, as `gh-tui preview` reads it, ended as `state` says.
 fn found_pull(number: u64, state: State) -> Found {
     let pr = fixture_pulls()
@@ -4381,6 +4402,16 @@ fn esc_or_a_click_on_it_ends_a_preview_alone() {
     let close = screen.find("esc close");
     screen.click(close);
     assert!(screen.app.quit_requested());
+}
+
+#[test]
+fn clicking_back_on_narrow_conversation_details_returns_to_the_conversation() {
+    let mut screen = Screen::alone("narrow-back", 90, 28, found_issue(88, State::Closed));
+    screen.press(KeyCode::Enter);
+    assert!(screen.has("╭ Details"));
+    screen.click(screen.find("esc back"));
+    assert!(screen.has("╭ Conversation") && !screen.has("╭ Details"));
+    assert!(!screen.app.quit_requested());
 }
 
 #[test]
