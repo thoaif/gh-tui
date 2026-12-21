@@ -256,6 +256,16 @@ impl Screen {
         self.terminal.backend().buffer()[(x, y)].fg
     }
 
+    fn underlined_on_row(&self, needle: &str) -> String {
+        let (_, y) = self.find(needle);
+        let buffer = self.terminal.backend().buffer();
+        (0..buffer.area.width)
+            .map(|x| &buffer[(x, y)])
+            .filter(|cell| cell.modifier.contains(Modifier::UNDERLINED))
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
     /// Where `needle` first shows, as a column and a row.
     fn find(&self, needle: &str) -> (u16, u16) {
         for (y, line) in self.lines().iter().enumerate() {
@@ -368,6 +378,9 @@ fn search_marks_whole_characters_in_the_original_title() {
         ("İİ\u{212a}ab", "ka", "\u{212a}a"),
         ("Fix \u{212a} bug", "bug", "bug"),
         ("İssue", "i", "İ"),
+        ("Fix \u{212a} cafe\u{301}", "cafe", "cafe\u{301}"),
+        ("İssue", "i \u{307}s", "İs"),
+        ("abcdef", "abc bcd", "abc"),
     ] {
         let mut screen = Screen::new("search-title", 132, 36);
         let mut pulls = fixture_pulls();
@@ -375,13 +388,7 @@ fn search_marks_whole_characters_in_the_original_title() {
         screen.read(pulls);
         screen.keys(&format!("/{query}"));
 
-        let (_, y) = screen.find(title);
-        let buffer = screen.terminal.backend().buffer();
-        let marked: String = (0..buffer.area.width)
-            .map(|x| &buffer[(x, y)])
-            .filter(|cell| cell.modifier.contains(Modifier::UNDERLINED))
-            .map(|cell| cell.symbol())
-            .collect();
+        let marked = screen.underlined_on_row(title);
         assert_eq!(marked, expected, "searching for {query:?} in {title:?}");
     }
 }

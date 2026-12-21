@@ -6,6 +6,7 @@ use ratatui::widgets::{
     Block, Cell, HighlightSpacing, Row as TableRow, Scrollbar, ScrollbarOrientation,
     ScrollbarState, Table,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::tab::Id;
 use super::text::{fit, pad, spans_width, width};
@@ -705,9 +706,10 @@ impl App {
         let mut spans = Vec::new();
         let mut at = 0;
         for (start, end) in title_matches(title, &self.here().search_words()) {
-            if start < at {
+            if end <= at {
                 continue;
             }
+            let start = start.max(at);
             if start > at {
                 spans.push(Span::styled(title[at..start].to_owned(), base));
             }
@@ -734,20 +736,33 @@ fn title_matches(title: &str, words: &[String]) -> Vec<(usize, usize)> {
             found.push((start, start + word.len()));
         }
     }
-    if !found.is_empty() && !title.is_ascii() {
-        // A final Σ lowercases to ς in a word and σ on its own. Both take two bytes.
-        let mut original = Vec::with_capacity(lower.len());
-        for (start, ch) in title.char_indices() {
-            let bytes = ch.to_lowercase().map(char::len_utf8).sum();
-            original.extend(std::iter::repeat_n(start..start + ch.len_utf8(), bytes));
-        }
-        for (start, end) in &mut found {
-            *start = original[*start].start;
-            *end = original[*end - 1].end;
-        }
-    }
     found.sort_unstable();
+    // Disjoint matches can share one grapheme when İ lowercases to i and a dot.
+    found.dedup_by(|next, previous| next.0 < previous.1);
+    if found.is_empty() || title.is_ascii() {
+        return found;
+    }
+
+    // A final Σ lowercases to ς in a word and σ on its own. Both take two bytes.
+    let mut original = title.grapheme_indices(true).flat_map(|(start, grapheme)| {
+        let bytes = grapheme
+            .chars()
+            .flat_map(char::to_lowercase)
+            .map(char::len_utf8)
+            .sum();
+        std::iter::repeat_n(start..start + grapheme.len(), bytes)
+    });
+    let mut at = 0;
     found
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let mut matched = original.by_ref().skip(start - at).take(end - start);
+            at = end;
+            let first = matched.next()?;
+            let end = matched.last().map_or(first.end, |last| last.end);
+            Some((first.start, end))
+        })
+        .collect()
 }
 
 pub(super) fn unread_dot(frame: &mut Frame, inner: Rect, y: u16, color: Color) {
