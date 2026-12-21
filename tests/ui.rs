@@ -18,7 +18,7 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier};
 
 /// Catppuccin Mocha's colors of Not Reviewed and of Author Responded.
 const OVERLAY2: Color = Color::Rgb(0x93, 0x99, 0xb2);
@@ -256,6 +256,16 @@ impl Screen {
         self.terminal.backend().buffer()[(x, y)].fg
     }
 
+    fn underlined_on_row(&self, needle: &str) -> String {
+        let (_, y) = self.find(needle);
+        let buffer = self.terminal.backend().buffer();
+        (0..buffer.area.width)
+            .map(|x| &buffer[(x, y)])
+            .filter(|cell| cell.modifier.contains(Modifier::UNDERLINED))
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
     /// Where `needle` first shows, as a column and a row.
     fn find(&self, needle: &str) -> (u16, u16) {
         for (y, line) in self.lines().iter().enumerate() {
@@ -359,6 +369,28 @@ fn search_narrows_the_list_as_it_is_typed() {
     assert!(screen.has("fus"), "the search stays as a chip");
     screen.press(KeyCode::Esc);
     assert!(screen.has(" 13 of 13 "));
+}
+
+#[test]
+fn search_marks_whole_characters_in_the_original_title() {
+    for (title, query, expected) in [
+        ("ΟΣ test", "test ος", "ΟΣtest"),
+        ("İİ\u{212a}ab", "ka", "\u{212a}a"),
+        ("Fix \u{212a} bug", "bug", "bug"),
+        ("İssue", "i", "İ"),
+        ("Fix \u{212a} cafe\u{301}", "cafe", "cafe\u{301}"),
+        ("İssue", "i \u{307}s", "İs"),
+        ("abcdef", "abc bcd", "abc"),
+    ] {
+        let mut screen = Screen::new("search-title", 132, 36);
+        let mut pulls = fixture_pulls();
+        pulls.prs[0].title = title.to_owned();
+        screen.read(pulls);
+        screen.keys(&format!("/{query}"));
+
+        let marked = screen.underlined_on_row(title);
+        assert_eq!(marked, expected, "searching for {query:?} in {title:?}");
+    }
 }
 
 #[test]
