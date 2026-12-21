@@ -201,7 +201,7 @@ has that part alone, as on any other line.
 
 A plugin with `"whole_units": true` is sent every open part of the unit instead, of the
 kinds it acts on: its issues in `issues`, then its pull requests in `prs`. `focus` names the
-part in focus. Merged pull requests are never sent, as plugins are sent open items only.
+part in focus. A unit sends only open items.
 
 ```json
 { "protocol": 1, "repo": "acme/rocket", "action": "open",
@@ -408,6 +408,11 @@ gives files to the page in two ways:
   files in place of those the plugin gave before. A key of the plugin's `preview` action,
   pressed on the page, goes to the first file it gave for the item of the open tab without
   calling the plugin.
+
+`gh-tui preview NUMBER`, also used by the herdr popup, runs only the `preview` action
+and uses only its `reader.tabs`. It sends the single item even when it has closed or
+merged. In that case `status` says how it ended, such as `Closed` or `Merged`. Keep this
+action read-only. Like other plugin actions, it runs with your permissions.
 
 ```json
 { "reader": {

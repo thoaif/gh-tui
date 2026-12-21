@@ -218,7 +218,7 @@ fn read(path: &Path, stamp: Option<Stamp>) -> File {
         let whole = stamp.map_or(bytes.len() as u64, |stamp| stamp.len);
         let head = &bytes[..bytes.len().min(SNIFF)];
         if !is_text(head, whole > head.len() as u64) {
-            return Err("It is not text, so it has no page here. o opens it.".to_owned());
+            return Err("It is not text, so it has no page here.".to_owned());
         }
         let cut = (whole > bytes.len() as u64).then_some(whole);
         if cut.is_some()
@@ -396,11 +396,7 @@ fn items(
     if let Some(whole) = text.cut {
         out.push(Item::Line(Line::default()));
         out.push(Item::Line(Line::styled(
-            format!(
-                "Cut here, at {} of {}. e opens all of it.",
-                size(MOST),
-                size(whole)
-            ),
+            format!("Cut here, at {} of {}.", size(MOST), size(whole)),
             Style::new().fg(options.theme.alerts[3]),
         )));
     }

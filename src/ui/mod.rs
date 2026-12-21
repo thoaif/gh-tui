@@ -91,18 +91,29 @@ pub fn run(repo: String, config: &Config, config_path: Option<PathBuf>) -> Resul
         .zip(account)
         .map(|(dir, account)| Cached::open(&dir, account, &repo));
     app.set_config_path(config_path);
-    if let Some(dir) = crate::config::dir() {
-        let (plugins, problems) = plugins::load(&dir.join("plugins"), &config.plugin);
-        app.use_plugins(plugins, problems);
-    }
+    let (plugins, problems) = configured_plugins(config);
+    app.use_plugins(plugins, problems);
     in_terminal(&mut app, |app| app.start(cache))
 }
 
-/// Shows `found` on its page, alone, in the controlling terminal until the user closes it:
-/// `gh-tui preview`. No plugins are loaded, and the records file is only read.
+fn configured_plugins(config: &Config) -> (Vec<Plugin>, Vec<String>) {
+    crate::config::dir()
+        .map(|dir| plugins::load(&dir.join("plugins"), &config.plugin))
+        .unwrap_or_default()
+}
+
+/// Shows `found` and its files in the terminal until the user closes the page.
 pub fn run_preview(repo: String, config: &Config, found: Found) -> Result<()> {
     let records_path = records::path(&repo)?;
     let mut app = App::new(repo, config, records_path)?;
+    // Only the page asks for files. Leave plugin keys and live fields to the list.
+    let (plugins, _) = configured_plugins(config);
+    app.plugins = plugins
+        .into_iter()
+        .filter(|plugin| plugin.preview.is_some())
+        .map(Installed::new)
+        .collect();
+    app.start_plugins();
     // Before the page opens, so that its text is read in the background while the
     // terminal is asked how it shows pictures.
     app.live = true;
@@ -250,6 +261,18 @@ struct Installed {
     failing: Option<String>,
     /// Its `preview` failed once, which is reported once a session.
     preview_failed: bool,
+}
+
+impl Installed {
+    fn new(plugin: Plugin) -> Self {
+        Self {
+            plugin,
+            shown: BTreeMap::new(),
+            shown_at: None,
+            failing: None,
+            preview_failed: false,
+        }
+    }
 }
 
 /// What a click on one part of the screen does.
@@ -929,14 +952,7 @@ impl App {
     pub fn use_plugins(&mut self, plugins: Vec<Plugin>, problems: Vec<String>) {
         self.problems.extend(problems);
         let first = self.plugins.len();
-        self.plugins
-            .extend(plugins.into_iter().map(|plugin| Installed {
-                plugin,
-                shown: BTreeMap::new(),
-                shown_at: None,
-                failing: None,
-                preview_failed: false,
-            }));
+        self.plugins.extend(plugins.into_iter().map(Installed::new));
         self.compile_fields();
         for index in first..self.plugins.len() {
             let plugin = &self.plugins[index].plugin;
@@ -1825,12 +1841,13 @@ impl App {
         }
     }
 
-    /// What plugin `index` is sent about items `numbers`: each open pull request and, when
-    /// the plugin acts on issues, each open issue, with the name of its status and what the
-    /// plugin keeps about it, and the plugin's settings.
+    /// The requested items with their statuses, the plugin's data and its settings.
     fn sent(&self, index: usize, numbers: &[u64]) -> plugins::Items<'_> {
         let plugin = &self.plugins[index].plugin;
         let status = |item: Item| {
+            if let Some((name, _)) = self.ended(item) {
+                return Some(name);
+            }
             let id = self.status_id(item)?;
             Some(self.status_field().name_of(id))
         };
@@ -2333,6 +2350,8 @@ impl App {
 
     fn act(&mut self, action: Action) {
         match action {
+            Action::Note | Action::ToggleRead | Action::Edit | Action::Plugin(_) if self.alone => {}
+            Action::Open if self.alone && self.open_file_tab().is_some() => {}
             Action::Move(by) => self.move_selection(by),
             Action::First => self.move_selection(isize::MIN / 2),
             Action::Last => self.move_selection(isize::MAX / 2),
@@ -2383,7 +2402,6 @@ impl App {
             Action::Focus(by) => self.move_focus(by),
             Action::ToggleRead => self.toggle_read(),
             Action::Edit if self.open_file_tab().is_some() => self.edit_file(),
-            Action::Edit if self.alone => {}
             Action::Edit => self.open_fields(),
             Action::MakeRule => self.open_rule(),
             Action::Help => self.help_open = !self.help_open,

@@ -4195,15 +4195,26 @@ impl Screen {
         let records =
             std::env::temp_dir().join(format!("gh-tui-ui-{name}-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&records);
-        Self::alone_with(width, height, found, records)
+        Self::alone_with(width, height, found, records, None)
     }
 
     /// The same, with the records file at `records` as it is.
-    fn alone_with(width: u16, height: u16, found: Found, records: PathBuf) -> Self {
+    fn alone_with(
+        width: u16,
+        height: u16,
+        found: Found,
+        records: PathBuf,
+        plugins: Option<&Path>,
+    ) -> Self {
         let now = "2026-12-08T09:00:00Z".parse().unwrap();
         let config = Config::default();
         let mut app = App::new("acme/rocket".to_owned(), &config, records.clone()).unwrap();
         app.set_headless(now);
+        if let Some(dir) = plugins {
+            let (plugins, problems) = plugins::load(dir, &config.plugin);
+            assert!(problems.is_empty(), "{problems:?}");
+            app.use_plugins(plugins, problems);
+        }
         let number = match &found.item {
             FoundItem::Pr(pr) => pr.number,
             FoundItem::Issue(issue) => issue.number,
@@ -4226,6 +4237,96 @@ impl Screen {
         screen.draw();
         screen
     }
+}
+
+#[test]
+fn a_preview_alone_shows_only_its_own_files_and_keeps_them_read_only() {
+    let dir = notes_plugin("alone-files");
+    let records = dir.join("records.json");
+    let found = found_pull(108, State::Open);
+    let mut screen = Screen::alone_with(150, 40, found, records.clone(), Some(&dir));
+    assert!(screen.has("1 #108 │ 2 review │ 3 fixes.patch │ 4 shot.png"));
+    assert!(screen.has("╭ Conversation ") && !screen.has("triage"));
+    screen.press(KeyCode::Tab);
+    assert!(screen.has("Review of #108"), "{}", screen.text());
+    assert!(
+        !screen.has("e edit") && !screen.has("o open"),
+        "{}",
+        screen.text()
+    );
+    screen.app.set_editor("printf 'Edited' >>");
+    screen.keys("enu");
+    assert!(!screen.has("Edited") && !screen.has("Note on"));
+    screen.keys("?");
+    assert!(!screen.has("Edit the note") && !screen.has("Mark read"));
+    assert!(!screen.has("Read the notes"));
+    screen.press(KeyCode::Esc);
+    screen.press(KeyCode::Tab);
+    assert!(screen.has("-old line"));
+    screen.press(KeyCode::Tab);
+    assert!(screen.has("It is not text") && !screen.has("o opens it"));
+    screen.press(KeyCode::Tab);
+    screen.keys("N");
+    assert!(screen.has("╭ Conversation "), "plugin keys are off");
+    screen.keys("q");
+    assert!(screen.app.quit_requested());
+    assert!(
+        !records.exists(),
+        "the plugin's data and read marks stay unsaved"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_preview_alone_gives_the_plugin_and_the_file_tab_the_same_final_status() {
+    let dir = notes_plugin("alone-ended");
+    let folder = dir.join("notes");
+    std::fs::rename(folder.join("notes.sh"), folder.join("open.sh")).unwrap();
+    std::fs::write(
+        folder.join("notes.sh"),
+        r#"tee -a "$GH_TUI_PLUGIN_DIR/request" | sh "$GH_TUI_PLUGIN_DIR/open.sh" "$1""#,
+    )
+    .unwrap();
+    for (found, kind, number, status, file) in [
+        (
+            found_issue(88, State::Closed),
+            "issue",
+            88,
+            "Closed",
+            "Triage of #88",
+        ),
+        (
+            found_pull(108, State::Merged),
+            "pr",
+            108,
+            "Merged",
+            "Review of #108",
+        ),
+    ] {
+        let mut screen = Screen::alone_with(132, 40, found, dir.join("records.json"), Some(&dir));
+        let tab = screen.find(if kind == "issue" {
+            "2 triage"
+        } else {
+            "2 review"
+        });
+        screen.click(tab);
+        assert!(screen.has(file), "{}", screen.text());
+        assert!(
+            screen.has(&format!("#{number}  {status}")),
+            "{}",
+            screen.text()
+        );
+        screen.press(KeyCode::BackTab);
+        assert!(screen.has("╭ Conversation "));
+        let path = folder.join("request");
+        let request: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(request["focus"], number);
+        assert_eq!(request["action"], "open");
+        assert_eq!(request[format!("{kind}s")][0][kind]["status"], status);
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -4355,7 +4456,7 @@ fn a_preview_alone_writes_nothing() {
     assert!(records.is_unread(104), "so that opening it would read it");
     let before = std::fs::read(&tui.records).unwrap();
     let found = found_pull(104, State::Open);
-    let mut screen = Screen::alone_with(132, 40, found, tui.records.clone());
+    let mut screen = Screen::alone_with(132, 40, found, tui.records.clone(), None);
     // A click on a key, then every key of the preview but o, which would open a browser,
     // each checked on its own: `u` twice would put a read mark back as it was.
     let copy = screen.find("y copy");

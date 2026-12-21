@@ -1,6 +1,6 @@
 use ratatui::Frame;
 use ratatui::layout::{Margin, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
@@ -421,21 +421,27 @@ impl App {
         lines
     }
 
+    /// Only a standalone preview can show a closed issue or a merged or closed pull request.
+    pub(super) fn ended(&self, item: Item) -> Option<(&'static str, Color)> {
+        if !self.alone {
+            return None;
+        }
+        let talk = self.page.as_ref()?.talks.first()?;
+        if item.number() != Some(talk.number()) {
+            return None;
+        }
+        let (name, color) = talk.ended()?;
+        Some((
+            name,
+            self.palette.named(color).unwrap_or(self.palette.subtext1),
+        ))
+    }
+
     /// The status of `item`: its name in its color, what it means, who set it by hand if
     /// someone did, the rule that the rules go by, and what the fields that rule reads hold.
     pub(super) fn status_lines(&self, item: Item, width: usize) -> Vec<Line<'static>> {
         let p = self.palette;
-        // A page alone can be of an item that is not open: it says how it ended, as its
-        // conversation does, rather than a status from rules made for open items.
-        let ended = self.page.as_ref().and_then(|page| {
-            let talk = page
-                .talks
-                .iter()
-                .find(|talk| Some(talk.number()) == item.number())?;
-            talk.ended()
-        });
-        if let Some((name, color)) = ended {
-            let color = p.named(color).unwrap_or(p.subtext1);
+        if let Some((name, color)) = self.ended(item) {
             return vec![Line::styled(name, Style::new().fg(color).bold())];
         }
         let field = self.status_field();

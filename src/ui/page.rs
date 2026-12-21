@@ -719,8 +719,6 @@ impl App {
         }
         let searching = page.search.is_some();
         let on_file = page.open_file().is_some();
-        // Alone, the page writes nothing: no note, no read mark, no value by hand.
-        let alone = self.alone;
         match key.code {
             KeyCode::Char('n') if searching => page.step_match(1),
             KeyCode::Char('N') if searching => page.step_match(-1),
@@ -735,7 +733,6 @@ impl App {
             }
             KeyCode::Char('J') if on_file => page.step_section(false),
             KeyCode::Char('K') if on_file => page.step_section(true),
-            KeyCode::Char('n' | 'u' | 'e') if alone => {}
             KeyCode::Char('j') | KeyCode::Down => page.scroll(1),
             KeyCode::Char('k') | KeyCode::Up => page.scroll(-1),
             KeyCode::Char(' ') | KeyCode::PageDown => page.scroll(rows),
@@ -763,7 +760,7 @@ impl App {
             KeyCode::Char('o') => self.act(Action::Open),
             KeyCode::Char('y') => self.act(Action::Copy),
             KeyCode::Char('?') => self.act(Action::Help),
-            KeyCode::Char(c) => {
+            KeyCode::Char(c) if !self.alone => {
                 if let Some(key) = self.page_plugin_key(c) {
                     self.press_on_page(key);
                 }
@@ -848,8 +845,9 @@ impl App {
         }
         hints.push(("j/k", "scroll", None));
         hints.push(("enter", "details", Some(Action::PageDetails)));
-        hints.push(("esc", "back", Some(Action::ClosePage)));
         let alone = self.alone;
+        let close = if alone { "close" } else { "back" };
+        hints.push(("esc", close, Some(Action::ClosePage)));
         match page.open {
             Open::Talk(part) => {
                 if !alone {
@@ -865,10 +863,11 @@ impl App {
                     hints.push(("z", fold, Some(Action::Unfold)));
                 }
             }
-            Open::File(_) => {
+            Open::File(_) if !alone => {
                 hints.push(("e", "edit", Some(Action::Edit)));
                 hints.push(("o", "open", Some(Action::Open)));
             }
+            Open::File(_) => {}
         }
         if !alone {
             hints.push(("n", "note", Some(Action::Note)));
@@ -926,22 +925,32 @@ impl App {
             ("space PgDn", "A page down"),
             ("g G", "Top and bottom"),
             ("enter", "Show or hide the details"),
-            ("J K", "Next and last section, or details"),
+            ("J K", "Move by section or scroll panel"),
             ("ctrl+d u", "Half a page down or up"),
             ("/", "Search the open tab"),
             ("n N", "Next and last match, in a search"),
-            ("[ ]", "The other part's conversation"),
             ("z", "Unfold or fold the conversation"),
-            ("e", "Edit the note file, or the fields"),
-            ("o", "Open the note file, or on GitHub"),
             ("y", "Copy its path, or the link"),
-            ("n", "Note"),
-            ("u", "Mark read, or unread again"),
             ("t", "Light or dark"),
-            ("esc q p", "Back to the list"),
         ]
         .map(|(k, h)| (k.to_owned(), h.to_owned()))
         .into();
+        if self.alone {
+            keys.push(("o".into(), "Open on GitHub (conversation)".into()));
+            keys.push(("esc q p".into(), "Close the preview".into()));
+            return keys;
+        }
+        keys.extend(
+            [
+                ("[ ]", "The other part's conversation"),
+                ("e", "Edit the note file, or the fields"),
+                ("o", "Open the note file, or on GitHub"),
+                ("n", "Note"),
+                ("u", "Mark read, or unread again"),
+                ("esc q p", "Back to the list"),
+            ]
+            .map(|(k, h)| (k.to_owned(), h.to_owned())),
+        );
         for (_, key) in &self.plugin_keys {
             keys.push((key.key.to_string(), key.help.clone()));
         }

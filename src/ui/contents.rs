@@ -301,7 +301,9 @@ impl App {
             spans.push(Span::styled("no longer open", p.overlay1));
             return spans;
         };
-        if let Some(status) = self.status_id(item) {
+        if let Some((name, color)) = self.ended(item) {
+            spans.push(Span::styled(name, Style::new().fg(color).bold()));
+        } else if let Some(status) = self.status_id(item) {
             let name = self.status_field().name_of(status).to_owned();
             let color = self.status_color(status);
             spans.push(Span::styled(name, Style::new().fg(color).bold()));
