@@ -3202,8 +3202,10 @@ const PNG: &[u8] = &[
 /// with `I`, each with rows. `open`, run by `N` or by the page, keeps the request it was
 /// sent under #1 and names the files of #88 and #108. On #101 it says there is no folder.
 fn notes_plugin(name: &str) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt as _;
     let dir = std::env::temp_dir().join(format!("gh-tui-ui-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let folder = dir.join("notes");
     let files = folder.join("files");
     std::fs::create_dir_all(files.join("Issue-88")).unwrap();
@@ -3237,9 +3239,10 @@ fn notes_plugin(name: &str) -> PathBuf {
     .unwrap();
     std::fs::write(
         folder.join("notes.sh"),
-        r##"case "$1" in
+        r##"input=$(cat)
+printf '%s\n' "$input" >> "$GH_TUI_PLUGIN_DIR/request"
+case "$1" in
 show)
-  cat >/dev/null
   printf '%s' '{"show": {
     "108": {"mark": "P", "color": "subtext", "line": "4 files, newest 2 d ago", "rows": [
       {"text": "review", "detail": "2 d"},
@@ -3251,7 +3254,6 @@ show)
            "rows": [{"text": "plan", "detail": "1 d"}]}}}'
   ;;
 open)
-  input=$(cat)
   case "$input" in
   *'"number":101'*)
     printf '%s' '{"message": "No notes folder: looked in ~/notes/projects/acme/rocket/PR-101"}'
@@ -4021,7 +4023,7 @@ fn has_neovim() -> bool {
     has
 }
 
-/// Takes what the page's Neovim does and draws, until `done` holds or 5 s pass.
+/// Takes background events and draws until `done` holds or 5 s pass.
 fn until(screen: &mut Screen, done: impl Fn(&Screen) -> bool) -> bool {
     let started = std::time::Instant::now();
     loop {
@@ -4195,15 +4197,24 @@ impl Screen {
         let records =
             std::env::temp_dir().join(format!("gh-tui-ui-{name}-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&records);
-        Self::alone_with(width, height, found, records)
+        Self::alone_with(width, height, found, records, None)
     }
 
     /// The same, with the records file at `records` as it is.
-    fn alone_with(width: u16, height: u16, found: Found, records: PathBuf) -> Self {
+    fn alone_with(
+        width: u16,
+        height: u16,
+        found: Found,
+        records: PathBuf,
+        plugins: Option<&Path>,
+    ) -> Self {
         let now = "2026-12-08T09:00:00Z".parse().unwrap();
         let config = Config::default();
         let mut app = App::new("acme/rocket".to_owned(), &config, records.clone()).unwrap();
         app.set_headless(now);
+        if let Some(dir) = plugins {
+            app.start_preview_plugins(dir);
+        }
         let number = match &found.item {
             FoundItem::Pr(pr) => pr.number,
             FoundItem::Issue(issue) => issue.number,
@@ -4226,6 +4237,107 @@ impl Screen {
         screen.draw();
         screen
     }
+}
+
+#[test]
+fn a_preview_alone_shows_only_its_own_files_and_keeps_them_read_only() {
+    let dir = notes_plugin("alone-files");
+    let records = dir.join("records.json");
+    let found = found_pull(108, State::Open);
+    let mut screen = Screen::alone_with(150, 40, found, records, Some(&dir));
+    assert!(until(&mut screen, |s| s
+        .has("1 #108 │ 2 review │ 3 fixes.patch │ 4 shot.png")));
+    assert!(screen.has("╭ Conversation ") && !screen.has("triage"));
+    screen.press(KeyCode::Tab);
+    assert!(screen.has("Review of #108"), "{}", screen.text());
+    assert!(
+        !screen.has("e edit") && !screen.has("o open"),
+        "{}",
+        screen.text()
+    );
+    let path = dir.join("notes/files/PR-108/review.md");
+    let before = std::fs::read(&path).unwrap();
+    screen.app.set_editor("printf 'Edited' >>");
+    screen.keys("enu");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!screen.has("Note on"));
+    screen.keys("?");
+    assert!(!screen.has("Edit the note") && !screen.has("Mark read"));
+    assert!(!screen.has("Read the notes"));
+    screen.press(KeyCode::Esc);
+    screen.press(KeyCode::Tab);
+    assert!(screen.has("-old line"));
+    screen.press(KeyCode::Tab);
+    assert!(screen.has("It is not text") && !screen.has("o opens it"));
+    screen.press(KeyCode::Tab);
+    screen.keys("N");
+    assert!(screen.has("╭ Conversation "), "plugin keys are off");
+    screen.keys("q");
+    assert!(screen.app.quit_requested());
+    assert!(
+        !screen.records.exists(),
+        "the plugin's data and read marks stay unsaved"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_preview_alone_can_still_move_by_section_when_a_note_gets_shorter() {
+    let dir = notes_plugin("alone-shorter");
+    let path = dir.join("notes/files/Issue-88/triage.md");
+    std::fs::write(&path, "# Triage\n\n## Flight tests\n").unwrap();
+    let found = found_issue(88, State::Open);
+    let mut screen = Screen::alone_with(132, 40, found, dir.join("records.json"), Some(&dir));
+    assert!(until(&mut screen, |s| s.has("2 triage")));
+    screen.press(KeyCode::Tab);
+    screen.keys("J");
+    assert!(screen.has("Flight tests"));
+    std::fs::write(&path, "# Triage\n").unwrap();
+    screen.draw();
+    screen.keys("K");
+    assert!(screen.has("Triage") && !screen.has("Flight tests"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_preview_alone_gives_the_plugin_and_the_file_tab_the_same_final_status() {
+    let dir = notes_plugin("alone-ended");
+    for (found, kind, number, status, tab) in [
+        (
+            found_issue(88, State::Closed),
+            "issue",
+            88,
+            "Closed",
+            "2 triage",
+        ),
+        (
+            found_pull(108, State::Merged),
+            "pr",
+            108,
+            "Merged",
+            "2 review",
+        ),
+    ] {
+        let mut screen = Screen::alone_with(132, 40, found, dir.join("records.json"), Some(&dir));
+        assert!(until(&mut screen, |s| s.has(tab)), "{}", screen.text());
+        screen.click(screen.find(tab));
+        assert!(screen.has("╭ Contents "));
+        assert!(
+            screen.has(&format!("#{number}  {status}")),
+            "{}",
+            screen.text()
+        );
+        screen.press(KeyCode::BackTab);
+        assert!(screen.has("╭ Conversation "));
+        let path = dir.join("notes/request");
+        let request: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(request["focus"], number);
+        assert_eq!(request["action"], "open");
+        assert_eq!(request[format!("{kind}s")][0][kind]["status"], status);
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -4355,7 +4467,7 @@ fn a_preview_alone_writes_nothing() {
     assert!(records.is_unread(104), "so that opening it would read it");
     let before = std::fs::read(&tui.records).unwrap();
     let found = found_pull(104, State::Open);
-    let mut screen = Screen::alone_with(132, 40, found, tui.records.clone());
+    let mut screen = Screen::alone_with(132, 40, found, tui.records.clone(), None);
     // A click on a key, then every key of the preview but o, which would open a browser,
     // each checked on its own: `u` twice would put a read mark back as it was.
     let copy = screen.find("y copy");

@@ -30,8 +30,10 @@ it has no tab. The tab of the list's focus follows the open part, so the unit's 
 scroll to it, as `[` and `]` do in the list.
 
 `gh-tui preview` (ADR 0019) shows the same page, with the details worked out from the item
-alone and no plugins. It still writes nothing: the keys and the details' row of actions that
-would write a note, set a value or mark the item read are left out.
+alone. Since #61 it also asks for that item's files, even when it has closed or merged.
+Only the plugin's `preview` runs. The page uses the built-in reader so that neither Neovim
+nor an external editor can change a file. It leaves out plugin keys and actions that
+would write a note, set a value or mark the item read.
 
 ## Files from plugins: `preview`
 

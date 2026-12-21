@@ -8,7 +8,8 @@ It writes nothing. Opening it does not read the item (ADR 0003), and `n` and `u`
 nothing, because the popup is a glance from a tab, often while the TUI is open on the same
 records file, and the inbox should say what changed until you read it there. gh-tui reads
 no list, so it does not observe either: observing one item would take every other item out
-of the inbox. It loads no plugins, so no plugin data is written.
+of the inbox. Since #61 the page asks plugins for files (ADR 0020) and ignores any data
+they return for the records file.
 
 It reads the item by its number, so the item can be closed or merged. Where the status
 goes, a closed or merged item shows how it ended, as GitHub names and colours it: `Merged`,

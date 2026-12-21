@@ -215,12 +215,15 @@ height = "90%"
 - It reads the item from the repository of the folder the tab's pane is in, the one its
   `origin` remote points at, as `gh-tui` run there would. The item can be open, closed or
   merged. A closed or merged one says how it ended where the status goes.
-- The page shows the item's conversation and its details, worked out from the item alone.
-  It loads no plugins, so it has no notes.
+- The popup opens on the conversation. When a plugin such as [notes-dir](../notes-dir)
+  provides files, press `Tab` or `Shift+Tab` to move between them and the conversation,
+  just as on the page you open with `p` in gh-tui.
 - The keys are the page's: `j`, `k`, `Space`, `g` and `G` scroll, `Enter` hides or shows the
-  details, `J` and `K` scroll them, `t` switches light and dark, `z` unfolds, `o` opens it on
-  GitHub and `y` copies its link. `q` or `Esc` closes the popup.
-- It writes nothing: it takes no note, sets no value and does not mark the item read.
+  details, `J` and `K` scroll them, `t` switches light and dark, `z` unfolds, `o` opens the
+  item on GitHub and `y` copies its link. On a file, `J` and `K` move between sections and
+  `y` copies the path. `q` or `Esc` closes the popup.
+- The popup is read-only. It leaves files, notes, field values and read marks unchanged.
+  Plugin keys, external file openers and embedded Neovim are off.
 - When it has nothing to show, it says why and waits for a key: the tab is not named after
   an item, the pane's folder is gone, herdr did not answer, or gh-tui failed, as it does
   outside a checkout or for a number that names nothing.

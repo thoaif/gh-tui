@@ -185,7 +185,7 @@ By default, `list` prints pull requests. `--issues` prints issues. With a filter
 command lists the kinds of items the query can match. JSON output has `prs`, `issues`
 or both. A view or query that selects only units uses [unit output](#units-of-work).
 
-The CLI runs no plugins. A filter or sort that needs a live plugin gives an error before
+`gh-tui list` runs no plugins. A filter or sort that needs a live plugin gives an error before
 `list` reads GitHub or changes the inbox. Plugin columns, badges and tiles alone are fine.
 
 ## Units of work
@@ -335,8 +335,11 @@ to toggle the panel. See [page keys](#page-keys) for search and navigation.
   line counts for a patch. Click a heading or use `J` and `K` to move between sections.
 
 Run `gh-tui preview NUMBER` for a single item, including a closed issue or merged
-pull request. This read-only view calculates status from the item alone and skips
-plugins. Press `q` or `Esc` to exit.
+pull request. Press `Tab` or `Shift+Tab` to move between the conversation and files
+from plugins such as [notes-dir](../plugins/notes-dir). The preview calculates status
+from the item alone and leaves its read mark unchanged. It uses the built-in reader
+with editing and plugin keys disabled.
+Press `q` or `Esc` to exit.
 
 ### Pictures and diagrams
 
