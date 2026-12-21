@@ -4,7 +4,7 @@
 use anyhow::{Context as _, Result, ensure};
 use serde::Deserialize;
 
-use super::{Nodes, RawRepositoryName, gh, item_state};
+use super::{RawRepositoryName, gh, item_state};
 use crate::model::State;
 
 const QUERY: &str = "query($q: String!, $after: String) {
@@ -48,13 +48,20 @@ pub(crate) fn titles(repo: &str, text: &str, after: Option<&str>) -> Result<Page
 fn title_query(repo: &str, text: &str) -> Result<String> {
     // Quote each word separately so words need not be adjacent and a qualifier
     // such as `is:open` is part of the title.
-    let words: Vec<_> = text
-        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\\'))
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("\"{s}\""))
-        .collect();
-    ensure!(!words.is_empty(), "Enter words from a title or a number.");
-    Ok(format!("repo:{repo} in:title {}", words.join(" ")))
+    let mut query = format!("repo:{repo} in:title");
+    let prefix = query.len();
+    for word in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\\')) {
+        if !word.is_empty() {
+            query.push_str(" \"");
+            query.push_str(word);
+            query.push('"');
+        }
+    }
+    ensure!(
+        query.len() > prefix,
+        "Enter words from a title or a number."
+    );
+    Ok(query)
 }
 
 #[derive(Deserialize)]
@@ -72,8 +79,7 @@ struct Data {
 struct Search {
     issue_count: usize,
     page_info: PageInfo,
-    #[serde(flatten)]
-    items: Nodes<Node>,
+    nodes: Vec<Option<Node>>,
 }
 
 #[derive(Deserialize)]
@@ -84,9 +90,15 @@ struct PageInfo {
 }
 
 #[derive(Deserialize)]
+enum Kind {
+    Issue,
+    PullRequest,
+}
+
+#[derive(Deserialize)]
 struct Node {
     #[serde(rename = "__typename")]
-    kind: String,
+    kind: Kind,
     repository: RawRepositoryName,
     number: u64,
     title: String,
@@ -98,12 +110,13 @@ fn parse(repo: &str, answer: &str) -> Result<Page> {
         serde_json::from_str(answer).context("unexpected search answer from GitHub")?;
     let search = answer.data.search;
     let items = search
-        .items
+        .nodes
         .into_iter()
+        .flatten()
         .filter(|node| node.repository.name_with_owner.eq_ignore_ascii_case(repo))
         .map(|node| Hit {
             number: node.number,
-            pull: node.kind == "PullRequest",
+            pull: matches!(node.kind, Kind::PullRequest),
             state: item_state(&node.state, None),
             title: node.title,
         })

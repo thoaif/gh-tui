@@ -9,14 +9,14 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::bars::{Hint, centered};
-use super::text::{fit, truncate, width, wrap};
+use super::text::{fit, truncate, width};
 use super::{App, Hit, Palette};
 use crate::github::{self, search};
 use crate::model::{Found, FoundItem, State};
-use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) enum Query {
     Titles(String, Option<String>),
@@ -56,7 +56,8 @@ fn start(repo: String) -> Lookups {
 pub(super) struct Search {
     query: String,
     results: search::Page,
-    list: ListState,
+    seen: HashSet<u64>,
+    selected: usize,
     // A number lookup already read the full item.
     found: Option<Box<Found>>,
     pending: Option<Receiver<Answer>>,
@@ -88,18 +89,14 @@ impl Search {
 
     pub fn move_by(&mut self, by: isize) {
         if self.len() > 0 && !self.busy() {
-            let at = self.list.selected().unwrap_or(0);
-            self.list
-                .select(Some(at.saturating_add_signed(by).min(self.len() - 1)));
+            self.selected = self.selected.saturating_add_signed(by).min(self.len() - 1);
             self.error = None;
         }
     }
 
     fn request(&self) -> Result<Query, &'static str> {
-        if let Some(at) = self.list.selected()
-            && let Some(hit) = self.results.items.get(at)
-        {
-            return Ok(Query::Number(hit.number));
+        if let Some(number) = self.selected_number() {
+            return Ok(Query::Number(number));
         }
         let text = self.query.trim();
         let digits = text.strip_prefix('#').unwrap_or(text);
@@ -122,23 +119,21 @@ impl Search {
         match answer {
             Err(why) => self.error = Some(why),
             Ok(Reply::Titles(page)) => {
-                let mut seen: HashSet<_> = self.results.items.iter().map(|r| r.number).collect();
-                self.results
-                    .items
-                    .extend(page.items.into_iter().filter(|r| seen.insert(r.number)));
+                self.results.items.extend(
+                    page.items
+                        .into_iter()
+                        .filter(|r| self.seen.insert(r.number)),
+                );
                 self.results.next = page.next;
                 self.results.total = page.total;
                 self.empty = self.len() == 0;
-                if !self.empty {
-                    let at = self.list.selected().unwrap_or(0).min(self.len() - 1);
-                    self.list.select(Some(at));
-                }
+                self.selected = self.selected.min(self.len().saturating_sub(1));
             }
-            Ok(Reply::Number(None)) if self.list.selected().is_some() => {
+            Ok(Reply::Number(None)) if self.selected_number().is_some() => {
                 self.error = Some("This item is no longer available.".into());
             }
             Ok(Reply::Number(None)) => self.empty = true,
-            Ok(Reply::Number(Some(found))) if self.list.selected().is_some() => {
+            Ok(Reply::Number(Some(found))) if self.selected_number().is_some() => {
                 return Some(*found);
             }
             Ok(Reply::Number(Some(found))) => {
@@ -154,7 +149,6 @@ impl Search {
                 });
                 self.results.total = 1;
                 self.found = Some(found);
-                self.list.select(Some(0));
             }
         }
         None
@@ -194,7 +188,7 @@ impl App {
             && !search.busy()
             && index < search.len()
         {
-            search.list.select(Some(index));
+            search.selected = index;
             self.submit_search();
         }
     }
@@ -251,10 +245,8 @@ impl App {
 }
 
 impl Search {
-    fn opening(&self) -> bool {
-        self.list
-            .selected()
-            .is_some_and(|at| at < self.results.items.len())
+    fn selected_number(&self) -> Option<u64> {
+        self.results.items.get(self.selected).map(|hit| hit.number)
     }
 
     pub fn hints(&self) -> Vec<Hint<'static>> {
@@ -262,7 +254,7 @@ impl Search {
         if !self.busy() {
             let enter = if self.error.is_some() {
                 "retry"
-            } else if self.opening() {
+            } else if self.selected_number().is_some() {
                 "open"
             } else if self.results.next.is_some() {
                 "load more"
@@ -361,7 +353,7 @@ impl Search {
             rule,
         );
         if self.busy() {
-            let text = if self.opening() {
+            let text = if self.selected_number().is_some() {
                 "Opening conversation…"
             } else {
                 "Searching GitHub…"
@@ -380,34 +372,38 @@ impl Search {
             } else {
                 "Enter words from a title or a number like #123."
             };
-            for (line, y) in wrap(message, body.width as usize)
-                .into_iter()
-                .zip(body.y..body.bottom())
-            {
-                frame.render_widget(
-                    Line::styled(line, p.subtext0),
-                    Rect {
-                        y,
-                        height: 1,
-                        ..body
-                    },
-                );
-            }
+            frame.render_widget(
+                Paragraph::new(message)
+                    .style(p.subtext0)
+                    .wrap(Wrap { trim: true }),
+                body,
+            );
             return;
         }
 
+        let height = body.height as usize;
+        let first = self
+            .selected
+            .saturating_sub(height / 2)
+            .min(self.len().saturating_sub(height));
         let digits = self
             .results
             .items
             .iter()
-            .map(|r| r.number.to_string().len())
+            .map(|r| r.number)
             .max()
-            .unwrap_or(1);
-        let mut rows: Vec<_> = self
-            .results
-            .items
-            .iter()
-            .map(|hit| {
+            .unwrap_or(0)
+            .to_string()
+            .len();
+        for (y, index) in (body.y..body.bottom()).zip(first..self.len()) {
+            let at = Rect {
+                y,
+                height: 1,
+                ..body
+            };
+            let selected = index == self.selected;
+            let mut spans = vec![Span::styled(if selected { "▌ " } else { "  " }, p.lavender)];
+            if let Some(hit) = self.results.items.get(index) {
                 let kind = if hit.pull { "PR" } else { "Issue" };
                 let (state, color) = match hit.state {
                     State::Open => ("Open", p.green),
@@ -415,34 +411,21 @@ impl Search {
                     State::Closed if hit.pull => ("Closed", p.red),
                     _ => ("Closed", p.mauve),
                 };
-                let spans = vec![
+                spans.extend([
                     Span::styled(format!("#{:<digits$}  ", hit.number), p.subtext0),
                     Span::styled(format!("{kind:<7}"), p.subtext1),
                     Span::styled(format!("{state:<8}"), Style::new().fg(color).bold()),
                     Span::styled(hit.title.replace(char::is_control, " "), p.text),
-                ];
-                ListItem::new(Line::from(fit(
-                    spans,
-                    body.width.saturating_sub(2) as usize,
-                )))
-            })
-            .collect();
-        if self.results.next.is_some() {
-            rows.push(ListItem::new(Line::styled("More results…", p.lavender)));
-        }
-        let list = List::new(rows)
-            .highlight_symbol(Line::from(Span::styled("▌ ", p.lavender)))
-            .highlight_style(Style::new().bg(p.surface0));
-        frame.render_stateful_widget(list, body, &mut self.list);
-        for (y, index) in (body.y..body.bottom()).zip(self.list.offset()..self.len()) {
-            hits.push((
-                Rect {
-                    y,
-                    height: 1,
-                    ..body
-                },
-                Hit::SearchResult(index),
-            ));
+                ]);
+            } else {
+                spans.push(Span::styled("More results…", p.lavender));
+            }
+            let mut line = Line::from(fit(spans, at.width as usize));
+            if selected {
+                line = line.style(Style::new().bg(p.surface0));
+            }
+            frame.render_widget(line, at);
+            hits.push((at, Hit::SearchResult(index)));
         }
     }
 }
@@ -578,6 +561,30 @@ mod tests {
         assert!(!app.records_path.exists());
         key(&mut app, KeyCode::Esc);
         assert!(!app.quit_requested() && !screen(&mut app).contains("Star tracker 104"));
+    }
+
+    #[test]
+    fn a_missing_result_or_failed_lookup_leaves_the_search_usable() {
+        let (mut app, requests) = app();
+        app.handle(&Event::Paste("tracker".into()));
+        key(&mut app, KeyCode::Enter);
+        let (_, reply) = requests.try_recv().unwrap();
+        reply.send(page(&[88, 102, 104], None)).unwrap();
+        let _ = screen(&mut app);
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        let (query, reply) = requests.try_recv().unwrap();
+        assert!(matches!(query, Query::Number(102)));
+        reply.send(Ok(Reply::Number(None))).unwrap();
+        assert!(screen(&mut app).contains("no longer available"));
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Enter);
+        let (query, reply) = requests.try_recv().unwrap();
+        assert!(matches!(query, Query::Number(88)));
+        drop(reply);
+        assert!(screen(&mut app).contains("Search stopped"));
+        key(&mut app, KeyCode::Esc);
+        assert!(!screen(&mut app).contains("Search stopped"));
     }
 
     #[test]

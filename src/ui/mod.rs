@@ -2403,7 +2403,7 @@ impl App {
             Action::Label => self.cycle_label(),
             Action::Search => self.searching = true,
             Action::SearchRepo => {
-                self.searching = false;
+                self.hits.clear();
                 self.repo_search = Some(repo_search::Search::default());
             }
             Action::Open if self.open_file_tab().is_some() => self.open_file(),
@@ -2483,11 +2483,6 @@ impl App {
             }
             Event::Mouse(mouse) => self.mouse(*mouse),
             Event::Paste(_) if self.confirm.is_some() => {}
-            Event::Paste(text) if self.page.is_none() && self.repo_search.is_some() => {
-                if let Some(search) = &mut self.repo_search {
-                    search.paste(text);
-                }
-            }
             Event::Paste(text) if self.picker.is_some() => {
                 if let Some(picker) = &mut self.picker {
                     picker.paste(text);
@@ -2497,6 +2492,10 @@ impl App {
             Event::Paste(text) => {
                 if let Some(editor) = &mut self.editor {
                     editor.paste(text);
+                } else if self.page.is_none()
+                    && let Some(search) = &mut self.repo_search
+                {
+                    search.paste(text);
                 } else if self.searching {
                     let search = self.here().search.clone() + &text.replace(['\n', '\r'], " ");
                     self.set_search(search);
@@ -2666,14 +2665,18 @@ impl App {
         })
     }
 
-    fn mouse(&mut self, mouse: MouseEvent) {
-        let at = Position::new(mouse.column, mouse.row);
-        let popup = self.help_open
+    fn popup_open(&self) -> bool {
+        self.help_open
             || self.editor.is_some()
             || self.picker.is_some()
             || self.confirm.is_some()
-            || self.rule.is_some();
-        if !popup && self.neovim_mouse(mouse) {
+            || self.rule.is_some()
+            || (self.repo_search.is_some() && self.page.is_none())
+    }
+
+    fn mouse(&mut self, mouse: MouseEvent) {
+        let at = Position::new(mouse.column, mouse.row);
+        if !self.popup_open() && self.neovim_mouse(mouse) {
             return;
         }
         match mouse.kind {
@@ -2874,12 +2877,7 @@ impl App {
         let detail = self.detail_open && self.selected().is_some();
         let side = detail && area.width >= SIDE_DETAIL_FROM;
         let over = detail && !side;
-        let popup = self.help_open
-            || self.editor.is_some()
-            || self.picker.is_some()
-            || self.confirm.is_some()
-            || self.rule.is_some();
-        let focus = !popup && !over && !self.searching;
+        let focus = !self.popup_open() && !over && !self.searching;
         let side_width = if side {
             (area.width * 36 / 100).clamp(40, 56)
         } else {

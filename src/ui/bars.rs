@@ -253,11 +253,13 @@ impl App {
             chips.push(("l", label, Action::Label));
         }
 
-        chips.push((
-            "ctrl+f",
-            vec![Span::styled("search repo", p.subtext1)],
-            Action::SearchRepo,
-        ));
+        if !self.searching {
+            chips.push((
+                "ctrl+f",
+                vec![Span::styled("search repo", p.subtext1)],
+                Action::SearchRepo,
+            ));
+        }
 
         let mut right = area.right().saturating_sub(1);
         for (key, spans, action) in chips {

@@ -515,7 +515,11 @@ impl App {
         // open shows how it ended instead.
         let item = talk.item();
         let ended = how_it_ended(talk.state, talk.subject.is_pull());
-        let status = self.status_id(item).filter(|_| ended.is_none());
+        let status = if ended.is_none() {
+            self.status_id(item)
+        } else {
+            None
+        };
         if talk.page.as_ref().is_some_and(|built| {
             built.width == width
                 && built.light == light

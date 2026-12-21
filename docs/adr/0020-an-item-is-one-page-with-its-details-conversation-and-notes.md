@@ -35,6 +35,11 @@ Only the plugin's `preview` runs. The page uses the built-in reader so that neit
 nor an external editor can change a file. It leaves out plugin keys and actions that
 would write a note, set a value or mark the item read.
 
+Repository search (#60) keeps the results under the page so Esc returns to the same
+match. The item may have no list row, or its head may have changed since the list was
+read. Its conversation and details therefore use the item read by number. The page
+leaves the inbox and lists alone and skips plugin files and reports.
+
 ## Files from plugins: `preview`
 
 A manifest's `preview` names an action. When a page opens, gh-tui sends it the request the

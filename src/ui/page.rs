@@ -1047,7 +1047,6 @@ impl App {
             let sep = if name.contains('←') { ", " } else { " ← " };
             name.push_str(&format!("{sep}#{}", talk.number()));
         }
-        let title = first.title().to_owned();
         let back = if self.alone {
             "esc close".to_owned()
         } else if self.repo_search.is_some() {
@@ -1059,7 +1058,7 @@ impl App {
         let back_width = text_width(&back);
         let left_room = room.saturating_sub(back_width + 3);
         let name_width = text_width(&name);
-        let title = truncate(&title, left_room.saturating_sub(name_width + 2));
+        let title = truncate(first.title(), left_room.saturating_sub(name_width + 2));
         let left = Line::from(vec![
             Span::styled(name, Style::new().fg(p.text).bold()),
             Span::raw("  "),
@@ -1076,8 +1075,8 @@ impl App {
             let (key, rest) = back.split_at(3);
             frame.render_widget(
                 Line::from(vec![
-                    Span::styled(key.to_owned(), Style::new().fg(p.lavender).bold()),
-                    Span::styled(rest.to_owned(), p.overlay1),
+                    Span::styled(key, Style::new().fg(p.lavender).bold()),
+                    Span::styled(rest, p.overlay1),
                 ]),
                 at,
             );
