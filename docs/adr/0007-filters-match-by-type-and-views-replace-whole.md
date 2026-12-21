@@ -43,6 +43,6 @@ after the config. `gh-tui list` runs no plugins, so its filters cannot read one.
 
 `gh-tui list --filter` reads only the kinds of item its query can pass, which
 `Query::can_match` works out from `is:pr` and `is:issue`, so `is:pr` costs no read of the
-issues. A query that names `@me` reads the pull requests even for issues alone, because
-only that read gives the viewer. A query that no item can pass, such as `is:pr is:issue`,
+issues. Both queries now give the viewer (#27), so an issue filter can name `@me`
+without a pull request read. A query that no item can pass, such as `is:pr is:issue`,
 still reads the pull requests, so `list` prints none of them rather than nothing at all.

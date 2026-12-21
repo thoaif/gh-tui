@@ -111,6 +111,7 @@ fn every_issue_status_comes_out_of_the_issue_fixture() {
     let now = "2026-12-08T09:00:00Z".parse().unwrap();
     let issues =
         github::parse_issues("acme/rocket", include_str!("fixtures/issues.json"), now).unwrap();
+    assert_eq!(issues.viewer, "ann");
     assert!(issues.enabled);
     assert_eq!(issues.rate_remaining, Some(4934), "from the last page");
     let rows = issue_rows(&issues, now, 30);

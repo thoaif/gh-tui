@@ -288,6 +288,68 @@ fn the_list_tab_and_its_keys_show_what_their_filters_pass() {
 }
 
 #[test]
+fn list_issues_resolves_me_in_filters_and_status_rules_without_reading_pull_requests() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("gh-tui-list-issues-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let gh = dir.join("gh");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+case "$*" in
+    *'pullRequests('*) echo 'unexpected pull request query' >&2; exit 1 ;;
+    *'viewer { login }'*'issues('*) cat tests/fixtures/issues.json ;;
+    *) echo 'expected issues with the viewer' >&2; exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let config = dir.join("config.toml");
+    let list = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_gh-tui"))
+            .env("XDG_DATA_HOME", &dir)
+            .env(
+                "PATH",
+                format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+            )
+            .args(["-R", "acme/rocket", "--config"])
+            .arg(&config)
+            .args(["list", "--issues", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let issues = result["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0]["number"], 81);
+        issues[0]["status"].clone()
+    };
+
+    fs::write(&config, "").unwrap();
+    assert_eq!(list(&["--filter", "assignees:@me"]), "Assigned");
+    fs::write(
+        &config,
+        r#"[[field.status.extra]]
+before = "assigned"
+when = "is:issue assignees:@me"
+then = "needs_reply"
+"#,
+    )
+    .unwrap();
+    assert_eq!(list(&["--unread"]), "Needs Reply");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn the_issues_tab_and_its_keys_show_what_their_filters_pass() {
     let same = |keys: &str, query: &str| same("issues", keys, query);
     same("", "is:issue");

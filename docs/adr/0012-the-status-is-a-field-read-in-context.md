@@ -10,8 +10,8 @@ make up.
 
 The context is the real one: the records file, the login gh-tui is signed in as, and in the
 TUI the plugins' marks. `list` and `explain` load the records file before they work out a
-status, and `list` reads the pull requests, which give the viewer, when a rule names
-`@me`, even for `--issues`. This lifts the limit of ADR 0010. Rules now read `notes`,
+status. When a rule names `@me`, `list --issues` gets the login with the issues (#27)
+and leaves the pull request inbox alone. This lifts the limit of ADR 0010. Rules now read `notes`,
 `note`, the fields you set and `@me`. Two limits stay:
 
 - The inbox: `was`, `changed` and `is:unread`. Whether an item is unread follows the values

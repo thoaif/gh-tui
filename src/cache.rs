@@ -13,7 +13,7 @@ use crate::model::{IssueRef, Issues, Merged, Snapshot};
 
 /// Changes when what is kept changes its shape or its meaning, so that lists an older
 /// gh-tui wrote are not used.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Who reads GitHub: the host the `gh` CLI reads and the login it reads as, in lowercase,
 /// as GitHub compares them.
@@ -70,11 +70,14 @@ impl Cached {
     fn read(&self) -> Option<Self> {
         let text = std::fs::read_to_string(self.file()?).ok()?;
         let kept: Self = serde_json::from_str(&text).ok()?;
-        let viewer = kept.prs.as_ref().map(|prs| prs.viewer.as_str());
         let ours = kept.version == self.version
             && kept.account == self.account
             && kept.repo == self.repo
-            && viewer.is_none_or(|viewer| self.is_for(viewer));
+            && kept.prs.as_ref().is_none_or(|prs| self.is_for(&prs.viewer))
+            && kept
+                .issues
+                .as_ref()
+                .is_none_or(|issues| self.is_for(&issues.viewer));
         ours.then(|| Self {
             dir: self.dir.clone(),
             ..kept
@@ -267,7 +270,7 @@ mod tests {
             ("\"login\":\"ann\"", "\"login\":\"bob\""),
             ("\"host\":\"github.com\"", "\"host\":\"ghe.example.com\""),
             ("\"repo\":\"acme/rocket\"", "\"repo\":\"acme/probe\""),
-            ("\"version\":1", "\"version\":0"),
+            ("\"version\":2", "\"version\":1"),
             ("\"viewer\":\"ann\"", "\"viewer\":\"bob\""),
         ];
         for (from, to) in swaps {
@@ -275,6 +278,10 @@ mod tests {
             std::fs::write(&file, text.replacen(from, to, 1)).unwrap();
             assert!(is_empty(&Cached::open(&dir, ann(), "acme/rocket")), "{to}");
         }
+        let mut other = kept(&dir);
+        other.issues.as_mut().unwrap().viewer = "bob".to_owned();
+        other.write().unwrap();
+        assert!(is_empty(&Cached::open(&dir, ann(), "acme/rocket")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -372,6 +379,7 @@ mod tests {
 .issues.issues[].updated_at
 .issues.issues[].url
 .issues.rate_remaining
+.issues.viewer
 .merged
 .merged[].fetched_at
 .merged[].prs

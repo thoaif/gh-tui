@@ -106,12 +106,7 @@ impl Worker {
                     if let Ok(snapshot) = &loaded {
                         prs.clone_from(&snapshot.prs);
                         // A read as another login is not kept in this account's place.
-                        if cache
-                            .as_ref()
-                            .is_some_and(|cache| !cache.is_for(&snapshot.viewer))
-                        {
-                            cache = None;
-                        }
+                        cache = cache.filter(|cache| cache.is_for(&snapshot.viewer));
                         if let Some(cache) = &mut cache {
                             cache.prs = Some(snapshot.clone());
                             changed = true;
@@ -128,6 +123,7 @@ impl Worker {
                     let loaded = github::fetch_issues(&repo).map_err(|e| format!("{e:#}"));
                     if let Ok(read) = &loaded {
                         issues.clone_from(&read.issues);
+                        cache = cache.filter(|cache| cache.is_for(&read.viewer));
                         if let Some(cache) = &mut cache {
                             cache.issues = Some(read.clone());
                             changed = true;

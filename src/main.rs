@@ -358,7 +358,6 @@ struct Listed<'a> {
 struct Reads {
     prs: bool,
     issues: bool,
-    viewer: bool,
 }
 
 fn reads(issues: bool, query: Option<&Query>) -> Reads {
@@ -366,14 +365,12 @@ fn reads(issues: bool, query: Option<&Query>) -> Reads {
         return Reads {
             prs: !issues,
             issues,
-            viewer: false,
         };
     };
     let (pr, issue) = (fields::Kind::Pr, fields::Kind::Issue);
     Reads {
         prs: !issues && (query.can_match(pr) || !query.can_match(issue)),
         issues: issues || query.can_match(issue),
-        viewer: query.names_me(),
     }
 }
 
@@ -451,12 +448,7 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
         }
         return list_units(repo, config, query.as_ref());
     }
-    let Reads {
-        prs: show_prs,
-        issues: show_issues,
-        viewer: needs_viewer,
-    } = reads(listed.issues, query.as_ref());
-    let read_prs = show_prs || needs_viewer || rules.computed.names_me();
+    let show = reads(listed.issues, query.as_ref());
 
     let path = records::path(repo)?;
     let mut records = Records::load(&path)?;
@@ -464,7 +456,7 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
     let mut fetched_at = None;
     let mut prs = None;
     let watching = &config.unread.fields;
-    if read_prs {
+    if show.prs {
         let snapshot = github::fetch(repo)?;
         let rows = rules::rows(&snapshot, &rules);
         let open: Vec<u64> = snapshot.prs.iter().map(|pr| pr.number).collect();
@@ -475,16 +467,19 @@ fn list(repo: &str, config: &Config, listed: &Listed) -> Result<()> {
             records.observe(Kind::Pr, &open, &seen, snapshot.fetched_at);
         })?;
         fetched_at = Some(snapshot.fetched_at);
-        prs = show_prs.then_some(rows);
+        prs = Some(rows);
     }
     let mut issues = None;
-    if show_issues {
+    if show.issues {
         let read = github::fetch_issues(repo)?;
-        if !read.enabled && !show_prs {
+        if !read.enabled && !show.prs {
             bail!("{repo} has issues turned off on GitHub");
         }
         if read.enabled {
             let rows = rules::issue_rows(&read, Timestamp::now(), config.quiet_days);
+            if !show.prs {
+                viewer = read.viewer;
+            }
             let open: Vec<u64> = rows.iter().map(|row| row.issue.number).collect();
             records = Records::update(&path, |records| {
                 let items = rows.iter().map(Item::Issue);
@@ -704,13 +699,12 @@ fn set_all(repo: &str, config: &Config, filter: &str, setting: Setting) -> Resul
     let Reads {
         prs: on_prs,
         issues: on_issues,
-        viewer: needs_viewer,
     } = reads(false, Some(&query));
     let on_prs = on_prs && field.only.is_none_or(|only| only == fields::Kind::Pr);
     let on_issues = on_issues && field.only.is_none_or(|only| only == fields::Kind::Issue);
     let mut viewer = String::new();
     let mut prs = Vec::new();
-    if on_prs || needs_viewer {
+    if on_prs || query.names_me() {
         let snapshot = github::fetch(repo)?;
         if on_prs {
             prs = rules::rows(&snapshot, &rules);
@@ -1141,28 +1135,22 @@ mod tests {
     }
 
     #[test]
-    fn list_reads_the_kinds_a_filter_can_pass_and_the_viewer_it_asks_for() {
+    fn list_reads_the_kinds_a_filter_can_pass() {
         let registry = Registry::new([]);
         let reads = |issues, query: Option<&str>| {
             let query = query.map(|query| Query::new(query, &registry).unwrap());
-            let Reads {
-                prs,
-                issues,
-                viewer,
-            } = reads(issues, query.as_ref());
-            (prs, issues, viewer)
+            let Reads { prs, issues } = reads(issues, query.as_ref());
+            (prs, issues)
         };
-        assert_eq!(reads(false, None), (true, false, false));
-        assert_eq!(reads(true, None), (false, true, false));
-        assert_eq!(reads(false, Some("label:bug")), (true, true, false));
-        assert_eq!(reads(false, Some("is:pr label:bug")), (true, false, false));
-        assert_eq!(reads(false, Some("is:issue")), (false, true, false));
-        assert_eq!(
-            reads(false, Some("is:issue involves:@me")),
-            (false, true, true)
-        );
-        assert_eq!(reads(true, Some("label:bug")), (false, true, false));
-        assert_eq!(reads(false, Some("is:pr is:issue")), (true, false, false));
+        assert_eq!(reads(false, None), (true, false));
+        assert_eq!(reads(true, None), (false, true));
+        assert_eq!(reads(false, Some("label:bug")), (true, true));
+        assert_eq!(reads(false, Some("is:pr label:bug")), (true, false));
+        assert_eq!(reads(false, Some("is:issue")), (false, true));
+        assert_eq!(reads(false, Some("is:issue involves:@me")), (false, true));
+        assert_eq!(reads(true, Some("assignees:@me")), (false, true));
+        assert_eq!(reads(true, Some("label:bug")), (false, true));
+        assert_eq!(reads(false, Some("is:pr is:issue")), (true, false));
     }
 
     #[test]
