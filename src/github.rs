@@ -64,6 +64,7 @@ macro_rules! pr_fields {
 /// are left out of the closing references by default.
 const ISSUE_QUERY: &str = concat!(
     "query($owner: String!, $name: String!, $endCursor: String) {
+  viewer { login }
   rateLimit { remaining }
   repository(owner: $owner, name: $name) {
     hasIssuesEnabled
@@ -780,10 +781,12 @@ fn on_team(association: &str) -> bool {
 pub fn parse_issues(repo: &str, pages: &str, fetched_at: Timestamp) -> Result<Issues> {
     let pages: Vec<IssuePage> =
         serde_json::from_str(pages).context("unexpected answer from GitHub")?;
+    let mut viewer = String::new();
     let mut rate_remaining = None;
     let mut enabled = true;
     let mut issues = Vec::new();
     for page in pages {
+        viewer = page.data.viewer.login;
         rate_remaining = page.data.rate_limit.map(|r| r.remaining);
         let repository = page
             .data
@@ -794,6 +797,7 @@ pub fn parse_issues(repo: &str, pages: &str, fetched_at: Timestamp) -> Result<Is
     }
     issues.sort_by_key(|issue| issue.number);
     Ok(Issues {
+        viewer,
         fetched_at,
         rate_remaining,
         enabled,
@@ -1255,6 +1259,7 @@ struct IssuePage {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IssueData {
+    viewer: Author,
     rate_limit: Option<RateLimit>,
     repository: Option<IssueRepository>,
 }

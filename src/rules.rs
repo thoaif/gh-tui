@@ -777,6 +777,7 @@ mod tests {
         let mut busy = issue(2);
         busy.updated_at = at(20);
         let issues = Issues {
+            viewer: "ann".to_owned(),
             fetched_at: at(31),
             rate_remaining: None,
             enabled: true,

@@ -132,6 +132,7 @@ impl Checks {
 /// time the Issues tab opens, and with every read after that.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Issues {
+    pub viewer: String,
     pub fetched_at: Timestamp,
     pub rate_remaining: Option<u32>,
     /// False when the repository has issues turned off.
