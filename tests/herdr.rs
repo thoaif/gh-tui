@@ -54,6 +54,13 @@ case "$1 $2" in
     fi
     echo "$answer" ;;
   "agent list") cat "$dir/agents.json" 2>/dev/null ;;
+  "agent prompt")
+    if [[ -e $dir/agent-blocked ]]; then
+      echo '{"error":{"code":"agent_blocked"}}' >&2
+      exit 1
+    fi
+    jq -nc --arg pane "$3" --arg prompt "${@: -1}" '[$pane,$prompt]' >>"$dir/prompts"
+    echo '{"result":{}}' ;;
   "agent focus") jq --arg id "$3" '{result: {agent: (.result.agents[] | select(.pane_id == $id))}}' "$dir/agents.json" ;;
   "tab create") cat "$dir/created.json" 2>/dev/null ;;
   "pane run")
@@ -264,6 +271,343 @@ fn agent(tab: &str, cwd: &Path, name: &str, id: &str) -> Value {
 
 fn linked(reply: &Reply) -> Vec<u64> {
     reply.data.keys().copied().collect()
+}
+
+impl Herdr {
+    fn trigger_popup(&self, cwd: &Path, keys: &str) -> String {
+        let out = self.run_popup(cwd, keys);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn run_popup(&self, cwd: &Path, keys: &str) -> std::process::Output {
+        let path = std::env::join_paths(
+            std::iter::once(self.root.join("bin"))
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let mut child = git_env(Command::new(&self.script))
+            .arg("triggers")
+            .env("PATH", path)
+            .env("COLUMNS", "68")
+            .env("LINES", "16")
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("HERDR_ACTIVE_TAB_ID", "w1:t3")
+            .env("HERDR_ACTIVE_PANE_ID", "w1:p2")
+            .env("HERDR_ACTIVE_PANE_CWD", cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(keys.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn trigger_tab(&self) -> PathBuf {
+        let cwd = self.checkout("rocket", "git@github.com:Acme/rocket.git");
+        self.tabs(json!([tab("w1:t3", "#123 review")]));
+        let mut reviewer = agent("w1:t3", &cwd, "codex", "review-123");
+        reviewer["agent_status"] = json!("idle");
+        self.write("agents.json", json!({"result": {"agents": [reviewer]}}));
+        self.panes(json!([reviewer]));
+        cwd
+    }
+
+    fn prompts(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.root.join("bin/prompts"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+fn trigger_request() -> Value {
+    let mut show = request("show", &[]);
+    show["prs_fetched_at"] = json!("2026-12-01T10:00:00Z");
+    show["settings"] = json!({"triggers": [
+        {"when": "head_changed", "prompt": "Review {url}."},
+        {"when": "status:author_responded", "prompt": "Check the reply."}
+    ]});
+    show["prs"] = json!([{"pr": {
+        "number": 123, "url": "https://github.com/acme/rocket/pull/123",
+        "status": "Changes Requested", "status_id": "changes_requested",
+        "head_oid": "aaa", "updated_at": "2026-12-01T10:00:00Z"
+    }}]);
+    show
+}
+
+#[test]
+fn the_trigger_popup_saves_only_the_changes_confirmed_in_this_conversation() {
+    let Some(herdr) = Herdr::new("trigger-popup") else {
+        return;
+    };
+    let cwd = herdr.trigger_tab();
+    herdr.run("show", trigger_request());
+    let initial = herdr.trigger_popup(&cwd, "j \n");
+    assert!(initial.contains("acme/rocket #123"), "{initial}");
+    assert!(initial.contains("codex") && initial.contains("view-123"));
+    assert!(initial.contains("[ ] New commits"));
+    assert!(initial.contains("Review {url}.") && initial.contains("Check the reply."));
+
+    let saved = herdr.trigger_popup(&cwd, " \x1b");
+    assert!(
+        saved.contains("[x] Status becomes Author Responded"),
+        "{saved}"
+    );
+    let cancelled = herdr.trigger_popup(&cwd, "q");
+    assert!(cancelled.contains("[ ] New commits"));
+    assert!(cancelled.contains("[x] Status becomes Author Responded"));
+    assert!(!herdr.calls().contains("agent prompt"));
+}
+
+#[test]
+fn arrow_keys_select_a_trigger_and_long_prompts_can_be_read_before_enabling() {
+    let Some(herdr) = Herdr::new("trigger-keys") else {
+        return;
+    };
+    let cwd = herdr.trigger_tab();
+    let mut show = trigger_request();
+    let prompt = format!("{}End of prompt.", "A line of instructions.\n".repeat(10));
+    show["settings"]["triggers"][1]["prompt"] = json!(prompt);
+    herdr.run("show", show);
+    let frames = herdr.trigger_popup(&cwd, "\x1b[B]] \r");
+    assert!(frames.contains("End of prompt."), "{frames}");
+    assert!(
+        herdr
+            .trigger_popup(&cwd, "q")
+            .contains("[x] Status becomes Author Responded")
+    );
+}
+
+#[test]
+fn a_new_head_prompts_the_selected_agent_once_and_disabling_it_stops_delivery() {
+    let Some(herdr) = Herdr::new("trigger-head") else {
+        return;
+    };
+    let cwd = herdr.trigger_tab();
+    let mut show = trigger_request();
+    herdr.run("show", show.clone());
+    herdr.trigger_popup(&cwd, " \n");
+    herdr.run("show", show.clone());
+    assert!(herdr.prompts().is_empty());
+
+    show["prs"][0]["pr"]["head_oid"] = json!("bbb");
+    herdr.run("show", show.clone());
+    herdr.run("show", show.clone());
+    assert_eq!(
+        herdr.prompts(),
+        [json!([
+            "w1:p2",
+            "Review https://github.com/acme/rocket/pull/123."
+        ])]
+    );
+    herdr.trigger_popup(&cwd, " \n");
+    show["prs"][0]["pr"]["head_oid"] = json!("ccc");
+    herdr.run("show", show);
+    assert_eq!(herdr.prompts().len(), 1);
+}
+
+#[test]
+fn matching_trigger_prompts_share_one_turn_and_use_the_status_id() {
+    let Some(herdr) = Herdr::new("trigger-status") else {
+        return;
+    };
+    let cwd = herdr.trigger_tab();
+    let mut show = trigger_request();
+    show["settings"]["triggers"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"when": "updated", "prompt": "PR updated."}),
+            json!({"when": "status_changed", "prompt": "Status changed."}),
+        ]);
+    herdr.run("show", show.clone());
+    herdr.trigger_popup(&cwd, "j j j \n");
+    show["prs"][0]["pr"]["status"] = json!("Waiting on reviewer");
+    show["prs"][0]["pr"]["status_id"] = json!("author_responded");
+    show["prs"][0]["pr"]["updated_at"] = json!("2026-12-01T10:01:00Z");
+    herdr.run("show", show.clone());
+    show["prs"][0]["pr"]["updated_at"] = json!("2026-12-01T10:02:00Z");
+    herdr.run("show", show.clone());
+    show["prs"][0]["pr"]["status_id"] = json!("reviewed");
+    herdr.run("show", show);
+    assert_eq!(
+        herdr.prompts(),
+        [
+            json!([
+                "w1:p2",
+                "Check the reply.\n\nPR updated.\n\nStatus changed."
+            ]),
+            json!(["w1:p2", "PR updated."]),
+            json!(["w1:p2", "Status changed."])
+        ]
+    );
+}
+
+#[test]
+fn pending_triggers_follow_the_exact_conversation_and_can_be_cancelled() {
+    let Some(herdr) = Herdr::new("trigger-pending") else {
+        return;
+    };
+    let cwd = herdr.trigger_tab();
+    let mut show = trigger_request();
+    herdr.run("show", show.clone());
+    herdr.trigger_popup(&cwd, " j \n");
+    let mut reviewer = agent("w1:t3", &cwd, "codex", "review-123");
+    let live = |agents| herdr.write("agents.json", json!({"result":{"agents":agents}}));
+    reviewer["agent_status"] = json!("working");
+    live(json!([reviewer]));
+    show["prs"][0]["pr"]["head_oid"] = json!("bbb");
+    show["prs"][0]["pr"]["status_id"] = json!("author_responded");
+    herdr.run("show", show.clone());
+    reviewer["agent_status"] = json!("blocked");
+    live(json!([reviewer]));
+    herdr.run("show", show.clone());
+    // Cancel only the prompt about the push.
+    herdr.trigger_popup(&cwd, " \n");
+    let mut other = agent("w1:t3", &cwd, "codex", "different");
+    other["agent_status"] = json!("idle");
+    live(json!([other]));
+    assert!(!herdr.trigger_popup(&cwd, "q").contains("[x]"));
+    herdr.run("show", show.clone());
+    assert!(herdr.prompts().is_empty());
+
+    reviewer["pane_id"] = json!("w1:p9");
+    reviewer["agent_status"] = json!("done");
+    live(json!([other, reviewer]));
+    herdr.run("show", show.clone());
+    herdr.run("show", show);
+    assert_eq!(herdr.prompts(), [json!(["w1:p9", "Check the reply."])]);
+}
+
+#[test]
+fn older_windows_cannot_replay_a_push_or_send_a_changed_prompt_without_consent() {
+    let Some(herdr) = Herdr::new("trigger-stale") else {
+        return;
+    };
+    let cwd = herdr.trigger_tab();
+    let mut older = trigger_request();
+    older["prs_fetched_at"] = json!("2026-12-01T10:01:00Z");
+    herdr.run("show", older.clone());
+    herdr.trigger_popup(&cwd, " \n");
+    let mut newer = older.clone();
+    newer["prs_fetched_at"] = json!("2026-12-01T10:02:00Z");
+    newer["prs"][0]["pr"]["head_oid"] = json!("bbb");
+    herdr.run("show", newer.clone());
+    herdr.run("show", older);
+    herdr.run("show", newer.clone());
+    assert_eq!(herdr.prompts().len(), 1);
+    newer["prs_fetched_at"] = json!("2026-12-01T10:03:00Z");
+    newer["settings"]["triggers"][0]["prompt"] = json!("A different instruction.");
+    newer["prs"][0]["pr"]["head_oid"] = json!("ccc");
+    herdr.run("show", newer);
+    assert_eq!(herdr.prompts().len(), 1);
+    let popup = herdr.trigger_popup(&cwd, "q");
+    assert!(popup.contains("A different instruction.") && popup.contains("[ ] New commits"));
+}
+
+#[test]
+fn trigger_choices_stay_with_their_pr_and_session_until_the_config_is_removed() {
+    let Some(herdr) = Herdr::new("trigger-scope") else {
+        return;
+    };
+    let cwd = herdr.trigger_tab();
+    let mut show = trigger_request();
+    let mut unrelated = show["prs"][0].clone();
+    unrelated["pr"]["number"] = json!(456);
+    unrelated["pr"]["url"] = json!("https://github.com/acme/rocket/pull/456");
+    show["prs"].as_array_mut().unwrap().push(unrelated);
+    herdr.run("show", show.clone());
+    herdr.trigger_popup(&cwd, " \n");
+    let mut second = agent("w1:t3", &cwd, "claude", "other");
+    second["agent_status"] = json!("idle");
+    let mut first = agent("w1:t3", &cwd, "codex", "review-123");
+    first["agent_status"] = json!("idle");
+    first["pane_id"] = json!("w1:p4");
+    herdr.write("agents.json", json!({"result":{"agents":[first, second]}}));
+    herdr.trigger_popup(&cwd, "j \n");
+    show["prs"][1]["pr"]["head_oid"] = json!("bbb");
+    herdr.run("show", show.clone());
+    assert!(herdr.prompts().is_empty());
+    show["prs"][0]["pr"]["head_oid"] = json!("bbb");
+    show["prs"][0]["pr"]["status_id"] = json!("author_responded");
+    herdr.run("show", show.clone());
+    assert_eq!(
+        herdr.prompts(),
+        [
+            json!(["w1:p4", "Review https://github.com/acme/rocket/pull/123."]),
+            json!(["w1:p2", "Check the reply."])
+        ]
+    );
+    show.as_object_mut().unwrap().remove("settings");
+    herdr.run("show", show);
+    herdr.run("show", trigger_request());
+    assert!(!herdr.trigger_popup(&cwd, "q").contains("[x]"));
+    assert_eq!(herdr.prompts().len(), 2);
+}
+
+#[test]
+fn the_trigger_popup_explains_missing_context_and_rejects_ambiguous_prompts() {
+    let Some(herdr) = Herdr::new("trigger-errors") else {
+        return;
+    };
+    let cwd = herdr.trigger_tab();
+    let problem = |why: &str| {
+        let out = herdr.run_popup(&cwd, "q");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && message.contains(why), "{message}");
+    };
+    problem("[[plugin.herdr.settings.triggers]]");
+    let mut show = trigger_request();
+    show["settings"]["triggers"][1]["when"] = json!("head_changed");
+    herdr.run("show", show.clone());
+    problem("Duplicate trigger");
+    show["settings"]["triggers"][1]["when"] = json!("status");
+    herdr.run("show", show.clone());
+    problem("Use head_changed");
+    show["settings"]["triggers"][1]["when"] = json!("updated");
+    show["settings"]["triggers"][1]["prompt"] = json!("\u{1b}[2J");
+    herdr.run("show", show);
+    problem("prompt");
+    herdr.run("show", trigger_request());
+    herdr.tabs(json!([tab("w1:t3", "#456")]));
+    problem("#456 is an open PR");
+    herdr.write("agents.json", json!({"result":{"agents":[]}}));
+    problem("session ID");
+    assert!(herdr.prompts().is_empty());
+}
+
+#[test]
+fn a_prompt_waits_if_herdr_blocks_submission_after_the_readiness_check() {
+    let Some(herdr) = Herdr::new("trigger-blocked") else {
+        return;
+    };
+    let cwd = herdr.trigger_tab();
+    let mut show = trigger_request();
+    herdr.run("show", show.clone());
+    herdr.trigger_popup(&cwd, " \n");
+    show["prs"][0]["pr"]["head_oid"] = json!("bbb");
+    herdr.write("agent-blocked", json!(true));
+    herdr.run("show", show.clone());
+    assert!(herdr.prompts().is_empty());
+    std::fs::remove_file(herdr.root.join("bin/agent-blocked")).unwrap();
+    herdr.run("show", show.clone());
+    assert_eq!(herdr.prompts().len(), 1);
+    show["prs"][0]["pr"]["head_oid"] = json!("ccc");
+    show["prs"][0]["pr"]["url"] = json!("https://github.com/acme/rocket/pull/123\nOther text");
+    herdr.run("show", show);
+    assert_eq!(herdr.prompts().len(), 1);
 }
 
 #[test]

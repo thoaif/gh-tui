@@ -78,7 +78,9 @@ gh-tui preview 104    # Open the conversation without marking it read
 
 Use [`~/.config/gh-tui/config.toml`](docs/examples/config.toml) to add [views](docs/guide.md#views),
 change [status rules](docs/fields.md#statuses) or track your own [fields](docs/fields.md).
-The [herdr](plugins/herdr) plugin starts reviews with Claude Code or Codex.
+The [herdr](plugins/herdr) plugin starts reviews with Claude Code or Codex. Its
+[trigger popup](plugins/herdr#choose-pr-triggers-in-a-popup) lets you send follow-up
+prompts to a conversation when a PR changes.
 [notes-dir](plugins/notes-dir) opens local files alongside the conversation.
 
 [User guide](docs/guide.md) · [Plugin API](docs/plugins.md) · [Development](docs/guide.md#development) · [MIT license](LICENSE)

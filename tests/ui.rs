@@ -1245,6 +1245,15 @@ fn a_plugin_is_sent_the_settings_the_config_gives_it_with_each_call() {
     let show = records.plugin_data("both", 2).unwrap();
     assert_eq!(show["action"], "show");
     assert_eq!(show["settings"], settings, "{show}");
+    assert!(show["prs_fetched_at"].is_string());
+    let pr = show["prs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["pr"]["number"] == 101)
+        .unwrap();
+    assert_eq!(pr["pr"]["status"], "Not Reviewed");
+    assert_eq!(pr["pr"]["status_id"], "not_reviewed");
 
     screen.keys("h");
     assert!(screen.has("Done: poke"), "{}", screen.text());

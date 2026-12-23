@@ -13,7 +13,7 @@ A plugin is a program that gh-tui runs. It can:
 - do the same for issues, when it asks for them, and be sent a whole unit of work.
 
 It can be written in any language. [`plugins/herdr`](../plugins/herdr) and
-[`plugins/notes-dir`](../plugins/notes-dir) are complete ones in bash.
+[`plugins/notes-dir`](../plugins/notes-dir) are complete examples.
 
 ## Install
 
@@ -122,6 +122,7 @@ writes a request as JSON to stdin, closes it, and reads a reply as JSON from std
   "protocol": 1,
   "repo": "acme/rocket",
   "action": "go",
+  "prs_fetched_at": "2026-12-07T16:25:00Z",
   "prs": [
     {
       "pr": {
@@ -134,6 +135,7 @@ writes a request as JSON to stdin, closes it, and reads a reply as JSON from std
         "head_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa65",
         "draft": false,
         "status": "Not Reviewed",
+        "status_id": "not_reviewed",
         "updated_at": "2026-12-07T16:20:00Z",
         "closes": [12]
       },
@@ -146,9 +148,16 @@ writes a request as JSON to stdin, closes it, and reads a reply as JSON from std
 `head` is the branch name. `head_oid` is the full commit ID at its tip. Both come in every
 request about a pull request.
 
+`prs_fetched_at` is when gh-tui last read the open pull requests from GitHub, or `null`
+until that read completes. Timer calls can repeat the same snapshot. A plugin that
+compares snapshots across windows can ignore older ones. A status can still change
+between GitHub reads, for example when you set it by hand.
+
+`status` is the display name for a pull request or issue. Match `status_id` in rules
+so they keep working when the name changes. Both are `null` when no rule gives a status.
+
 `data` is what the plugin keeps about that pull request, or `null`. `settings`, which the
-example leaves out, is the plugin's settings from the config. `status` is the name of
-its status, such as `Not Reviewed`, or `null` when no rule gives it one. `closes` lists the
+example leaves out, is the plugin's settings from the config. `closes` lists the
 issues of this repository that its closing references name, open or closed. After a pick,
 the request also has `picked`: the `value` of the item picked. For a load, it has `load`:
 the `value` of the source. For a plugin with `whole_units`, a key's request, and the
@@ -165,6 +174,7 @@ requests only is never sent `issues`. A key on an issue sends that issue alone, 
   "protocol": 1,
   "repo": "acme/rocket",
   "action": "go",
+  "prs_fetched_at": null,
   "prs": [],
   "issues": [
     {
@@ -176,6 +186,7 @@ requests only is never sent `issues`. A key on an issue sends that issue alone, 
         "labels": ["bug"],
         "assignees": ["ann"],
         "status": "Fix Open",
+        "status_id": "fix_open",
         "updated_at": "2026-12-07T16:20:00Z",
         "closed_by": [101]
       },

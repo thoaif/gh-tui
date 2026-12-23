@@ -1878,13 +1878,20 @@ impl App {
             if self.alone
                 && let Some((name, _)) = self.ended(item)
             {
-                return Some(name);
+                return plugins::Status {
+                    name: Some(name),
+                    id: None,
+                };
             }
-            let id = self.status_id(item)?;
-            Some(self.status_field().name_of(id))
+            let id = self.status_id(item);
+            plugins::Status {
+                id,
+                name: id.map(|id| self.status_field().name_of(id)),
+            }
         };
         let data = |number: u64| self.records.plugin_data(&plugin.name, number);
         let mut items = plugins::Items {
+            prs_fetched_at: self.fetched_at.filter(|_| self.prs_live),
             prs: Vec::new(),
             issues: plugin.acts_on(Kind::Issue).then(Vec::new),
             focus: None,
