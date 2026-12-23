@@ -379,8 +379,8 @@ struct PrInfo<'a> {
     head: &'a str,
     head_oid: &'a str,
     draft: bool,
-    /// The name of its status, or `None` when no rule gives it one.
-    status: Option<&'a str>,
+    #[serde(flatten)]
+    status: Status<'a>,
     updated_at: Timestamp,
     /// The issues of this repository its closing references name.
     closes: Vec<u64>,
@@ -401,7 +401,8 @@ struct IssueInfo<'a> {
     author: &'a str,
     labels: &'a [String],
     assignees: &'a [String],
-    status: Option<&'a str>,
+    #[serde(flatten)]
+    status: Status<'a>,
     updated_at: Timestamp,
     /// The open pull requests of this repository that will close it.
     closed_by: &'a [u64],
@@ -412,6 +413,7 @@ struct Request<'a> {
     protocol: u32,
     repo: &'a str,
     action: &'a str,
+    prs_fetched_at: Option<Timestamp>,
     prs: Vec<Entry<'a>>,
     /// Only for a plugin that acts on issues.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -430,12 +432,23 @@ struct Request<'a> {
     settings: Option<&'a Value>,
 }
 
-/// An item a plugin is sent, with the name of its status and what the plugin keeps about it.
-pub type Sent<'a, T> = (&'a T, Option<&'a str>, Option<&'a Value>);
+/// Plugins display the name but match the id even if the user renames the option.
+#[derive(Clone, Copy, Serialize)]
+pub struct Status<'a> {
+    #[serde(rename = "status")]
+    pub name: Option<&'a str>,
+    #[serde(rename = "status_id")]
+    pub id: Option<&'a str>,
+}
+
+/// An item a plugin is sent, with its status and what the plugin keeps about it.
+pub type Sent<'a, T> = (&'a T, Status<'a>, Option<&'a Value>);
 
 /// The items a call is about, and the settings the plugin is sent with them.
 #[derive(Default)]
 pub struct Items<'a> {
+    /// When GitHub supplied the open PRs. A timer can repeat the same snapshot.
+    pub prs_fetched_at: Option<Timestamp>,
     pub prs: Vec<Sent<'a, Row>>,
     /// `None` for a plugin that acts on pull requests only, whose request has no issues.
     pub issues: Option<Vec<Sent<'a, IssueRow>>>,
@@ -498,6 +511,7 @@ pub fn request(
         protocol: PROTOCOL,
         repo,
         action,
+        prs_fetched_at: items.prs_fetched_at,
         prs,
         issues,
         picked,

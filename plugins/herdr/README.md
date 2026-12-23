@@ -5,8 +5,9 @@ a machine saved in herdr. `h` goes to the item's tab. When it has none, `h` asks
 workspace to make it in, on any machine, and makes a tab named `#123` there. A tab you name
 `#123` yourself, in a checkout of the repository, is linked too. The `⌂` column shows what
 the agent in the tab is doing. `A` lists the item's agent conversations. `S` starts a
-review of a pull request with Claude Code or Codex in a new tab, on any machine. A herdr key
-can show the item a tab is named after in a popup over the tab.
+review of a pull request with Claude Code or Codex in a new tab, on any machine. Herdr
+popups let you [choose PR triggers](#choose-pr-triggers-in-a-popup) for a conversation
+or [preview the tab's item](#preview-the-tabs-item-in-a-popup).
 
 | Mark | Symbols | Meaning |
 |---|---|---|
@@ -197,6 +198,93 @@ The plugin keeps each review in `$XDG_DATA_HOME/gh-tui/herdr/acme%2Frocket.revie
 for `acme/rocket`, beside the history of conversations: a line when a review starts, and a
 line when it learns how it went.
 
+## Choose PR triggers in a popup
+
+When an author pushes a fix, you can have the agent that reviewed the PR look at
+the new commits. **Each conversation starts with all triggers off.** Enabling a
+trigger lets Herdr submit the prompt as you, with the permissions of that conversation.
+
+Use the gh-tui binary and plugin from the same revision. Triggers need Python 3.9 or
+newer on the machine running both gh-tui and the agent. Other plugin features work
+without Python.
+
+### Set up triggers
+
+Define the prompts in `~/.config/gh-tui/config.toml`. Use one prompt per `when`.
+The plugin replaces `{url}` with the PR link.
+
+```toml
+[[plugin.herdr.settings.triggers]]
+when = "head_changed"
+prompt = "Review the new commits on {url}."
+
+[[plugin.herdr.settings.triggers]]
+when = "status:changes_requested"
+prompt = "Read the requested changes on {url} and suggest a plan."
+
+[[plugin.herdr.settings.triggers]]
+when = "status:author_responded"
+prompt = "Check the author's reply on {url}."
+```
+
+| `when` | What sends the prompt |
+|---|---|
+| `head_changed` | The head commit changes, including a force push. |
+| `updated` | GitHub changes the PR's update timestamp. This can include comments and the agent's own activity. |
+| `status_changed` | The gh-tui status changes, including a manual override. |
+| `status:ID` | The PR enters that status. Use the [status option ID](../../docs/fields.md#statuses), including your own. |
+
+Bind a key in Herdr's config. This example uses `prefix+t`.
+
+```toml
+[[keys.command]]
+key = "prefix+t"
+type = "popup"
+command = "~/.config/gh-tui/plugins/herdr/gh-tui-herdr triggers"
+description = "Choose PR triggers for this conversation"
+width = 68
+height = 16
+```
+
+### Enable a trigger
+
+Start gh-tui for the repository and let it load the open PRs. In a tab named
+`#123` or `#123 review`, focus the agent pane in the checkout and press `prefix+t`.
+The popup uses that pane's `origin` remote and [agent session ID](#if-a-conversation-is-missing).
+
+```text
+  PR triggers    acme/rocket #123
+  codex · session …a81c64ef   ·   1 enabled
+
+  > [x] New commits
+    [ ] Status becomes Changes Requested
+    [ ] Status becomes Author Responded
+
+  Prompt   ·   head_changed
+  Review the new commits on {url}.
+
+  ↑↓ Move   Space Toggle   Enter Save   Esc Cancel
+```
+
+Move with the arrows or `j` and `k`. Read a long prompt with `[` and `]`. Press
+`Space` to toggle a trigger, then `Enter` to save. `Esc` or `q` discards edits.
+Reopen the popup to turn a trigger off and cancel its pending prompt.
+
+Keep gh-tui open. It refreshes GitHub every five minutes by default, or when you
+press `r`. The first observation establishes a baseline. Only changes visible between
+observations count. Reading the PR in Inbox has no effect on triggers.
+
+While the agent is busy, blocked or absent, the plugin keeps one pending prompt per
+matching trigger. It checks every five seconds for that session to be idle or done,
+even if the session moved to another pane. It submits matching prompts together
+using `herdr agent prompt`. It never starts an agent for a trigger. If Herdr does not
+confirm submission, check the conversation before sending the prompt yourself.
+
+The plugin stores the prompt templates, PR snapshots, session choices and pending
+triggers in `$XDG_DATA_HOME/gh-tui/herdr/acme%2Frocket.triggers.json`. Restart gh-tui
+after editing its config. Changing a prompt turns that trigger off until you enable
+it again. A PR leaving the open list clears its triggers.
+
 ## Preview the tab's item in a popup
 
 Add a key to herdr's config, and in a tab named `#123` or `#123 parser` it shows #123's
@@ -297,7 +385,7 @@ Another way is a wrapper that passes the text as a flag:
   agent to be ready does not fit in the 5 seconds gh-tui gives a plugin.
 - Every 5 seconds it reads the tabs, panes and workspaces of this machine and of every
   enabled saved machine, and the output of a review's pane once, when the review has not
-  begun. It changes nothing in herdr.
+  begun. It also checks for pending prompts when you enable PR triggers.
   - A saved machine that no item has a tab on is read only to find tabs named after an
     item. It has 1 second to answer, not 2. One that does not answer is left alone for a
     minute. gh-tui runs a plugin's calls one at a time, so this keeps a machine that is
